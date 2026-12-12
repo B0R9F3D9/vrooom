@@ -1,0 +1,205 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// AOSP Soong build configuration for VROOOM — Vulkan Rust Out-of-Order Machine.
+//
+// Produces `/vendor/lib64/hw/vulkan.vrooom.so` (64-bit only; non-dispatchable
+// handles and Cranelift JIT target LP64) exporting Android's `hwvulkan.h` `HMI`
+// HAL module symbol (`ro.hardware.vulkan=vrooom`).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_defaults {
+    name: "vrooom_rust_defaults",
+    edition: "2021",
+    vendor: true,
+    host_supported: false,
+    compile_multilib: "64",
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "lto=thin",
+    ],
+    arch: {
+        arm64: {
+            // ARMv8.0-A NEON 128-bit baseline per docs/DESIGN.md.
+        },
+        x86_64: {
+            // Baseline SSE2 with runtime AVX2+FMA dispatch (no AVX-512) per docs/DESIGN.md.
+        },
+    },
+}
+
+rust_library_rlib {
+    name: "libvrooom_vk",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_vk",
+    srcs: ["crates/vrooom-vk/src/lib.rs"],
+}
+
+rust_library_rlib {
+    name: "libvrooom_spirv",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_spirv",
+    srcs: ["crates/vrooom-spirv/src/lib.rs"],
+}
+
+rust_library_rlib {
+    name: "libvrooom_sched",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_sched",
+    srcs: ["crates/vrooom-sched/src/lib.rs"],
+}
+
+rust_library_rlib {
+    name: "libvrooom_cmd",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_cmd",
+    srcs: ["crates/vrooom-cmd/src/lib.rs"],
+    rustlibs: [
+        "libvrooom_vk",
+    ],
+}
+
+rust_library_rlib {
+    name: "libvrooom_rast",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_rast",
+    srcs: ["crates/vrooom-rast/src/lib.rs"],
+    rustlibs: [
+        "libvrooom_sched",
+    ],
+}
+
+rust_library_rlib {
+    name: "libvrooom_jit",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_jit",
+    srcs: ["crates/vrooom-jit/src/lib.rs"],
+    rustlibs: [
+        "libcranelift_codegen_vrooom",
+        "libcranelift_frontend_vrooom",
+        "libcranelift_jit_vrooom",
+        "libcranelift_module_vrooom",
+        "libcranelift_native_vrooom",
+        "liblibc",
+        "libvrooom_rast",
+        "libvrooom_sched",
+        "libvrooom_spirv",
+    ],
+}
+
+rust_ffi_static {
+    name: "libvrooom_icd",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_icd",
+    srcs: ["crates/vrooom-icd/src/lib.rs"],
+    prefer_rlib: true,
+    rustlibs: [
+        "liblibc",
+        "libvrooom_cmd",
+        "libvrooom_jit",
+        "libvrooom_rast",
+        "libvrooom_sched",
+        "libvrooom_spirv",
+        "libvrooom_vk",
+    ],
+    shared_libs: [
+        "libnativewindow",
+        "liblog",
+    ],
+}
+
+cc_library_shared {
+    name: "vulkan.vrooom",
+    vendor: true,
+    relative_install_path: "hw",
+    stl: "none",
+    whole_static_libs: [
+        "libvrooom_icd",
+    ],
+    shared_libs: [
+        "libnativewindow",
+        "liblog",
+    ],
+    version_script: "android/vulkan.vrooom.map.txt",
+}
+
+cc_binary {
+    name: "vrooom_android_smoke",
+    srcs: ["android/smoke/vrooom_android_smoke.c"],
+    stl: "none",
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    header_libs: [
+        "hwvulkan_headers",
+        "vulkan_headers",
+    ],
+    shared_libs: [
+        "libnativewindow",
+        "libdl",
+    ],
+}
+
+rust_test {
+    name: "vrooom_rast_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_rast",
+    srcs: ["crates/vrooom-rast/src/lib.rs"],
+    rustlibs: [
+        "libvrooom_sched",
+    ],
+}
+
+rust_test {
+    name: "vrooom_jit_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_jit",
+    srcs: ["crates/vrooom-jit/src/lib.rs"],
+    rustlibs: [
+        "libcranelift_codegen_vrooom",
+        "libcranelift_frontend_vrooom",
+        "libcranelift_jit_vrooom",
+        "libcranelift_module_vrooom",
+        "libcranelift_native_vrooom",
+        "liblibc",
+        "libvrooom_rast",
+        "libvrooom_sched",
+        "libvrooom_spirv",
+    ],
+}
+
+rust_test {
+    name: "vrooom_icd_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_icd",
+    srcs: ["crates/vrooom-icd/src/lib.rs"],
+    rustlibs: [
+        "liblibc",
+        "libvrooom_cmd",
+        "libvrooom_jit",
+        "libvrooom_rast",
+        "libvrooom_sched",
+        "libvrooom_spirv",
+        "libvrooom_vk",
+    ],
+    shared_libs: [
+        "libnativewindow",
+        "liblog",
+    ],
+}

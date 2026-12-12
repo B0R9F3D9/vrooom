@@ -1,0 +1,148 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#version 450
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler1D uTex1D;
+layout(set = 0, binding = 1) uniform sampler3D uTex3D;
+layout(set = 0, binding = 2) uniform samplerCube uTexCube;
+layout(set = 0, binding = 3) uniform samplerCubeArray uTexCubeArr;
+layout(set = 0, binding = 4) uniform sampler2D uTexSwizzle;
+layout(set = 0, binding = 5) uniform sampler2D uTexF16;
+layout(set = 0, binding = 6) uniform sampler2D uTexSnorm;
+layout(set = 0, binding = 7) uniform sampler2D uTexA2B10;
+layout(set = 0, binding = 8) uniform sampler2D uTexB10G11;
+layout(set = 0, binding = 9) uniform sampler2D uTexGather;
+layout(set = 0, binding = 10) uniform samplerBuffer uTexelBufIn;
+layout(set = 0, binding = 11, rgba32f) writeonly uniform imageBuffer uTexelBufOut;
+
+layout(set = 0, binding = 12) buffer OutResults {
+    vec4 res[16];
+} out_buf;
+
+layout(set = 0, binding = 13) buffer IndirectDrawOut {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} draw_cmd;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer PayloadTail {
+    uint64_t magic;
+    uint atomic_acc;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer BdaNode {
+    uint8_t  b8;
+    int16_t  s16;
+    float16_t f16;
+    uint64_t u64;
+    PayloadTail tail;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t node_addr;
+} pc;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    if (lane == 0u) {
+        // 1D texture linear sample midway between texel 0 (1,0,0,1) and texel 1 (0,1,0,1)
+        out_buf.res[0] = textureLod(uTex1D, 0.5, 0.0);
+    } else if (lane == 1u) {
+        // 3D texture trilinear sample at center (0.5, 0.5, 0.5)
+        out_buf.res[1] = textureLod(uTex3D, vec3(0.5, 0.5, 0.5), 0.0);
+    } else if (lane == 2u) {
+        // Cube +X face and -Z face combined
+        vec4 px = textureLod(uTexCube, vec3(1.0, 0.0, 0.0), 0.0);
+        vec4 nz = textureLod(uTexCube, vec3(0.0, 0.0, -1.0), 0.0);
+        out_buf.res[2] = vec4(px.r, px.g, nz.b, nz.a);
+    } else if (lane == 3u) {
+        // CubeArray layer 0 (+Y) vs layer 1 (+Y)
+        vec4 c0 = textureLod(uTexCubeArr, vec4(0.0, 1.0, 0.0, 0.0), 0.0);
+        vec4 c1 = textureLod(uTexCubeArr, vec4(0.0, 1.0, 0.0, 1.0), 0.0);
+        out_buf.res[3] = vec4(c0.r, c0.g, c1.r, c1.b);
+    } else if (lane == 4u) {
+        // Swizzled view (BGRA + ZERO/ONE): input (0.2, 0.4, 0.8, 0.6) -> (B, G, R, ONE)
+        out_buf.res[4] = textureLod(uTexSwizzle, vec2(0.5, 0.5), 0.0);
+    } else if (lane == 5u) {
+        // RGBA16F texture (HDR values > 1.0 and negative!)
+        out_buf.res[5] = textureLod(uTexF16, vec2(0.5, 0.5), 0.0);
+    } else if (lane == 6u) {
+        // RGBA8_SNORM texture (negative values!)
+        out_buf.res[6] = textureLod(uTexSnorm, vec2(0.5, 0.5), 0.0);
+    } else if (lane == 7u) {
+        // A2B10G10R10_UNORM
+        out_buf.res[7] = textureLod(uTexA2B10, vec2(0.5, 0.5), 0.0);
+    } else if (lane == 8u) {
+        // B10G11R11_UFLOAT
+        out_buf.res[8] = textureLod(uTexB10G11, vec2(0.5, 0.5), 0.0);
+    } else if (lane == 9u) {
+        // textureGather on 2x2 R32F [1, 2; 3, 4] at (0.5, 0.5) -> CCW (3, 4, 2, 1)
+        out_buf.res[9] = textureGather(uTexGather, vec2(0.5, 0.5), 0);
+    } else if (lane == 10u) {
+        // textureGrad choosing mip 1 (dx = 0.5 on 4x4 -> rho = 2 -> lod = 1.0)
+        out_buf.res[10] = textureGrad(uTexF16, vec2(0.5, 0.5), vec2(0.5, 0.0), vec2(0.0, 0.5));
+    } else if (lane == 11u) {
+        // textureProj with q = 2.0 (coord (1.0, 1.0, 2.0) -> (0.5, 0.5))
+        out_buf.res[11] = textureProjLod(uTexSwizzle, vec3(1.0, 1.0, 2.0), 0.0);
+    } else if (lane == 12u) {
+        // Uniform texel buffer fetch + storage texel buffer write
+        vec4 tb0 = texelFetch(uTexelBufIn, 0);
+        vec4 tb1 = texelFetch(uTexelBufIn, 1);
+        vec4 sum = tb0 + tb1;
+        imageStore(uTexelBufOut, 0, sum);
+        out_buf.res[12] = sum;
+    } else if (lane == 13u) {
+        // Buffer Device Address + 8/16/64-bit + f16 + pointer chasing!
+        BdaNode node = BdaNode(pc.node_addr);
+        uint v8 = uint(node.b8);
+        int v16 = int(node.s16);
+        float vf16 = float(node.f16);
+        uint64_t v64 = node.u64 + node.tail.magic;
+        // Mutate through BDA back to host memory!
+        node.b8 = uint8_t(v8 + 5u);
+        node.s16 = int16_t(v16 - 10);
+        node.f16 = float16_t(vf16 * 2.0);
+        node.u64 = v64;
+        // Check 32-bit atomic through BDA pointer!
+        atomicAdd(node.tail.atomic_acc, 42u);
+        // Pack results into out_buf.res[13]
+        out_buf.res[13] = vec4(float(v8), float(v16), vf16, float(uint(v64 & 0xFFFFul)));
+    } else if (lane == 14u) {
+        // Populate VkDrawIndirectCommand for the subsequent graphics pass!
+        draw_cmd.vertexCount = 3u;
+        draw_cmd.instanceCount = 1u;
+        draw_cmd.firstVertex = 0u;
+        draw_cmd.firstInstance = 0u;
+        // Also test 64-bit pointer arithmetic (OpPtrAccessChain) on BDA array!
+        BdaNode base_node = BdaNode(pc.node_addr);
+        BdaNode second = base_node[1];
+        out_buf.res[14] = vec4(float(uint(second.b8)), float(int(second.s16)), float(second.f16), 1.0);
+    } else if (lane == 15u) {
+        // Test textureSize on 3D and CubeArray and Buffer
+        ivec3 s3d = textureSize(uTex3D, 0);
+        ivec3 sca = textureSize(uTexCubeArr, 0);
+        int sb = textureSize(uTexelBufIn);
+        out_buf.res[15] = vec4(float(s3d.z), float(sca.z), float(sb), 1.0);
+    }
+}

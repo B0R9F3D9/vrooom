@@ -1,0 +1,94 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_subgroup_extended_types_int8 : require
+#extension GL_EXT_shader_subgroup_extended_types_int16 : require
+
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer OutBuf {
+    uint wg_x[2];
+    uint wg_y[2];
+    uint wg_z[2];
+    uint op_bits;
+    int  loop_sum;
+    int  i8_add;
+    int  i16_add;
+    uint quad_bcast[4];
+} out_buf;
+
+layout(push_constant) uniform PC {
+    float nan_val;
+    float inf_val;
+    int   loop_n;
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_slot = gl_WorkGroupID.x - 3u;
+    if (lid == 0u && wg_slot < 2u) {
+        out_buf.wg_x[wg_slot] = gl_WorkGroupID.x;
+        out_buf.wg_y[wg_slot] = gl_WorkGroupID.y;
+        out_buf.wg_z[wg_slot] = gl_WorkGroupID.z;
+    }
+
+    // Exercise i8 & i16 subgroup arithmetic (wrapping 2's complement sign-extension)
+    int8_t v8 = int8_t(50);
+    int8_t sum8 = subgroupAdd(v8); // 4 * 50 = 200 -> -56 as i8
+    int16_t v16 = int16_t(10000);
+    int16_t sum16 = subgroupAdd(v16); // 4 * 10000 = 40000 -> -25536 as i16
+
+    // Exercise subgroupQuadBroadcast with lane 0 inactive (must NOT read lane 0 for id!)
+    uint qb = 0u;
+    if (lid != 0u) {
+        uint lane_val = 100u + lid * 10u; // lane 1=110, 2=120, 3=130
+        qb = subgroupQuadBroadcast(lane_val, 2u);
+    }
+
+    if (wg_slot == 0u) {
+        out_buf.quad_bcast[lid] = qb;
+        if (lid == 0u) {
+            out_buf.i8_add = int(sum8);
+            out_buf.i16_add = int(sum16);
+
+            // Exercise Op::All, Op::Any, Op::IsNan, Op::IsInf, IEEE min/max/clamp
+            uint bits = 0u;
+            if (all(bvec3(true, true, true))) bits |= 1u << 0;
+            if (!all(bvec3(true, false, true))) bits |= 1u << 1;
+            if (any(bvec3(false, true, false))) bits |= 1u << 2;
+            if (!any(bvec3(false, false, false))) bits |= 1u << 3;
+            if (isnan(pc.nan_val) && !isnan(1.0)) bits |= 1u << 4;
+            if (isinf(pc.inf_val) && !isinf(1.0)) bits |= 1u << 5;
+            // IEEE min/max with NaN returns the non-NaN operand
+            if (min(pc.nan_val, 2.5) == 2.5) bits |= 1u << 6;
+            if (max(pc.nan_val, -3.5) == -3.5) bits |= 1u << 7;
+            out_buf.op_bits = bits;
+
+            // Single-block self-loop (continue == header)
+            int acc = 0;
+            int k = 1;
+            do {
+                acc += k;
+                k++;
+            } while (k <= pc.loop_n);
+            out_buf.loop_sum = acc;
+        }
+    }
+}

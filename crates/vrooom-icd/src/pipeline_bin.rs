@@ -1,0 +1,607 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Binary pipeline serialization/deserialization and 256-bit key hashing for
+//! `VK_KHR_pipeline_binary`.
+
+use vrooom_rast::{CullMode, FrontFace, PixelRect, SampleLocations, Viewport};
+use vrooom_vk::sys;
+
+use crate::depth_stencil::StencilFaceState;
+use crate::graphics::{
+    ColorBlendState, GraphicsPipelineLibraryPart, RawStageDesc, VertexAttrDesc, VertexBindingDesc,
+    MAX_COLOR_ATTACHMENTS,
+};
+
+/// Global key encoding target architecture and serialization format version so cached
+/// binaries never silently mismatch across ISA/ABI/format upgrades.
+pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V02"
+} else {
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V02"
+};
+const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC2";
+const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG2";
+
+pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
+    vrooom_jit::sha256_tagged(tag, payload)
+}
+
+struct BinWriter(Vec<u8>);
+
+impl BinWriter {
+    fn new(magic: &[u8; 8]) -> Self {
+        let mut v = Vec::with_capacity(512);
+        v.extend_from_slice(magic);
+        Self(v)
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.0.push(u8::from(v));
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
+    }
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn stage(&mut self, st: &Option<RawStageDesc>) {
+        match st {
+            None => self.bool(false),
+            Some(s) => {
+                self.bool(true);
+                self.str(&s.entry_name);
+                self.u32(s.words.len() as u32);
+                for &w in &s.words {
+                    self.u32(w);
+                }
+                self.u32(s.spec_overrides.len() as u32);
+                for &(k, v) in &s.spec_overrides {
+                    self.u32(k);
+                    self.u64(v);
+                }
+            }
+        }
+    }
+    fn stencil(&mut self, s: &StencilFaceState) {
+        self.u32(s.fail_op as u32);
+        self.u32(s.pass_op as u32);
+        self.u32(s.depth_fail_op as u32);
+        self.u32(s.compare_op as u32);
+        self.u32(s.compare_mask);
+        self.u32(s.write_mask);
+        self.u32(s.reference);
+    }
+    fn sample_locs(&mut self, sl: &Option<SampleLocations>) {
+        match sl {
+            None => self.bool(false),
+            Some(s) => {
+                self.bool(true);
+                self.u8(s.count);
+                for i in 0..4 {
+                    self.f32(s.offsets_f32[i].0);
+                    self.f32(s.offsets_f32[i].1);
+                }
+            }
+        }
+    }
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(buf: &'a [u8], expected_magic: &[u8; 8]) -> Option<Self> {
+        if buf.len() < 8 || &buf[0..8] != expected_magic {
+            return None;
+        }
+        Some(Self { buf, pos: 8 })
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+    fn finish(self) -> Option<()> {
+        (self.pos == self.buf.len()).then_some(())
+    }
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn i32(&mut self) -> Option<i32> {
+        Some(i32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_bits(self.u32()?))
+    }
+    fn str(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        if len > self.remaining() {
+            return None;
+        }
+        let bytes = self.take(len)?;
+        Some(std::str::from_utf8(bytes).ok()?.to_owned())
+    }
+    fn stage(&mut self) -> Option<Option<RawStageDesc>> {
+        if !self.bool()? {
+            return Some(None);
+        }
+        let entry_name = self.str()?;
+        let n_words = self.u32()? as usize;
+        if n_words.checked_mul(4).is_none_or(|b| b > self.remaining()) {
+            return None;
+        }
+        let mut words = Vec::with_capacity(n_words);
+        for _ in 0..n_words {
+            words.push(self.u32()?);
+        }
+        let n_spec = self.u32()? as usize;
+        if n_spec.checked_mul(12).is_none_or(|b| b > self.remaining()) {
+            return None;
+        }
+        let mut spec_overrides = Vec::with_capacity(n_spec);
+        for _ in 0..n_spec {
+            spec_overrides.push((self.u32()?, self.u64()?));
+        }
+        Some(Some(RawStageDesc {
+            words,
+            entry_name,
+            spec_overrides,
+        }))
+    }
+    fn stencil(&mut self) -> Option<StencilFaceState> {
+        Some(StencilFaceState {
+            fail_op: self.u32()? as sys::VkStencilOp,
+            pass_op: self.u32()? as sys::VkStencilOp,
+            depth_fail_op: self.u32()? as sys::VkStencilOp,
+            compare_op: self.u32()? as sys::VkCompareOp,
+            compare_mask: self.u32()?,
+            write_mask: self.u32()?,
+            reference: self.u32()?,
+        })
+    }
+    fn sample_locs(&mut self) -> Option<Option<SampleLocations>> {
+        if !self.bool()? {
+            return Some(None);
+        }
+        let count = self.u8()?.clamp(1, 4);
+        let mut coords = [(0.5f32, 0.5f32); 4];
+        for c in &mut coords {
+            *c = (self.f32()?, self.f32()?);
+        }
+        Some(Some(SampleLocations::from_f32(
+            count,
+            &coords[..count as usize],
+        )))
+    }
+}
+
+pub fn serialize_compute_binary(
+    words: &[u32],
+    entry_name: &str,
+    spec_key: &[(u32, u64)],
+    binding_remap: &[(u32, u32, u32)],
+) -> Vec<u8> {
+    let mut w = BinWriter::new(MAGIC_COMPUTE);
+    w.str(entry_name);
+    w.u32(words.len() as u32);
+    for &wd in words {
+        w.u32(wd);
+    }
+    w.u32(spec_key.len() as u32);
+    for &(k, v) in spec_key {
+        w.u32(k);
+        w.u64(v);
+    }
+    w.u32(binding_remap.len() as u32);
+    for &(s, b, d) in binding_remap {
+        w.u32(s);
+        w.u32(b);
+        w.u32(d);
+    }
+    w.0
+}
+
+pub fn deserialize_compute_binary(
+    data: &[u8],
+) -> Option<(Vec<u32>, String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>)> {
+    let mut r = BinReader::new(data, MAGIC_COMPUTE)?;
+    let entry_name = r.str()?;
+    let nw = r.u32()? as usize;
+    if nw.checked_mul(4).is_none_or(|b| b > r.remaining()) {
+        return None;
+    }
+    let mut words = Vec::with_capacity(nw);
+    for _ in 0..nw {
+        words.push(r.u32()?);
+    }
+    let ns = r.u32()? as usize;
+    if ns.checked_mul(12).is_none_or(|b| b > r.remaining()) {
+        return None;
+    }
+    let mut spec = Vec::with_capacity(ns);
+    for _ in 0..ns {
+        spec.push((r.u32()?, r.u64()?));
+    }
+    let nr = r.u32()? as usize;
+    if nr.checked_mul(12).is_none_or(|b| b > r.remaining()) {
+        return None;
+    }
+    let mut remap = Vec::with_capacity(nr);
+    for _ in 0..nr {
+        remap.push((r.u32()?, r.u32()?, r.u32()?));
+    }
+    r.finish()?;
+    Some((words, entry_name, spec, remap))
+}
+
+pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> {
+    let mut w = BinWriter::new(MAGIC_GRAPHICS);
+    w.u32(part.flags);
+    w.u32(part.binding_remap.len() as u32);
+    for &(s, b, d) in &part.binding_remap {
+        w.u32(s);
+        w.u32(b);
+        w.u32(d);
+    }
+    w.stage(&part.vs_raw);
+    w.stage(&part.gs_raw);
+    w.stage(&part.fs_raw);
+    w.u8(match part.cull_mode {
+        CullMode::None => 0,
+        CullMode::Front => 1,
+        CullMode::Back => 2,
+        CullMode::FrontAndBack => 3,
+    });
+    w.u8(match part.front_face {
+        FrontFace::CounterClockwise => 0,
+        FrontFace::Clockwise => 1,
+    });
+    w.u32(part.polygon_mode as u32);
+    w.bool(part.rasterizer_discard_enable);
+    w.bool(part.depth_clamp_enable);
+    w.bool(part.negative_one_to_one);
+    w.bool(part.depth_bias_enable);
+    w.f32(part.depth_bias_constant);
+    w.f32(part.depth_bias_clamp);
+    w.f32(part.depth_bias_slope);
+    w.f32(part.line_width);
+    w.u32(part.line_rasterization_mode);
+    w.bool(part.stippled_line_enable);
+    w.u32(part.line_stipple_factor);
+    w.u16(part.line_stipple_pattern);
+    w.bool(part.provoking_vertex_last);
+    w.u32(part.rasterization_stream);
+    match part.static_viewport {
+        None => w.bool(false),
+        Some(vp) => {
+            w.bool(true);
+            w.f32(vp.x);
+            w.f32(vp.y);
+            w.f32(vp.width);
+            w.f32(vp.height);
+            w.f32(vp.min_depth);
+            w.f32(vp.max_depth);
+            w.bool(vp.negative_one_to_one);
+        }
+    }
+    match part.static_scissor {
+        None => w.bool(false),
+        Some(sc) => {
+            w.bool(true);
+            w.i32(sc.min_x);
+            w.i32(sc.min_y);
+            w.i32(sc.max_x);
+            w.i32(sc.max_y);
+        }
+    }
+    for b in &part.vertex_bindings {
+        match b {
+            None => w.bool(false),
+            Some(vb) => {
+                w.bool(true);
+                w.u32(vb.binding);
+                w.u32(vb.stride);
+                w.u32(vb.input_rate as u32);
+                w.u32(vb.divisor);
+            }
+        }
+    }
+    w.u32(part.vertex_attr_count as u32);
+    for a in &part.vertex_attrs {
+        match a {
+            None => w.bool(false),
+            Some(va) => {
+                w.bool(true);
+                w.u32(va.location);
+                w.u32(va.binding);
+                w.u32(va.format as u32);
+                w.u32(va.offset);
+            }
+        }
+    }
+    w.u32(part.topology as u32);
+    w.bool(part.primitive_restart_enable);
+    w.bool(part.depth_test_enable);
+    w.bool(part.depth_write_enable);
+    w.u32(part.depth_compare_op as u32);
+    w.bool(part.stencil_test_enable);
+    w.stencil(&part.stencil_front);
+    w.stencil(&part.stencil_back);
+    w.bool(part.has_fs_multisample);
+    w.u32(part.fs_rasterization_samples);
+    w.bool(part.fs_sample_shading_enable);
+    w.f32(part.fs_min_sample_shading);
+    w.u32(part.fs_sample_mask);
+    w.bool(part.fs_sample_locations_enable);
+    w.sample_locs(&part.fs_static_sample_locations);
+    w.u32(part.color_blend_count as u32);
+    for bl in &part.blends {
+        w.bool(bl.enable);
+        w.u32(bl.src_color as u32);
+        w.u32(bl.dst_color as u32);
+        w.u32(bl.color_op as u32);
+        w.u32(bl.src_alpha as u32);
+        w.u32(bl.dst_alpha as u32);
+        w.u32(bl.alpha_op as u32);
+        w.u32(bl.write_mask);
+    }
+    match part.color_attachment_locations {
+        None => w.bool(false),
+        Some(locs) => {
+            w.bool(true);
+            for l in locs {
+                w.u32(l);
+            }
+        }
+    }
+    w.bool(part.logic_op_enable);
+    w.u32(part.logic_op as u32);
+    match part.static_blend_constants {
+        None => w.bool(false),
+        Some(bc) => {
+            w.bool(true);
+            for c in bc {
+                w.f32(c);
+            }
+        }
+    }
+    w.u32(part.rasterization_samples);
+    w.bool(part.sample_shading_enable);
+    w.f32(part.min_sample_shading);
+    w.u32(part.sample_mask);
+    w.bool(part.alpha_to_coverage_enable);
+    w.bool(part.alpha_to_one_enable);
+    w.bool(part.sample_locations_enable);
+    w.sample_locs(&part.static_sample_locations);
+    w.u32(part.dynamic_state_mask);
+    w.0
+}
+
+pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibraryPart> {
+    let mut r = BinReader::new(data, MAGIC_GRAPHICS)?;
+    let mut part = GraphicsPipelineLibraryPart::default();
+    part.flags = r.u32()?;
+    let nr = r.u32()? as usize;
+    if nr.checked_mul(12).is_none_or(|b| b > r.remaining()) {
+        return None;
+    }
+    part.binding_remap.reserve(nr);
+    for _ in 0..nr {
+        part.binding_remap.push((r.u32()?, r.u32()?, r.u32()?));
+    }
+    part.vs_raw = r.stage()?;
+    part.gs_raw = r.stage()?;
+    part.fs_raw = r.stage()?;
+    part.cull_mode = match r.u8()? {
+        1 => CullMode::Front,
+        2 => CullMode::Back,
+        3 => CullMode::FrontAndBack,
+        _ => CullMode::None,
+    };
+    part.front_face = match r.u8()? {
+        1 => FrontFace::Clockwise,
+        _ => FrontFace::CounterClockwise,
+    };
+    part.polygon_mode = r.u32()? as sys::VkPolygonMode;
+    part.rasterizer_discard_enable = r.bool()?;
+    part.depth_clamp_enable = r.bool()?;
+    part.negative_one_to_one = r.bool()?;
+    part.depth_bias_enable = r.bool()?;
+    part.depth_bias_constant = r.f32()?;
+    part.depth_bias_clamp = r.f32()?;
+    part.depth_bias_slope = r.f32()?;
+    part.line_width = r.f32()?;
+    part.line_rasterization_mode = r.u32()?;
+    part.stippled_line_enable = r.bool()?;
+    part.line_stipple_factor = r.u32()?;
+    part.line_stipple_pattern = r.u16()?;
+    part.provoking_vertex_last = r.bool()?;
+    part.rasterization_stream = r.u32()?;
+    part.static_viewport = if r.bool()? {
+        Some(Viewport {
+            x: r.f32()?,
+            y: r.f32()?,
+            width: r.f32()?,
+            height: r.f32()?,
+            min_depth: r.f32()?,
+            max_depth: r.f32()?,
+            negative_one_to_one: r.bool()?,
+        })
+    } else {
+        None
+    };
+    part.static_scissor = if r.bool()? {
+        Some(PixelRect {
+            min_x: r.i32()?,
+            min_y: r.i32()?,
+            max_x: r.i32()?,
+            max_y: r.i32()?,
+        })
+    } else {
+        None
+    };
+    for slot in &mut part.vertex_bindings {
+        *slot = if r.bool()? {
+            Some(VertexBindingDesc {
+                binding: r.u32()?,
+                stride: r.u32()?,
+                input_rate: r.u32()? as sys::VkVertexInputRate,
+                divisor: r.u32()?,
+            })
+        } else {
+            None
+        };
+    }
+    part.vertex_attr_count = (r.u32()? as usize).min(16);
+    for slot in &mut part.vertex_attrs {
+        *slot = if r.bool()? {
+            Some(VertexAttrDesc {
+                location: r.u32()?,
+                binding: r.u32()?,
+                format: r.u32()? as sys::VkFormat,
+                offset: r.u32()?,
+            })
+        } else {
+            None
+        };
+    }
+    part.topology = r.u32()? as sys::VkPrimitiveTopology;
+    part.primitive_restart_enable = r.bool()?;
+    part.depth_test_enable = r.bool()?;
+    part.depth_write_enable = r.bool()?;
+    part.depth_compare_op = r.u32()? as sys::VkCompareOp;
+    part.stencil_test_enable = r.bool()?;
+    part.stencil_front = r.stencil()?;
+    part.stencil_back = r.stencil()?;
+    part.has_fs_multisample = r.bool()?;
+    part.fs_rasterization_samples = r.u32()?;
+    part.fs_sample_shading_enable = r.bool()?;
+    part.fs_min_sample_shading = r.f32()?;
+    part.fs_sample_mask = r.u32()?;
+    part.fs_sample_locations_enable = r.bool()?;
+    part.fs_static_sample_locations = r.sample_locs()?;
+    part.color_blend_count = (r.u32()? as usize).min(MAX_COLOR_ATTACHMENTS);
+    for bl in &mut part.blends {
+        *bl = ColorBlendState {
+            enable: r.bool()?,
+            src_color: r.u32()? as sys::VkBlendFactor,
+            dst_color: r.u32()? as sys::VkBlendFactor,
+            color_op: r.u32()? as sys::VkBlendOp,
+            src_alpha: r.u32()? as sys::VkBlendFactor,
+            dst_alpha: r.u32()? as sys::VkBlendFactor,
+            alpha_op: r.u32()? as sys::VkBlendOp,
+            write_mask: r.u32()?,
+        };
+    }
+    part.color_attachment_locations = if r.bool()? {
+        let mut locs = [0u32; MAX_COLOR_ATTACHMENTS];
+        for l in &mut locs {
+            *l = r.u32()?;
+        }
+        Some(locs)
+    } else {
+        None
+    };
+    part.logic_op_enable = r.bool()?;
+    part.logic_op = r.u32()? as sys::VkLogicOp;
+    part.static_blend_constants = if r.bool()? {
+        Some([r.f32()?, r.f32()?, r.f32()?, r.f32()?])
+    } else {
+        None
+    };
+    part.rasterization_samples = r.u32()?;
+    part.sample_shading_enable = r.bool()?;
+    part.min_sample_shading = r.f32()?;
+    part.sample_mask = r.u32()?;
+    part.alpha_to_coverage_enable = r.bool()?;
+    part.alpha_to_one_enable = r.bool()?;
+    part.sample_locations_enable = r.bool()?;
+    part.static_sample_locations = r.sample_locs()?;
+    part.dynamic_state_mask = r.u32()?;
+    r.finish()?;
+    Some(part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_binary_rejects_crafted_huge_counts_and_trailing_bytes() {
+        // Crafted short compute binary header with u32::MAX spirv word count must return None
+        // immediately without attempting a multi-gigabyte Vec::with_capacity allocation!
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(MAGIC_COMPUTE);
+        crafted.extend_from_slice(&u32::MAX.to_le_bytes()); // huge spirv word count
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+        assert!(deserialize_compute_binary(&crafted).is_none());
+
+        // Round-trip graphics partial binary preserves rasterization_stream and rejects trailing garbage.
+        let mut part = GraphicsPipelineLibraryPart::default();
+        part.rasterization_stream = 2;
+        part.rasterization_samples = 4;
+        let encoded = serialize_graphics_binary(&part);
+        let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
+        assert_eq!(decoded.rasterization_stream, 2);
+        assert_eq!(decoded.rasterization_samples, 4);
+
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0xAA);
+        assert!(
+            deserialize_graphics_binary(&with_trailing).is_none(),
+            "trailing garbage bytes must be rejected"
+        );
+    }
+}

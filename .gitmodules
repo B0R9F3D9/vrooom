@@ -1,0 +1,27 @@
+[submodule "third_party/Vulkan-Headers"]
+	path = third_party/Vulkan-Headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git
+[submodule "third_party/SPIRV-Headers"]
+	path = third_party/SPIRV-Headers
+	url = https://github.com/KhronosGroup/SPIRV-Headers.git
+[submodule "third_party/vulkan-object"]
+	path = third_party/vulkan-object
+	url = https://github.com/KhronosGroup/vulkan-object.git
+[submodule "third_party/Vulkan-Loader"]
+	path = third_party/Vulkan-Loader
+	url = https://github.com/KhronosGroup/Vulkan-Loader.git
+[submodule "third_party/Vulkan-Tools"]
+	path = third_party/Vulkan-Tools
+	url = https://github.com/KhronosGroup/Vulkan-Tools.git
+[submodule "third_party/vkcube"]
+	path = third_party/vkcube
+	url = https://github.com/krh/vkcube.git
+[submodule "third_party/VK-GL-CTS"]
+	path = third_party/VK-GL-CTS
+	url = https://github.com/KhronosGroup/VK-GL-CTS.git
+[submodule "third_party/Vulkan-Samples"]
+	path = third_party/Vulkan-Samples
+	url = https://github.com/KhronosGroup/Vulkan-Samples.git
+[submodule "third_party/MotionMark"]
+	path = third_party/MotionMark
+	url = https://github.com/WebKit/MotionMark.git

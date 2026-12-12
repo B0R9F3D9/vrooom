@@ -1,0 +1,10 @@
+/target
+/third_party/android_crates
+**/*.rs.bk
+vrooom_icd.json
+vrooom_icd_release.json
+*.png
+*.spv
+.DS_Store
+__pycache__/
+*.pyc

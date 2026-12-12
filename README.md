@@ -1,0 +1,65 @@
+# VROOOM — **V**ulkan **R**ust **O**ut-**o**f-**O**rder **M**achine
+
+> *"No OOM in VROOOM."*
+
+**VROOOM** is a 64-bit software Vulkan 1.4 Installable Client Driver (ICD) written in Rust (+ minimal C Wayland/XCB WSI), powered by **Cranelift** for wide-wave SIMD shader & sampler JIT compilation and direct-threaded command buffer replay.
+
+## Key Architectural Pillars
+
+- **Spec-Driven Boilerplate**: Uses official Khronos submodules (`Vulkan-Headers`, `SPIRV-Headers`, `vulkan-object`, `Vulkan-Loader`, `Vulkan-Tools`) with `bindgen` + Khronos `BaseGenerator` (`VulkanObject`) to generate C-ABI bindings, ICD v7 dispatch tables, panic-safe trampolines, `vkCmd*` token opcodes, format tables, and SPIR-V grammar tables.
+- **Bounded Allocation & Shared Multi-Buffered JIT Arena**: Pre-allocated generational object pools, 64B-aligned chained command token slabs, 512B bin blocks, 128B cache-line-padded lock-free rings, and a shared per-device W^X `JitArenaPool` with SHA-256 content-addressed shader/sampler caching and epoch reclamation (routing OOM cleanly to `VK_ERROR_OUT_OF_HOST_MEMORY`).
+- **Out-of-Order Multicore Scheduler**: Per-device Command Processor (CP) thread + fixed-size worker pool (`SuperTileScheduler` supporting up to 8K render targets, `ParallelGeomBatch`, dedicated `ComputeUnit`s with 64 KiB LDS) with adaptive backpressure ("join the party").
+- **Configurable Wide-Wave SIMD via Cranelift**: Logical wave widths (`W ∈ {4, 16, 64}` — 1 quad, 4×4 half-tile, or full 8×8 tile) lowered to 128-bit Cranelift `F32X4`/`I32X4` vectors, with 4× MSAA, Geometry Shaders, Transform Feedback, ASTC/ETC2/YCbCr, and `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`.
+- **Desktop & Android WSI**: Wayland (`VK_KHR_wayland_surface`, `zwp_linux_dmabuf_v1` + `wl_shm` fallback), X11/XCB (`VK_KHR_xcb_surface`, `MIT-SHM` + `xcb_put_image`), `VK_EXT_headless_surface` for CI/CTS, and Android 18 SP-HAL (`vulkan.vrooom.so`).
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture and milestone roadmap.
+
+## Quick Start (Linux Host)
+
+Pre-generated Vulkan 1.4 / SPIR-V bindings are checked into the repo, so you do **not** need git submodules just to build and test VROOOM.
+
+### Prerequisites
+- Rust toolchain (`cargo`, `rustc`)
+- `clang`, `wayland-scanner`, `wayland-protocols`, `libwayland-dev`, `libxcb1-dev`, `libxcb-shm0-dev`
+- For E2E tests / inspection: `libvulkan-dev`, `vulkan-tools` (`vulkaninfo`), `glslang-tools` (`glslangValidator`)
+
+### 1. Build the Release ICD & Run Unit Tests
+```bash
+cargo build --workspace --release
+cargo test --workspace --release
+```
+
+### 2. Generate the ICD Manifest & Verify with `vulkaninfo`
+```bash
+sed -e "s|@LIBRARY_PATH@|$PWD/target/release/libvulkan_vrooom.so|g" \
+    -e "s|@API_VERSION@|1.4.369|g" \
+    vrooom_icd.json.in > vrooom_icd_release.json
+
+VK_DRIVER_FILES=$PWD/vrooom_icd_release.json vulkaninfo --summary
+```
+
+### 3. Run Local C E2E Test Suite
+```bash
+./scripts/run_vk_tests.sh --driver vrooom --suite local
+# Optional: test all three wave widths (4, 16, 64) or compare with Lavapipe:
+./scripts/run_vk_tests.sh --driver both --suite local --wave-width 64
+```
+
+### 4. Android Build & Standalone Smoke Test
+See [docs/ANDROID.md](docs/ANDROID.md) for AOSP `Android.bp` integration, Vulkan HAL (`vulkan.vrooom.so`) setup, and running `vrooom_android_smoke` on an Android device.
+
+### Optional: Regenerate Spec-Driven Bindings
+Requires `--recursive` submodules (`Vulkan-Headers`, `SPIRV-Headers`, `vulkan-object`) and `bindgen`:
+```bash
+./scripts/codegen.sh
+```
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
+Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules).
+
+## License
+
+VROOOM is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.

@@ -1,0 +1,37 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/vrooom-vk",
+    "crates/vrooom-spirv",
+    "crates/vrooom-sched",
+    "crates/vrooom-cmd",
+    "crates/vrooom-jit",
+    "crates/vrooom-rast",
+    "crates/vrooom-icd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Google LLC"]
+description = "VROOOM — Vulkan Rust Out-of-Order Machine (software Vulkan ICD with Cranelift JIT)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16

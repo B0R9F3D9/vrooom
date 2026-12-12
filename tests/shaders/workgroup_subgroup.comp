@@ -1,0 +1,247 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_quad : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct SharedMeta {
+    uint tag;
+    uint sum;
+    uint max_v;
+    uint min_v;
+    uint and_v;
+    uint or_v;
+    uint xor_v;
+    uint cas_winner;
+};
+
+shared float s_tile[16][17];
+shared SharedMeta s_meta;
+
+layout(std430, set = 0, binding = 0) readonly buffer InMat {
+    float src[];
+} in_buf;
+
+layout(std430, set = 0, binding = 1) writeonly buffer OutMat {
+    float dst[];
+} out_buf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer Results {
+    // Per-workgroup atomic verification (64 workgroups * 8 uints)
+    uint wg_atomics[64 * 8];
+    // Subgroup verification results written by WG (0, 0)
+    uint sg_res[48];
+    float sg_fres[8];
+} res_buf;
+
+layout(push_constant) uniform PC {
+    uint width;   // 256 (16 WGs * 16)
+    uint height;  // 64  (4  WGs * 16)
+    uint dyn_id;  // 3
+} pc;
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint lid = gl_LocalInvocationIndex; // 0..255
+    uint gx = gl_WorkGroupID.x * 16u + lx;
+    uint gy = gl_WorkGroupID.y * 16u + ly;
+    uint wg_flat = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+
+    // 1. Initialize shared struct and load 16x16 tile into LDS
+    if (lid == 0u) {
+        s_meta.tag = 0xCAFE0000u | wg_flat;
+        s_meta.sum = 0u;
+        s_meta.max_v = 0u;
+        s_meta.min_v = 0xFFFFFFFFu;
+        s_meta.and_v = 0xFFFFFFFFu;
+        s_meta.or_v = 0u;
+        s_meta.xor_v = 0u;
+        s_meta.cas_winner = 0u;
+    }
+    s_tile[ly][lx] = in_buf.src[gy * pc.width + gx];
+    barrier();
+
+    // 2. Write transposed tile out (dimensions become height x width)
+    uint tx = gl_WorkGroupID.y * 16u + lx;
+    uint ty = gl_WorkGroupID.x * 16u + ly;
+    out_buf.dst[ty * pc.height + tx] = s_tile[lx][ly];
+
+    // 3. Exercise all 32-bit workgroup shared atomics across all 256 lanes
+    atomicAdd(s_meta.sum, lid + 1u);
+    atomicMax(s_meta.max_v, (lid ^ 0x5Au) + wg_flat);
+    atomicMin(s_meta.min_v, lid + 10u + wg_flat);
+    atomicAnd(s_meta.and_v, 0xFFFF00FFu | (lid << 8u));
+    atomicOr(s_meta.or_v, 1u << (lid & 31u));
+    atomicXor(s_meta.xor_v, lid); // XOR of 0..255 == 0, plus add unique per-WG check below
+    if (lid == 77u) {
+        atomicXor(s_meta.xor_v, 0x12340000u | wg_flat);
+    }
+    atomicCompSwap(s_meta.cas_winner, 0u, lid + 1000u);
+    barrier();
+
+    if (lid == 0u) {
+        uint base = wg_flat * 8u;
+        res_buf.wg_atomics[base + 0u] = s_meta.tag;
+        res_buf.wg_atomics[base + 1u] = s_meta.sum;
+        res_buf.wg_atomics[base + 2u] = s_meta.max_v;
+        res_buf.wg_atomics[base + 3u] = s_meta.min_v;
+        res_buf.wg_atomics[base + 4u] = s_meta.and_v;
+        res_buf.wg_atomics[base + 5u] = s_meta.or_v;
+        res_buf.wg_atomics[base + 6u] = s_meta.xor_v;
+        res_buf.wg_atomics[base + 7u] = s_meta.cas_winner;
+    }
+
+    // 4. Exhaustive subgroup operations in WG (0, 0), subgroup 0 (lid 0..3) and subgroup 5 (lid 20..23)
+    if (wg_flat == 0u) {
+        uint sl = gl_SubgroupInvocationID;
+        bool elected = subgroupElect();
+        bool v_all_t = subgroupAll(lid < 4u);
+        bool v_all_f = subgroupAll(lid < 3u);
+        bool v_any_t = subgroupAny(lid == 3u);
+        bool v_any_f = subgroupAny(lid == 99u);
+        bool v_eq_t  = subgroupAllEqual(gl_SubgroupID);
+        bool v_eq_f  = subgroupAllEqual(lid);
+
+        uvec4 bal = subgroupBallot(sl >= 2u);
+        bool inv_bal = subgroupInverseBallot(uvec4(0xAu, 0u, 0u, 0u));
+        bool bit_ext_t = subgroupBallotBitExtract(uvec4(0xAu, 0u, 0u, 0u), 3u);
+        bool bit_ext_f = subgroupBallotBitExtract(uvec4(0xAu, 0u, 0u, 0u), 2u);
+        uint bit_cnt = subgroupBallotBitCount(uvec4(0xDu, 0u, 0u, 0u));
+        uint inc_cnt = subgroupBallotInclusiveBitCount(uvec4(0xDu, 0u, 0u, 0u));
+        uint exc_cnt = subgroupBallotExclusiveBitCount(uvec4(0xDu, 0u, 0u, 0u));
+        uint flsb = subgroupBallotFindLSB(uvec4(0xCu, 0u, 0u, 0u));
+        uint fmsb = subgroupBallotFindMSB(uvec4(0xCu, 0u, 0u, 0u));
+
+        uint bcast_s = subgroupBroadcast(sl + 10u, 2u);
+        uint bcast_d = subgroupBroadcast(sl + 10u, pc.dyn_id);
+
+        uint shuf = subgroupShuffle(sl + 30u, 3u - sl);
+        uint shuf_xor = subgroupShuffleXor(sl + 40u, 1u);
+        uint shuf_up = subgroupShuffleUp(sl + 50u, 1u);
+        uint shuf_dn = subgroupShuffleDown(sl + 60u, 2u);
+
+        uint s_add = subgroupAdd(sl + 1u);
+        uint s_mul = subgroupMul(sl + 1u);
+        uint s_min = subgroupMin(sl + 5u);
+        uint s_max = subgroupMax(sl + 5u);
+        uint s_and = subgroupAnd(0xF0u | (1u << sl));
+        uint s_or  = subgroupOr(1u << sl);
+        uint xval  = (sl == 0u) ? 7u : ((sl == 1u) ? 11u : ((sl == 2u) ? 13u : 19u));
+        uint s_xor = subgroupXor(xval);
+        uint s_inc = subgroupInclusiveAdd(sl + 1u);
+        uint s_exc = subgroupExclusiveAdd(sl + 1u);
+        uint s_cl2 = subgroupClusteredAdd(sl + 1u, 2u);
+
+        float f_add = subgroupAdd(float(sl) + 0.5);
+        float f_inc = subgroupInclusiveAdd(float(sl) + 1.0);
+        float f_exc = subgroupExclusiveAdd(float(sl) + 1.0);
+        float f_min = subgroupMin(float(sl) - 1.5);
+        float f_max = subgroupMax(float(sl) - 1.5);
+
+        uint q_bc = subgroupQuadBroadcast(sl + 70u, 2u);
+        uint q_sh = subgroupQuadSwapHorizontal(sl + 80u);
+        uint q_sv = subgroupQuadSwapVertical(sl + 80u);
+        uint q_sd = subgroupQuadSwapDiagonal(sl + 80u);
+
+        // Divergent branch subgroup tests
+        uint div_bal = 0u;
+        uint div_add = 0u;
+        uint div_all = 0u;
+        uint div_any = 0u;
+        if ((sl & 1u) == 0u) {
+            div_bal = subgroupBallot(true).x;
+            div_add = subgroupAdd(sl + 10u);
+            div_all = subgroupAll(sl != 1u) ? 1u : 0u;
+            div_any = subgroupAny(sl == 1u) ? 1u : 0u;
+        }
+        uint div_first = 0u;
+        if (sl >= 1u) {
+            div_first = subgroupBroadcastFirst(sl + 20u);
+        }
+
+        if (lid == 0u) {
+            res_buf.sg_res[0] = gl_SubgroupSize;
+            res_buf.sg_res[1] = gl_NumSubgroups;
+            res_buf.sg_res[2] = gl_SubgroupID;
+            res_buf.sg_res[3] = sl;
+            res_buf.sg_res[4] = elected ? 1u : 0u;
+            res_buf.sg_res[5] = v_all_t ? 1u : 0u;
+            res_buf.sg_res[6] = v_all_f ? 1u : 0u;
+            res_buf.sg_res[7] = v_any_t ? 1u : 0u;
+            res_buf.sg_res[8] = v_any_f ? 1u : 0u;
+            res_buf.sg_res[9] = v_eq_t ? 1u : 0u;
+            res_buf.sg_res[10] = v_eq_f ? 1u : 0u;
+            res_buf.sg_res[11] = bal.x;
+            res_buf.sg_res[12] = inv_bal ? 1u : 0u;
+            res_buf.sg_res[13] = bit_ext_t ? 1u : 0u;
+            res_buf.sg_res[14] = bit_ext_f ? 1u : 0u;
+            res_buf.sg_res[15] = bit_cnt;
+            res_buf.sg_res[16] = flsb;
+            res_buf.sg_res[17] = fmsb;
+            res_buf.sg_res[18] = bcast_s;
+            res_buf.sg_res[19] = bcast_d;
+            res_buf.sg_res[20] = shuf;
+            res_buf.sg_res[21] = shuf_xor;
+            res_buf.sg_res[22] = s_add;
+            res_buf.sg_res[23] = s_mul;
+            res_buf.sg_res[24] = s_min;
+            res_buf.sg_res[25] = s_max;
+            res_buf.sg_res[26] = s_and;
+            res_buf.sg_res[27] = s_or;
+            res_buf.sg_res[28] = s_xor;
+            res_buf.sg_res[29] = q_bc;
+            res_buf.sg_res[30] = q_sh;
+            res_buf.sg_res[31] = q_sv;
+            res_buf.sg_res[32] = q_sd;
+            res_buf.sg_res[33] = div_bal;
+            res_buf.sg_res[34] = div_add;
+            res_buf.sg_res[35] = div_all;
+            res_buf.sg_res[36] = div_any;
+            res_buf.sg_fres[0] = f_add;
+            res_buf.sg_fres[3] = f_min;
+            res_buf.sg_fres[4] = f_max;
+        }
+        if (lid == 1u) {
+            res_buf.sg_res[37] = elected ? 1u : 0u;
+            res_buf.sg_res[38] = inv_bal ? 1u : 0u;
+            res_buf.sg_res[39] = shuf_dn;
+            res_buf.sg_res[40] = div_first;
+        }
+        if (lid == 2u) {
+            res_buf.sg_res[41] = inc_cnt;
+            res_buf.sg_res[42] = exc_cnt;
+            res_buf.sg_res[43] = shuf_up;
+            res_buf.sg_res[44] = gl_SubgroupEqMask.x | (gl_SubgroupLtMask.x << 8u)
+                               | (gl_SubgroupLeMask.x << 16u) | (gl_SubgroupGtMask.x << 24u);
+            res_buf.sg_res[45] = gl_SubgroupGeMask.x | (s_cl2 << 8u) | (s_inc << 16u) | (s_exc << 24u);
+            res_buf.sg_fres[1] = f_inc;
+            res_buf.sg_fres[2] = f_exc;
+        }
+        if (lid == 23u) {
+            // Subgroup 5, lane 3
+            res_buf.sg_res[46] = gl_SubgroupID;
+            res_buf.sg_res[47] = sl;
+        }
+    }
+}

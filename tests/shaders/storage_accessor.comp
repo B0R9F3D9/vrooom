@@ -1,0 +1,43 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D img_rgba8;
+layout(set = 0, binding = 1, rgba16f) uniform image2D img_rgba16f;
+layout(set = 0, binding = 2, rgba32f) uniform image2D img_rgba32f;
+layout(set = 0, binding = 3, r32ui) uniform uimage2D img_r32ui;
+layout(set = 0, binding = 4, rgba32f) uniform imageBuffer buf_rgba32f;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    int idx = xy.y * 8 + xy.x;
+
+    vec4 c8 = imageLoad(img_rgba8, xy);
+    imageStore(img_rgba8, xy, vec4(1.0 - c8.r, c8.g * 0.5, c8.b + 0.25, 1.0));
+
+    vec4 c16 = imageLoad(img_rgba16f, xy);
+    imageStore(img_rgba16f, xy, c16 * vec4(2.0, -1.0, 0.5, 1.0) + vec4(0.25, 0.5, 0.0, 0.0));
+
+    vec4 c32 = imageLoad(img_rgba32f, xy);
+    imageStore(img_rgba32f, xy, vec4(c32.x + float(xy.x), c32.y + float(xy.y), c32.z * 3.0, c32.w));
+
+    uvec4 u = imageLoad(img_r32ui, xy);
+    imageStore(img_r32ui, xy, uvec4((u.x ^ 0xA5A50000u) + uint(idx), 0u, 0u, 1u));
+
+    vec4 tb = imageLoad(buf_rgba32f, idx);
+    imageStore(buf_rgba32f, idx, vec4(tb.x * 2.0, tb.y + 1.0, float(idx), 1.0));
+}

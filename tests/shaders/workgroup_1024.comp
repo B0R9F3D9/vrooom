@@ -1,0 +1,62 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#version 460
+// Stress test: maxComputeWorkGroupInvocations = 1024 AND full 64 KiB LDS (65536 bytes),
+// with a 10-iteration parallel tree reduction containing barrier() inside a for loop,
+// dispatched across 256 concurrent workgroups via atomic CU pull!
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+// 15360 * 4 = 61440 bytes + 1024 * 4 = 4096 bytes => EXACTLY 65536 bytes (64 KiB)!
+shared uint s_bulk[15360];
+shared uint s_red[1024];
+
+layout(std430, set = 0, binding = 0) writeonly buffer OutSums {
+    uint wg_sums[256];
+    uint wg_bulk_checks[256];
+} dst;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    // Touch the full 64 KiB LDS (15 elements per invocation = 15360 uints) to prove
+    // full 64 KiB addressing and zero crosstalk between concurrent workgroups on CUs.
+    for (uint k = 0u; k < 15u; ++k) {
+        uint idx = k * 1024u + lid;
+        s_bulk[idx] = (wg * 131u) + idx;
+    }
+    s_red[lid] = (wg + 1u) + lid;
+    barrier();
+
+    // Cross-lane read from the far end of the 64 KiB LDS after barrier
+    uint far_idx = 15359u - lid;
+    uint far_val = s_bulk[far_idx];
+    uint expected_far = (wg * 131u) + far_idx;
+    if (lid == 0u) {
+        dst.wg_bulk_checks[wg] = (far_val == expected_far) ? 0x900D0000u | wg : far_val;
+    }
+
+    // 10-step parallel tree reduction (512, 256, 128, 64, 32, 16, 8, 4, 2, 1) with barrier in loop!
+    for (uint stride = 512u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_red[lid] += s_red[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        dst.wg_sums[wg] = s_red[0];
+    }
+}

@@ -1,0 +1,223 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#version 460
+// Milestone 3f compute shader: Specialization Constants, Helper Function Inlining
+// (value/out/inout/nested/divergent-return), OpSwitch (grouped + fallthrough + if-break),
+// Bitfield, Extended-Mul/Carry/Borrow, Pack/Unpack, and GLSL450 Math/Matrix ops.
+
+layout(constant_id = 0) const uint K_SCALE = 1u;
+layout(constant_id = 1) const float K_BIAS = 0.0;
+layout(constant_id = 2) const bool K_ENABLE = false;
+layout(local_size_x_id = 3) in;
+
+const uint K_DERIVED = K_SCALE * 3u + 1u; // OpSpecConstantOp!
+
+layout(std430, set = 0, binding = 0) writeonly buffer OutBuf {
+    uint u_res[64];
+    float f_res[64];
+} dst;
+
+// Nested helper with inout + out params and divergent early return
+uint inner_step(uint x, inout uint acc, out uint doubled) {
+    doubled = x * 2u;
+    if ((x & 1u) == 0u) {
+        acc += x + 100u;
+        return x + 10u;
+    }
+    acc += x;
+    return x + 20u;
+}
+
+uint outer_helper(uint lane, inout uint total) {
+    uint d1 = 0u;
+    uint d2 = 0u;
+    uint a = inner_step(lane, total, d1);
+    uint b = inner_step(lane + 1u, total, d2);
+    return a + b + d1 + d2;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+
+    // 1. Divergent OpSwitch with grouped cases, fallthrough, conditional break, and default!
+    uint sw = 0u;
+    switch (lid & 7u) {
+        case 0u:
+        case 1u:
+            sw = 100u + lid;
+            break;
+        case 2u:
+            sw += 10u;
+            // fallthrough to case 3!
+        case 3u:
+            sw += 20u;
+            break;
+        case 4u:
+            if (lid >= 4u) {
+                sw = 44u;
+                break;
+            }
+            sw = 999u;
+            break;
+        default:
+            sw = 700u + (lid & 7u);
+            break;
+    }
+    if (lid < 8u) {
+        dst.u_res[lid] = sw;
+    }
+
+    // 2. Helper function inlining with divergent lanes (lanes 0..3)
+    uint acc = 5u;
+    uint hret = outer_helper(lid, acc);
+    if (lid < 4u) {
+        dst.u_res[8u + lid * 2u] = hret;
+        dst.u_res[9u + lid * 2u] = acc;
+    }
+
+    if (lid == 0u) {
+        // 3. Specialization constants & LocalSizeId
+        dst.u_res[16] = K_SCALE;
+        dst.u_res[17] = K_DERIVED;
+        dst.u_res[18] = K_ENABLE ? 1u : 0u;
+        dst.u_res[19] = gl_WorkGroupSize.x;
+        dst.f_res[0]  = K_BIAS;
+
+        // 4. Bitfield ops + FindLSB / FindMSB
+        dst.u_res[20] = bitfieldInsert(0x12345678u, 0xABCu, 8, 12); // 0x123ABC78
+        dst.u_res[21] = bitfieldExtract(0x123ABC78u, 8, 12);        // 0xABC
+        dst.u_res[22] = uint(bitfieldExtract(int(0x00000F00u), 8, 4)); // -1 (0xFFFFFFFF)
+        dst.u_res[23] = bitfieldReverse(0x12345678u);               // 0x1E6A2C48
+        dst.u_res[24] = uint(bitCount(0xF0F055AAu));                // 16
+        dst.u_res[25] = uint(findLSB(0x00108000u));                 // 15
+        dst.u_res[26] = uint(findLSB(0u));                          // -1 (0xFFFFFFFF)
+        dst.u_res[27] = uint(findMSB(0x00108000u));                 // 20
+        dst.u_res[28] = uint(findMSB(-2));                          // 0
+        dst.u_res[29] = uint(findMSB(-1));                          // -1 (0xFFFFFFFF)
+
+        // 5. Extended mul / carry / borrow
+        uint um_hi = 0u, um_lo = 0u;
+        umulExtended(0x10000000u, 0x20u, um_hi, um_lo); // 0x2_0000_0000 => hi=2, lo=0
+        dst.u_res[30] = um_hi;
+        dst.u_res[31] = um_lo;
+
+        int sm_hi = 0, sm_lo = 0;
+        imulExtended(-0x10000000, 0x20, sm_hi, sm_lo); // -0x2_0000_0000 => hi=-2, lo=0
+        dst.u_res[32] = uint(sm_hi);
+        dst.u_res[33] = uint(sm_lo);
+
+        uint carry = 0u;
+        uint csum = uaddCarry(0xFFFFFFFEu, 5u, carry); // sum=3, carry=1
+        dst.u_res[34] = csum;
+        dst.u_res[35] = carry;
+
+        uint borrow = 0u;
+        uint bdiff = usubBorrow(3u, 5u, borrow); // diff=0xFFFFFFFE, borrow=1
+        dst.u_res[36] = bdiff;
+        dst.u_res[37] = borrow;
+
+        // 6. Pack / Unpack roundtrips
+        uint p_u2x16 = packUnorm2x16(vec2(0.0, 1.0));
+        vec2 u_u2x16 = unpackUnorm2x16(p_u2x16);
+        uint p_s2x16 = packSnorm2x16(vec2(-1.0, 0.5));
+        vec2 u_s2x16 = unpackSnorm2x16(p_s2x16);
+        uint p_u4x8  = packUnorm4x8(vec4(0.0, 1.0, 0.5, 0.25));
+        vec4 u_u4x8  = unpackUnorm4x8(p_u4x8);
+        uint p_s4x8  = packSnorm4x8(vec4(-1.0, 0.0, 0.5, 1.0));
+        vec4 u_s4x8  = unpackSnorm4x8(p_s4x8);
+        uint p_h2x16 = packHalf2x16(vec2(-3.5, 6.25));
+        vec2 u_h2x16 = unpackHalf2x16(p_h2x16);
+
+        dst.u_res[38] = p_u2x16;
+        dst.f_res[1]  = u_u2x16.x;
+        dst.f_res[2]  = u_u2x16.y;
+        dst.f_res[3]  = u_s2x16.x;
+        dst.f_res[4]  = u_s2x16.y;
+        dst.f_res[5]  = u_u4x8.y;
+        dst.f_res[6]  = u_u4x8.z;
+        dst.f_res[7]  = u_s4x8.x;
+        dst.f_res[8]  = u_s4x8.w;
+        dst.f_res[9]  = u_h2x16.x;
+        dst.f_res[10] = u_h2x16.y;
+
+        // 7. GLSL450 Math, Hyperbolic, Round, Step, SmoothStep, Vector ops
+        dst.f_res[11] = round(2.6);          // 3.0
+        dst.f_res[12] = roundEven(2.5);      // 2.0 (banker's rounding!)
+        dst.f_res[13] = roundEven(3.5);      // 4.0
+        dst.f_res[14] = sign(-4.2);          // -1.0
+        dst.u_res[39] = uint(sign(-7));      // -1 (0xFFFFFFFF)
+        dst.f_res[15] = degrees(radians(90.0)); // 90.0
+        dst.f_res[16] = step(0.5, 0.75);     // 1.0
+        dst.f_res[17] = smoothstep(0.0, 2.0, 1.0); // 0.5
+        dst.f_res[18] = distance(vec3(1.0, 2.0, 3.0), vec3(4.0, 6.0, 3.0)); // 5.0
+        vec3 cr = cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+        dst.f_res[19] = cr.z;                // 1.0
+        vec3 rf = reflect(vec3(1.0, -1.0, 0.0), vec3(0.0, 1.0, 0.0));
+        dst.f_res[20] = rf.y;                // +1.0
+        vec3 rr = refract(vec3(0.0, -1.0, 0.0), vec3(0.0, 1.0, 0.0), 0.75);
+        dst.f_res[21] = rr.y;                // -1.0
+        vec3 ff = faceforward(vec3(0.0, 1.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 1.0, 0.0));
+        dst.f_res[22] = ff.y;                // -1.0
+
+        dst.f_res[23] = sinh(0.5);
+        dst.f_res[24] = cosh(0.5);
+        dst.f_res[25] = tanh(0.5);
+        dst.f_res[26] = asinh(sinh(0.5));    // 0.5
+        dst.f_res[27] = acosh(cosh(1.2));    // 1.2
+        dst.f_res[28] = atanh(tanh(0.4));    // 0.4
+        dst.f_res[29] = asin(0.5);           // pi/6
+        dst.f_res[30] = acos(0.5);           // pi/3
+        dst.f_res[31] = atan(1.0);           // pi/4
+
+        // 8. Modf / Frexp / Ldexp
+        float whole_p = 0.0;
+        float frac_p = modf(3.75, whole_p);
+        dst.f_res[32] = frac_p;              // 0.75
+        dst.f_res[33] = whole_p;             // 3.0
+
+        int fexp = 0;
+        float fsig = frexp(12.0, fexp);      // 0.75 * 2^4
+        dst.f_res[34] = fsig;                // 0.75
+        dst.u_res[40] = uint(fexp);          // 4
+        dst.f_res[35] = ldexp(fsig, fexp);   // 12.0
+
+        // 9. Matrix Determinant & Inverse (mat2, mat3, mat4)
+        mat2 m2 = mat2(4.0, 2.0, 7.0, 6.0); // det = 24 - 14 = 10
+        dst.f_res[36] = determinant(m2);
+        mat2 id2 = m2 * inverse(m2);
+        dst.f_res[37] = id2[0][0] + id2[1][1] - abs(id2[0][1]) - abs(id2[1][0]); // 2.0
+
+        mat3 m3 = mat3(
+            2.0, 0.0, 1.0,
+            1.0, 3.0, 0.0,
+            0.0, 2.0, 4.0
+        );
+        dst.f_res[38] = determinant(m3); // 2*12 - 1*(-2) = 26? Let's verify: col0=(2,0,1), col1=(1,3,0), col2=(0,2,4) => 2*(12-0) - 1*(0-2) + 0 = 26!
+        mat3 id3 = m3 * inverse(m3);
+        dst.f_res[39] = id3[0][0] + id3[1][1] + id3[2][2]; // 3.0
+        dst.f_res[40] = abs(id3[0][1]) + abs(id3[1][2]) + abs(id3[2][0]); // 0.0
+
+        mat4 m4 = mat4(
+            2.0, 0.0, 0.0, 0.0,
+            1.0, 3.0, 0.0, 0.0,
+            0.0, 1.0, 4.0, 0.0,
+            0.5, 0.0, 2.0, 5.0
+        ); // upper-triangular -> det = 2*3*4*5 = 120!
+        dst.f_res[41] = determinant(m4);
+        mat4 id4 = m4 * inverse(m4);
+        dst.f_res[42] = id4[0][0] + id4[1][1] + id4[2][2] + id4[3][3]; // 4.0
+        dst.f_res[43] = abs(id4[0][1]) + abs(id4[1][2]) + abs(id4[2][3]) + abs(id4[3][0]); // 0.0
+    }
+}

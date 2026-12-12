@@ -1,0 +1,106 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Configurable wide-wave SIMD shader JIT compiler (Cranelift) for VROOOM
+//! supporting Compute, Vertex, and Pull-Model Fragment shaders.
+
+pub mod astc;
+pub mod compiler;
+pub mod etc2;
+pub mod hist;
+pub mod jit_arena;
+pub mod rt;
+pub mod runtime;
+pub mod sampler_jit;
+pub mod shared_cache;
+pub mod texture;
+pub mod ycbcr;
+
+pub use compiler::{
+    compile_compute_shader, compile_compute_shader_in_arena, compile_compute_shader_with_spec,
+    compile_compute_shader_with_spec_and_remap, compile_fragment_shader,
+    compile_fragment_shader_in_arena, compile_fragment_shader_with_spec,
+    compile_fragment_shader_with_spec_and_remap, compile_geometry_shader,
+    compile_geometry_shader_in_arena, compile_geometry_shader_with_spec,
+    compile_geometry_shader_with_spec_and_remap, compile_vertex_shader,
+    compile_vertex_shader_in_arena, compile_vertex_shader_with_spec,
+    compile_vertex_shader_with_spec_and_remap, CompileError, CompiledComputeShader,
+    CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader, XfbLayout,
+    XfbOutputEntry, XfbSource,
+};
+pub use jit_arena::{
+    cached_native_isa, hash_shader_content, sha256_tagged, JitArenaPool, JitArenaStats,
+    JitCodeLease, Sha256,
+};
+pub use runtime::{
+    ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
+    DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
+    FragmentWaveFn,
+    GeometryWaveContext, GeometryWaveFn, GsInVertex, GsOutVertex, TexWaveRequest, TexelReadFn,
+    TexelWriteFn, VertexWaveContext, VertexWaveFn, WaveSampleFn, WaveWidth, FS_FLAG_SKIP_DEPTH,
+    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
+    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
+    MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
+    Z_QUAD_XY_LUT,
+};
+pub use sampler_jit::{
+    CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache, SpecializedSampleFn,
+};
+pub use shared_cache::{SharedCachePool, SHARED_CHUNK_BYTES};
+pub use texture::{
+    f16_to_f32_bits, f32_to_f16_bits, linear_to_srgb_u8, resolve_texel_read_fn,
+    resolve_texel_read_fn_with_aspect, resolve_texel_write_fn, srgb_u8_to_linear,
+};
+
+use vrooom_spirv::{SpirvDecodeError, SpirvModuleView};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderStage {
+    Vertex,
+    Geometry,
+    Fragment,
+    Compute,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ShaderSummary {
+    pub stage: ShaderStage,
+    pub wave_width: WaveWidth,
+    pub spirv_major: u8,
+    pub spirv_minor: u8,
+    pub id_bound: u32,
+    pub instruction_count: u32,
+}
+
+/// Inspect and validate a SPIR-V module without dynamic heap allocation.
+pub fn inspect_spirv(
+    words: &[u32],
+    stage: ShaderStage,
+    wave_width: WaveWidth,
+) -> Result<ShaderSummary, SpirvDecodeError> {
+    let view = SpirvModuleView::parse(words)?;
+    let mut instruction_count = 0u32;
+    for inst in view.instructions() {
+        let _ = inst?;
+        instruction_count += 1;
+    }
+    Ok(ShaderSummary {
+        stage,
+        wave_width,
+        spirv_major: view.header.version_major,
+        spirv_minor: view.header.version_minor,
+        id_bound: view.header.bound,
+        instruction_count,
+    })
+}
