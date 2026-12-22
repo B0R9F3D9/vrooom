@@ -6614,60 +6614,58 @@ impl<'a> WaveLowerer<'a> {
 
     #[inline(always)]
     fn fast_fmin_vec(&mut self, x: Value, y: Value) -> Value {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let vty = self.fb.func.dfg.value_type(x);
-            if vty == types::F32X4 || vty == types::F64X2 {
-                // Exact CLIF pattern lowered to a single x64 `vminps` / `vminpd` (lower.isle:1556).
-                let cmp = self.fb.ins().fcmp(FloatCC::LessThan, x, y);
-                let mask = self.fb.ins().bitcast(vty, MemFlagsData::new(), cmp);
-                let mn = self.fb.ins().bitselect(mask, x, y);
-                if self.spv.uses_float_controls && vty == types::F32X4 {
-                    let z = self.splat_f32(0.0);
-                    let xz = self.fb.ins().fcmp(FloatCC::Equal, x, z);
-                    let yz = self.fb.ins().fcmp(FloatCC::Equal, y, z);
-                    let bz = self.fb.ins().band(xz, yz);
-                    let xb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
-                    let yb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), y);
-                    let zmin_b = self.fb.ins().bor(xb, yb);
-                    let zmin = self
-                        .fb
-                        .ins()
-                        .bitcast(types::F32X4, MemFlagsData::new(), zmin_b);
-                    return self.masked_select(bz, zmin, mn);
-                }
-                return mn;
+        let vty = self.fb.func.dfg.value_type(x);
+        if vty == types::F32X4 || vty == types::F64X2 {
+            // Exact CLIF pattern lowered to a single x64 `vminps`/`vminpd` (lower.isle:1556),
+            // and on AArch64 avoids Cranelift's NaN-propagating `fmin` so `min(NaN, y) == y`
+            // matches x86_64 and GLSL `FMin`.
+            let cmp = self.fb.ins().fcmp(FloatCC::LessThan, x, y);
+            let mask = self.fb.ins().bitcast(vty, MemFlagsData::new(), cmp);
+            let mn = self.fb.ins().bitselect(mask, x, y);
+            if self.spv.uses_float_controls && vty == types::F32X4 {
+                let z = self.splat_f32(0.0);
+                let xz = self.fb.ins().fcmp(FloatCC::Equal, x, z);
+                let yz = self.fb.ins().fcmp(FloatCC::Equal, y, z);
+                let bz = self.fb.ins().band(xz, yz);
+                let xb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+                let yb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), y);
+                let zmin_b = self.fb.ins().bor(xb, yb);
+                let zmin = self
+                    .fb
+                    .ins()
+                    .bitcast(types::F32X4, MemFlagsData::new(), zmin_b);
+                return self.masked_select(bz, zmin, mn);
             }
+            return mn;
         }
         self.fb.ins().fmin(x, y)
     }
 
     #[inline(always)]
     fn fast_fmax_vec(&mut self, x: Value, y: Value) -> Value {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let vty = self.fb.func.dfg.value_type(x);
-            if vty == types::F32X4 || vty == types::F64X2 {
-                // Exact CLIF pattern lowered to a single x64 `vmaxps` / `vmaxpd` (lower.isle:1561).
-                let cmp = self.fb.ins().fcmp(FloatCC::LessThan, y, x);
-                let mask = self.fb.ins().bitcast(vty, MemFlagsData::new(), cmp);
-                let mx = self.fb.ins().bitselect(mask, x, y);
-                if self.spv.uses_float_controls && vty == types::F32X4 {
-                    let z = self.splat_f32(0.0);
-                    let xz = self.fb.ins().fcmp(FloatCC::Equal, x, z);
-                    let yz = self.fb.ins().fcmp(FloatCC::Equal, y, z);
-                    let bz = self.fb.ins().band(xz, yz);
-                    let xb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
-                    let yb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), y);
-                    let zmax_b = self.fb.ins().band(xb, yb);
-                    let zmax = self
-                        .fb
-                        .ins()
-                        .bitcast(types::F32X4, MemFlagsData::new(), zmax_b);
-                    return self.masked_select(bz, zmax, mx);
-                }
-                return mx;
+        let vty = self.fb.func.dfg.value_type(x);
+        if vty == types::F32X4 || vty == types::F64X2 {
+            // Exact CLIF pattern lowered to a single x64 `vmaxps`/`vmaxpd` (lower.isle:1561),
+            // and on AArch64 avoids Cranelift's NaN-propagating `fmax` so `max(NaN, y) == y`
+            // matches x86_64 and GLSL `FMax`.
+            let cmp = self.fb.ins().fcmp(FloatCC::LessThan, y, x);
+            let mask = self.fb.ins().bitcast(vty, MemFlagsData::new(), cmp);
+            let mx = self.fb.ins().bitselect(mask, x, y);
+            if self.spv.uses_float_controls && vty == types::F32X4 {
+                let z = self.splat_f32(0.0);
+                let xz = self.fb.ins().fcmp(FloatCC::Equal, x, z);
+                let yz = self.fb.ins().fcmp(FloatCC::Equal, y, z);
+                let bz = self.fb.ins().band(xz, yz);
+                let xb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+                let yb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), y);
+                let zmax_b = self.fb.ins().band(xb, yb);
+                let zmax = self
+                    .fb
+                    .ins()
+                    .bitcast(types::F32X4, MemFlagsData::new(), zmax_b);
+                return self.masked_select(bz, zmax, mx);
             }
+            return mx;
         }
         self.fb.ins().fmax(x, y)
     }

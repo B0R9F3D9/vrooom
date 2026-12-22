@@ -338,7 +338,12 @@ run_local_suite() {
                     sig_note="SIG$((rc - 128))/rc=$rc"
                 fi
                 RES_STATUS["$d:$t"]="FAIL($sig_note)"
-                RES_DETAIL["$d:$t"]="$(tail -n 3 "$logfile" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-160)"
+                local fail_line
+                fail_line="$(grep -iE 'FAIL|ERROR|panic|Assertion' "$logfile" | head -n 3 | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-200 || true)"
+                if [[ -z "$fail_line" ]]; then
+                    fail_line="$(tail -n 3 "$logfile" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-200)"
+                fi
+                RES_DETAIL["$d:$t"]="$fail_line"
                 any_fail=1
             fi
             printf "  %-26s %-16s (%s)\n" "$t" "${RES_STATUS[$d:$t]}" "${RES_TIME[$d:$t]}"
