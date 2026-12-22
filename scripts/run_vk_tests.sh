@@ -239,10 +239,14 @@ run_local_suite() {
     )
 
     echo "[setup] Compiling ${#tests[@]} local C E2E tests ..."
+    local cc_inc=()
+    if [[ -f "$ROOT/third_party/Vulkan-Headers/include/vulkan/vulkan.h" ]]; then
+        cc_inc+=("-I$ROOT/third_party/Vulkan-Headers/include")
+    fi
     declare -A BUILD_OK
     local t
     for t in "${tests[@]}"; do
-        if cc -O2 "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
+        if cc -O2 "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
             BUILD_OK["$t"]=1
         else
             BUILD_OK["$t"]=0
@@ -334,7 +338,12 @@ run_local_suite() {
                     sig_note="SIG$((rc - 128))/rc=$rc"
                 fi
                 RES_STATUS["$d:$t"]="FAIL($sig_note)"
-                RES_DETAIL["$d:$t"]="$(tail -n 3 "$logfile" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-160)"
+                local fail_line
+                fail_line="$(grep -iE 'FAIL|ERROR|panic|Assertion' "$logfile" | head -n 3 | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-200 || true)"
+                if [[ -z "$fail_line" ]]; then
+                    fail_line="$(tail -n 3 "$logfile" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-200)"
+                fi
+                RES_DETAIL["$d:$t"]="$fail_line"
                 any_fail=1
             fi
             printf "  %-26s %-16s (%s)\n" "$t" "${RES_STATUS[$d:$t]}" "${RES_TIME[$d:$t]}"
