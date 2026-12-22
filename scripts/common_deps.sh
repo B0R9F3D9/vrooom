@@ -119,3 +119,24 @@ Set SHADERTOY_LAUNCHER_DIR (or --launcher-dir) or clone and build it as a siblin
 EOF
     exit 1
 }
+
+require_vkoverhead() {
+    local vkoverhead_dir="$1"
+    local bin="$2"
+    local root="$3"
+    if [[ -x "$bin" ]]; then
+        return 0
+    fi
+    cat >&2 <<EOF
+ERROR: vkoverhead binary not found or not executable: $bin
+
+Set VKOVERHEAD_DIR / VKOVERHEAD_BIN (or pass --dir / --bin), or clone and build
+vkoverhead as a sibling repository (or re-run with --build once cloned):
+
+  git clone https://github.com/zmike/vkoverhead.git "$root/../vkoverhead"
+  cd "$root/../vkoverhead"
+  meson setup build --buildtype=release
+  ninja -C build
+EOF
+    exit 1
+}
