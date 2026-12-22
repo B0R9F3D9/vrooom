@@ -77,8 +77,6 @@ use crate::rop::{
 };
 
 pub const MAX_IMAGES: usize = 2048;
-pub const MAX_IMAGE_VIEWS: usize = 2048;
-pub const MAX_BUFFER_VIEWS: usize = 512;
 pub const MAX_RENDER_PASSES: usize = 256;
 pub const MAX_FRAMEBUFFERS: usize = 1024;
 
@@ -3929,6 +3927,10 @@ pub struct ImageViewState {
     pub layer_count: u32,
     pub aspect_mask: u32,
     pub swizzle: [u8; 4],
+    /// Precomputed descriptor payload populated at `vkCreateImageView` time (when the underlying
+    /// image is already memory-bound per Vulkan spec), avoiding `images` lock and ~400-insn
+    /// `ImageState::to_descriptor_binding` recomputation on every `vkUpdateDescriptorSets`.
+    pub cached_desc_binding: Option<DescriptorImageBinding>,
 }
 
 #[derive(Copy, Clone)]
@@ -3938,6 +3940,8 @@ pub struct BufferViewState {
     pub offset: u64,
     pub range: u64,
     pub bpp: u32,
+    /// Precomputed descriptor payload populated at `vkCreateBufferView` time.
+    pub cached_desc_binding: Option<DescriptorImageBinding>,
 }
 
 impl BufferViewState {

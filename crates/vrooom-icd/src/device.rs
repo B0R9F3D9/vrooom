@@ -62,9 +62,9 @@ use vrooom_rast::{
 };
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_tile_idx, BinTriRef, BoundedRing, CachePadded,
-    DeviceScheduler, PipelineStage, SchedulerConfig, SlotPool, StageJob, SuperTileSize,
-    TileWorkerHooks, WaveWidth, WorkerPool, BIN_BLOCK_TRIS, CP_WORKER_ID, MAX_SUPER_TILES,
-    NONE_IDX, QUEUE_CAP,
+    ConcurrentSlab, ConcurrentSlabGuard, DeviceScheduler, PipelineStage, SchedulerConfig, SlotPool,
+    StageJob, SuperTileSize, TileWorkerHooks, WaveWidth, WorkerPool, BIN_BLOCK_TRIS, CP_WORKER_ID,
+    MAX_SUPER_TILES, NONE_IDX, QUEUE_CAP,
 };
 use vrooom_vk::cmd_opcodes::CmdOpcode;
 use vrooom_vk::handles::HandleKind;
@@ -97,9 +97,9 @@ use crate::graphics::{
     DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK,
     DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, GEOM_MACRO_CHUNK_TRIS,
     GRAPHICS_STATE_RING_CAP,
-    MAX_BUFFER_VIEWS, MAX_COLOR_ATTACHMENTS, MAX_FB_ATTACHMENTS, MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS,
+    MAX_COLOR_ATTACHMENTS, MAX_FB_ATTACHMENTS, MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS,
     MAX_IMAGES,
-    MAX_IMAGE_VIEWS, MAX_RENDER_PASSES, MAX_SUBPASSES, NUM_BIN_BUCKETS, TRI_POOL_CAP,
+    MAX_RENDER_PASSES, MAX_SUBPASSES, NUM_BIN_BUCKETS, TRI_POOL_CAP,
 };
 use crate::wsi::{SwapchainState, MAX_SWAPCHAINS};
 use crate::VrooomPhysicalDevice;
@@ -108,15 +108,11 @@ pub const MAX_COMMAND_POOLS: usize = 256;
 pub const MAX_FENCES: usize = 1024;
 pub const MAX_SEMAPHORES: usize = 1024;
 pub const MAX_MEMORIES: usize = 4096;
-pub const MAX_BUFFERS: usize = 4096;
 pub const MAX_SHADER_MODULES: usize = 512;
 pub const MAX_DESC_SET_LAYOUTS: usize = 512;
 pub const MAX_PIPELINE_LAYOUTS: usize = 512;
 pub const MAX_DESC_POOLS: usize = 256;
-pub const MAX_DESC_SETS: usize = 2048;
-pub const MAX_DESC_UPDATE_TEMPLATES: usize = 256;
 pub const MAX_PRIVATE_DATA_SLOTS: usize = 256;
-pub const MAX_SAMPLERS: usize = 4096;
 pub const MAX_PIPELINES: usize = 1024;
 pub const MAX_PIPELINE_BINARIES: usize = 1024;
 pub const MAX_QUERY_POOLS: usize = 256;
@@ -124,7 +120,7 @@ pub const MAX_EVENTS: usize = 256;
 pub const MAX_DEFERRED_OPS: usize = 1024;
 pub const MAX_ACCEL_STRUCTS: usize = 8192;
 
-pub const SUBMIT_RING_CAP: usize = 256;
+pub const SUBMIT_RING_CAP: usize = 2048;
 pub const STATE_RING_CAP: usize = 256;
 pub const WAVE_RING_CAP: usize = QUEUE_CAP; // 4096
 /// Per-CU 64 KiB Workgroup Local Data Share (LDS), 64-byte aligned.
@@ -1812,6 +1808,7 @@ pub struct DescriptorSetLayoutState {
     pub inline_offsets: [u16; MAX_BINDINGS_PER_SET],
     pub inline_sizes: [u16; MAX_BINDINGS_PER_SET],
     pub inline_mask: u16,
+    pub has_immutable_samplers: bool,
 }
 
 impl Default for DescriptorSetLayoutState {
@@ -1834,6 +1831,7 @@ impl Default for DescriptorSetLayoutState {
             inline_offsets: [0; MAX_BINDINGS_PER_SET],
             inline_sizes: [0; MAX_BINDINGS_PER_SET],
             inline_mask: 0,
+            has_immutable_samplers: false,
         }
     }
 }
@@ -1853,9 +1851,13 @@ pub struct DescriptorPoolState {
     pub allocated_sets: Vec<GenHandle>,
 }
 
-#[derive(Clone)]
 pub struct DescriptorSetState {
     pub layout: GenHandle,
+    /// Per-set monotonic update counter bumped via plain Relaxed load + Release store on
+    /// `vkUpdateDescriptorSets` / `vkUpdateDescriptorSetWithTemplate` (externally synchronized
+    /// per Vulkan §14.2.5) — avoids a global `lock xadd` and lets CP cache reuse check per-set
+    /// staleness lock-free.
+    pub update_version: AtomicU64,
     pub buffers: [DescriptorBufferBinding; MAX_BINDINGS_PER_SET],
     /// Total remaining bytes in the underlying VkBuffer starting at `VkDescriptorBufferInfo.offset`,
     /// needed for dynamic UBO/SSBO offsets (`offset + dynamicOffset + range <= bound_size`).
@@ -1962,7 +1964,64 @@ impl DescriptorSetState {
     }
 }
 
+impl Clone for DescriptorSetState {
+    fn clone(&self) -> Self {
+        Self {
+            layout: self.layout,
+            update_version: AtomicU64::new(self.update_version.load(Ordering::Relaxed)),
+            buffers: self.buffers,
+            buffer_avail_sizes: self.buffer_avail_sizes,
+            buffer_whole_size: self.buffer_whole_size,
+            images: self.images,
+            samplers: self.samplers,
+            has_immutable_sampler: self.has_immutable_sampler,
+            buffers_mask: self.buffers_mask,
+            images_mask: self.images_mask,
+            samplers_mask: self.samplers_mask,
+            dynamic_bindings: self.dynamic_bindings,
+            dynamic_count: self.dynamic_count,
+            sparse_bindings: self.sparse_bindings,
+            sparse_count: self.sparse_count,
+            ext_bindings: self.ext_bindings.clone(),
+            ext: self.ext.clone(),
+            total_slots: self.total_slots,
+            inline_offsets: self.inline_offsets,
+            inline_sizes: self.inline_sizes,
+            inline_mask: self.inline_mask,
+            inline_ubo: self.inline_ubo.clone(),
+        }
+    }
+}
+
 impl DescriptorSetState {
+    /// Bump this set's version counter without a locked RMW instruction.
+    /// Caller holds exclusive access to this `DescriptorSetState` per Vulkan §14.2.5.
+    #[inline(always)]
+    pub fn bump_version(&self) {
+        let next = self.update_version.load(Ordering::Relaxed).wrapping_add(1);
+        self.update_version.store(next, Ordering::Release);
+    }
+
+    /// Reset metadata & drop optional heap allocations in-place so the backing ~7 KiB
+    /// descriptor slot arrays can be reused by `ConcurrentSlab::alloc_reused` without zeroing
+    /// or moving untouched slots. Every reader checks `buffers_mask`/`images_mask`/`samplers_mask`.
+    #[inline]
+    pub fn reset_for_reuse(&mut self) {
+        self.layout = GenHandle::NULL;
+        self.bump_version();
+        self.buffers_mask = 0;
+        self.images_mask = 0;
+        self.samplers_mask = 0;
+        self.has_immutable_sampler = [false; MAX_BINDINGS_PER_SET];
+        self.dynamic_count = 0;
+        self.sparse_count = 0;
+        self.ext_bindings = None;
+        self.ext = None;
+        self.total_slots = 0;
+        self.inline_mask = 0;
+        self.inline_ubo = None;
+    }
+
     #[inline]
     pub fn slot_capacity(&self) -> usize {
         if self.ext.is_some() {
@@ -2058,8 +2117,15 @@ impl DescriptorSetState {
 
     #[inline]
     pub fn write_image(&mut self, slot: usize, binding: DescriptorImageBinding) {
+        self.write_image_ref(slot, &binding);
+    }
+
+    /// Write an image descriptor by reference (avoiding passing ~360B `DescriptorImageBinding`
+    /// by value on the stack).
+    #[inline]
+    pub fn write_image_ref(&mut self, slot: usize, binding: &DescriptorImageBinding) {
         if slot < MAX_BINDINGS_PER_SET {
-            self.images[slot] = binding;
+            self.images[slot] = *binding;
             if !binding.ptr.is_null() {
                 self.images_mask |= 1u16 << slot;
             } else {
@@ -2075,13 +2141,18 @@ impl DescriptorSetState {
                     }
                     ext.images.resize(slot + 1, DescriptorImageBinding::default());
                 }
-                ext.images[slot] = binding;
+                ext.images[slot] = *binding;
             }
         }
     }
 
     #[inline]
     pub fn write_sampler(&mut self, slot: usize, binding: DescriptorSamplerBinding) {
+        self.write_sampler_ref(slot, &binding);
+    }
+
+    #[inline]
+    pub fn write_sampler_ref(&mut self, slot: usize, binding: &DescriptorSamplerBinding) {
         let is_imm = if let Some(ref ext_arc) = self.ext {
             ext_arc
                 .has_immutable_sampler
@@ -2097,7 +2168,7 @@ impl DescriptorSetState {
             return;
         }
         if slot < MAX_BINDINGS_PER_SET {
-            self.samplers[slot] = binding;
+            self.samplers[slot] = *binding;
             self.samplers_mask |= 1u16 << slot;
         }
         if let Some(ref mut ext_arc) = self.ext {
@@ -2107,7 +2178,7 @@ impl DescriptorSetState {
                     ext.samplers
                         .resize(slot + 1, DescriptorSamplerBinding::default());
                 }
-                ext.samplers[slot] = binding;
+                ext.samplers[slot] = *binding;
             }
         }
     }
@@ -2137,6 +2208,40 @@ impl DescriptorSetState {
 
     #[inline]
     pub fn copy_slot_from(&mut self, d_idx: usize, src: &DescriptorSetState, s_idx: usize) {
+        // Common fast path: standard `<= 16`-slot descriptor sets (no extended storage).
+        // Avoids writing ~340 bytes of default DescriptorImageBinding/DescriptorSamplerBinding
+        // when those slots are empty (every reader checks buffers_mask/images_mask/samplers_mask).
+        if self.ext.is_none() && src.ext.is_none() {
+            if d_idx >= MAX_BINDINGS_PER_SET || s_idx >= MAX_BINDINGS_PER_SET {
+                return;
+            }
+            let s_bit = 1u16 << s_idx;
+            let d_bit = 1u16 << d_idx;
+            if (src.buffers_mask & s_bit) != 0 {
+                self.buffers[d_idx] = src.buffers[s_idx];
+                self.buffer_avail_sizes[d_idx] = src.buffer_avail_sizes[s_idx];
+                self.buffer_whole_size[d_idx] = src.buffer_whole_size[s_idx];
+                self.buffers_mask |= d_bit;
+            } else {
+                self.buffers_mask &= !d_bit;
+            }
+            if (src.images_mask & s_bit) != 0 {
+                self.images[d_idx] = src.images[s_idx];
+                self.images_mask |= d_bit;
+            } else {
+                self.images_mask &= !d_bit;
+            }
+            if (src.samplers_mask & s_bit) != 0 {
+                if !self.has_immutable_sampler[d_idx] {
+                    self.samplers[d_idx] = src.samplers[s_idx];
+                    self.samplers_mask |= d_bit;
+                }
+            } else if !self.has_immutable_sampler[d_idx] {
+                self.samplers_mask &= !d_bit;
+            }
+            return;
+        }
+
         let (buf, avail, whole, has_buf) = if let Some(ref src_ext) = src.ext {
             if s_idx < src_ext.buffers.len() {
                 let b = src_ext.buffers[s_idx];
@@ -2150,12 +2255,16 @@ impl DescriptorSetState {
                 (DescriptorBufferBinding::default(), 0, false, false)
             }
         } else if s_idx < MAX_BINDINGS_PER_SET {
-            (
-                src.buffers[s_idx],
-                src.buffer_avail_sizes[s_idx],
-                src.buffer_whole_size[s_idx],
-                (src.buffers_mask & (1u16 << s_idx)) != 0,
-            )
+            if (src.buffers_mask & (1u16 << s_idx)) != 0 {
+                (
+                    src.buffers[s_idx],
+                    src.buffer_avail_sizes[s_idx],
+                    src.buffer_whole_size[s_idx],
+                    true,
+                )
+            } else {
+                (DescriptorBufferBinding::default(), 0, false, false)
+            }
         } else {
             (DescriptorBufferBinding::default(), 0, false, false)
         };
@@ -2184,7 +2293,11 @@ impl DescriptorSetState {
                 (DescriptorImageBinding::default(), false)
             }
         } else if s_idx < MAX_BINDINGS_PER_SET {
-            (src.images[s_idx], (src.images_mask & (1u16 << s_idx)) != 0)
+            if (src.images_mask & (1u16 << s_idx)) != 0 {
+                (src.images[s_idx], true)
+            } else {
+                (DescriptorImageBinding::default(), false)
+            }
         } else {
             (DescriptorImageBinding::default(), false)
         };
@@ -2212,10 +2325,11 @@ impl DescriptorSetState {
                 (DescriptorSamplerBinding::default(), false)
             }
         } else if s_idx < MAX_BINDINGS_PER_SET {
-            (
-                src.samplers[s_idx],
-                (src.samplers_mask & (1u16 << s_idx)) != 0,
-            )
+            if (src.samplers_mask & (1u16 << s_idx)) != 0 {
+                (src.samplers[s_idx], true)
+            } else {
+                (DescriptorSamplerBinding::default(), false)
+            }
         } else {
             (DescriptorSamplerBinding::default(), false)
         };
@@ -2253,6 +2367,7 @@ impl Default for DescriptorSetState {
     fn default() -> Self {
         Self {
             layout: GenHandle::NULL,
+            update_version: AtomicU64::new(1),
             buffers: [DescriptorBufferBinding::default(); MAX_BINDINGS_PER_SET],
             buffer_avail_sizes: [0; MAX_BINDINGS_PER_SET],
             buffer_whole_size: [false; MAX_BINDINGS_PER_SET],
@@ -2279,13 +2394,14 @@ impl Default for DescriptorSetState {
 
 #[derive(Clone)]
 pub struct DescriptorUpdateTemplateState {
-    pub entries: Vec<sys::VkDescriptorUpdateTemplateEntry>,
+    pub entries: Arc<[sys::VkDescriptorUpdateTemplateEntry]>,
     #[allow(dead_code)]
     pub template_type: sys::VkDescriptorUpdateTemplateType,
     pub pipeline_bind_point: sys::VkPipelineBindPoint,
     pub pipeline_layout: GenHandle,
     #[allow(dead_code)]
     pub set: u32,
+    pub push_dsl_id: u64,
 }
 
 pub struct PrivateDataSlotState {
@@ -2706,22 +2822,21 @@ pub struct DevicePools {
     pub semaphores: Mutex<SlotPool<Arc<SemaphoreState>, MAX_SEMAPHORES>>,
     pub swapchains: Mutex<SlotPool<Arc<SwapchainState>, MAX_SWAPCHAINS>>,
     pub memories: Mutex<SlotPool<DeviceMemoryState, MAX_MEMORIES>>,
-    pub buffers: Mutex<SlotPool<BufferState, MAX_BUFFERS>>,
-    pub buffer_views: Mutex<SlotPool<BufferViewState, MAX_BUFFER_VIEWS>>,
+    pub buffers: ConcurrentSlab<BufferState, 8, 512>,
+    pub buffer_views: ConcurrentSlab<BufferViewState, 8, 512>,
     pub images: Mutex<SlotPool<ImageState, MAX_IMAGES>>,
-    pub image_views: Mutex<SlotPool<ImageViewState, MAX_IMAGE_VIEWS>>,
+    pub image_views: ConcurrentSlab<ImageViewState, 8, 512>,
     pub render_passes: Mutex<SlotPool<RenderPassState, MAX_RENDER_PASSES>>,
     pub framebuffers: Mutex<SlotPool<FramebufferState, MAX_FRAMEBUFFERS>>,
     pub shader_modules: Mutex<SlotPool<ShaderModuleState, MAX_SHADER_MODULES>>,
     pub desc_set_layouts: Mutex<SlotPool<DescriptorSetLayoutState, MAX_DESC_SET_LAYOUTS>>,
     pub pipeline_layouts: Mutex<SlotPool<PipelineLayoutState, MAX_PIPELINE_LAYOUTS>>,
     pub desc_pools: Mutex<SlotPool<DescriptorPoolState, MAX_DESC_POOLS>>,
-    pub desc_sets: Mutex<SlotPool<DescriptorSetState, MAX_DESC_SETS>>,
+    pub desc_sets: ConcurrentSlab<DescriptorSetState, 6, 2048>,
     pub next_dsl_id: AtomicU64,
     pub retained_push_layouts: Mutex<HashMap<u64, Arc<DescriptorSetLayoutState>>>,
-    pub desc_update_templates:
-        Mutex<SlotPool<DescriptorUpdateTemplateState, MAX_DESC_UPDATE_TEMPLATES>>,
-    pub samplers: Mutex<SlotPool<SamplerState, MAX_SAMPLERS>>,
+    pub desc_update_templates: ConcurrentSlab<DescriptorUpdateTemplateState, 6, 64>,
+    pub samplers: ConcurrentSlab<SamplerState, 8, 512>,
     pub pipelines: Mutex<SlotPool<PipelineState, MAX_PIPELINES>>,
     pub pipeline_binaries: Mutex<SlotPool<PipelineBinaryState, MAX_PIPELINE_BINARIES>>,
     pub pipeline_binary_cache: Mutex<HashMap<[u8; 32], Vec<u8>>>,
@@ -2737,8 +2852,31 @@ pub struct DevicePools {
     /// Monotonic epoch bumped whenever descriptor sets, images, views, samplers, buffers, or TLAS
     /// are mutated or destroyed (invalidates CP cached `GraphicsDrawState` slots lock-free).
     pub descriptor_epoch: AtomicU64,
+    /// Monotonic epoch bumped ONLY while holding `desc_sets` mutex (using a plain Relaxed load +
+    /// Release store instead of a `lock xadd` RMW on every `vkUpdateDescriptorSets`).
+    pub desc_sets_write_epoch: AtomicU64,
     /// Monotonic epoch bumped whenever a pipeline is destroyed (invalidates CP bound handle cache).
     pub pipeline_epoch: AtomicU64,
+}
+
+impl DevicePools {
+    /// Bump `desc_sets_write_epoch` without a locked RMW instruction; caller MUST hold `desc_sets`.
+    #[inline(always)]
+    pub fn bump_desc_sets_epoch_locked(&self) {
+        let next = self
+            .desc_sets_write_epoch
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.desc_sets_write_epoch.store(next, Ordering::Release);
+    }
+
+    /// Combined descriptor epoch read lock-free by the CP thread.
+    #[inline(always)]
+    pub fn combined_descriptor_epoch(&self) -> u64 {
+        self.descriptor_epoch
+            .load(Ordering::Acquire)
+            .wrapping_add(self.desc_sets_write_epoch.load(Ordering::Acquire))
+    }
 }
 
 /// State for `VK_KHR_deferred_host_operations`.
@@ -2773,7 +2911,7 @@ unsafe impl Sync for AccelerationStructureState {}
 #[inline]
 pub fn resolve_as_ptr_size_with_bufs(
     a: &AccelerationStructureState,
-    bufs: &SlotPool<BufferState, MAX_BUFFERS>,
+    bufs: &ConcurrentSlabGuard<'_, BufferState, 8, 512>,
 ) -> (*mut u8, u64) {
     if !a.ptr.is_null() {
         return (a.ptr, a.size);
@@ -2782,6 +2920,30 @@ pub fn resolve_as_ptr_size_with_bufs(
         if let Some(buf) = bufs.get(a.buffer.slot(), a.buffer.generation()) {
             if !buf.bound_ptr.is_null() && a.offset <= buf.bound_size {
                 let ptr = unsafe { buf.bound_ptr.add(a.offset as usize) };
+                let avail = buf.bound_size - a.offset;
+                return (ptr, a.size.min(avail));
+            }
+        }
+    }
+    (core::ptr::null_mut(), 0)
+}
+
+/// Lock-free resolution of `(ptr, size)` for an acceleration structure using `ConcurrentSlab`.
+#[inline]
+pub unsafe fn resolve_as_ptr_size_lockfree(
+    pools: &DevicePools,
+    a: &AccelerationStructureState,
+) -> (*mut u8, u64) {
+    if !a.ptr.is_null() {
+        return (a.ptr, a.size);
+    }
+    if a.buffer.matches_kind(HandleKind::Buffer) {
+        if let Some(buf) = pools
+            .buffers
+            .get_ref_lockfree(a.buffer.slot(), a.buffer.generation())
+        {
+            if !buf.bound_ptr.is_null() && a.offset <= buf.bound_size {
+                let ptr = buf.bound_ptr.add(a.offset as usize);
                 let avail = buf.bound_size - a.offset;
                 return (ptr, a.size.min(avail));
             }
@@ -3076,21 +3238,21 @@ impl DevicePools {
             semaphores: Mutex::new(SlotPool::new_boxed()),
             swapchains: Mutex::new(SlotPool::new_boxed()),
             memories: Mutex::new(SlotPool::new_boxed()),
-            buffers: Mutex::new(SlotPool::new_boxed()),
-            buffer_views: Mutex::new(SlotPool::new_boxed()),
+            buffers: ConcurrentSlab::new_boxed(),
+            buffer_views: ConcurrentSlab::new_boxed(),
             images: Mutex::new(SlotPool::new_boxed()),
-            image_views: Mutex::new(SlotPool::new_boxed()),
+            image_views: ConcurrentSlab::new_boxed(),
             render_passes: Mutex::new(SlotPool::new_boxed()),
             framebuffers: Mutex::new(SlotPool::new_boxed()),
             shader_modules: Mutex::new(SlotPool::new_boxed()),
             desc_set_layouts: Mutex::new(SlotPool::new_boxed()),
             pipeline_layouts: Mutex::new(SlotPool::new_boxed()),
             desc_pools: Mutex::new(SlotPool::new_boxed()),
-            desc_sets: Mutex::new(SlotPool::new_boxed()),
+            desc_sets: ConcurrentSlab::new_boxed(),
             next_dsl_id: AtomicU64::new(1),
             retained_push_layouts: Mutex::new(HashMap::new()),
-            desc_update_templates: Mutex::new(SlotPool::new_boxed()),
-            samplers: Mutex::new(SlotPool::new_boxed()),
+            desc_update_templates: ConcurrentSlab::new_boxed(),
+            samplers: ConcurrentSlab::new_boxed(),
             pipelines: Mutex::new(SlotPool::new_boxed()),
             pipeline_binaries: Mutex::new(SlotPool::new_boxed()),
             pipeline_binary_cache: Mutex::new(HashMap::new()),
@@ -3102,6 +3264,7 @@ impl DevicePools {
             accel_structs: Mutex::new(SlotPool::new_boxed()),
             buffer_epoch: AtomicU64::new(1),
             descriptor_epoch: AtomicU64::new(1),
+            desc_sets_write_epoch: AtomicU64::new(0),
             pipeline_epoch: AtomicU64::new(1),
         })
     }
@@ -3122,11 +3285,13 @@ pub struct VrooomCommandBuffer {
     pub as_jobs: Vec<Box<AsCmdJob>>,
 }
 
+pub const SUBMIT_INLINE_CMDS: usize = 16;
+
 pub struct SubmitPacket {
     pub epoch: u64,
     pub submit_seq: u64,
     pub queue_index: u32,
-    pub cmd_buffers: [*const VrooomCommandBuffer; 16],
+    pub cmd_buffers: [*const VrooomCommandBuffer; SUBMIT_INLINE_CMDS],
     pub cmd_count: usize,
     pub extra_cmds: Vec<*const VrooomCommandBuffer>,
     pub wait_semaphores: [Option<Arc<SemaphoreState>>; 8],
@@ -3148,6 +3313,9 @@ pub struct CpShared {
     pub next_epoch: AtomicU64,
     pub completed_epoch: AtomicU64,
     pub submitted_count: AtomicU64,
+    pub completed_submit_seq: AtomicU64,
+    pub idle_waiters: AtomicU32,
+    pub cp_sleeping: AtomicBool,
     pub wake_notify: Arc<WakeNotify>,
     pub idle_lock: Mutex<u64>,
     pub idle_cv: Condvar,
@@ -3163,6 +3331,16 @@ pub struct CpShared {
 }
 
 impl CpShared {
+    /// Wake the CP thread only if it is parked in `wake_notify.cv.wait`, avoiding a mutex lock
+    /// and futex syscall on every submit while the CP is actively draining packets.
+    #[inline]
+    pub fn wake_cp(&self) {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.cp_sleeping.load(Ordering::Relaxed) {
+            self.wake_notify.notify_all();
+        }
+    }
+
     /// Drain all stage-ring jobs (compute, parallel raster shards) AND all fragment tile waves.
     pub fn wait_all_work_idle(&self) {
         let t0 = if crate::stats::enabled() {
@@ -3367,6 +3545,7 @@ struct CpState {
     last_gfx_view_ord: u32,
     cached_desc_epoch: u64,
     cached_desc_buf_epoch: u64,
+    cached_gfx_set_versions: [u64; MAX_DESCRIPTOR_SETS],
     push_desc_gfx: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
     push_desc_comp: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
     push_desc_layout_gfx: [u64; MAX_DESCRIPTOR_SETS],
@@ -8956,12 +9135,7 @@ impl CpTokenSink<'_> {
             }
         }
 
-        let bufs = self.shared.pools.buffers.lock().unwrap();
-        let buf_views = self.shared.pools.buffer_views.lock().unwrap();
-        let imgs = self.shared.pools.images.lock().unwrap();
-        let views = self.shared.pools.image_views.lock().unwrap();
-        let samplers = self.shared.pools.samplers.lock().unwrap();
-        let accel_structs = self.shared.pools.accel_structs.lock().unwrap();
+        let pools = &self.shared.pools;
         let mut inline_cursor = entries_end;
         let cap = ds.slot_capacity();
 
@@ -8974,13 +9148,17 @@ impl CpTokenSink<'_> {
             };
             match e.kind {
                 0 => {
-                    // Buffer write
+                    // Buffer write (lock-free via ConcurrentSlab).
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
                         continue;
                     }
                     let buf_h = GenHandle(e.handle_a);
-                    if let Some(buf) = bufs.get(buf_h.slot(), buf_h.generation()) {
+                    if let Some(buf) = unsafe {
+                        pools
+                            .buffers
+                            .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                    } {
                         if !buf.bound_ptr.is_null() && e.offset <= buf.bound_size {
                             let avail = buf.bound_size - e.offset;
                             let whole = e.range == u64::MAX;
@@ -8998,7 +9176,7 @@ impl CpTokenSink<'_> {
                     }
                 }
                 1 => {
-                    // Image / sampler write
+                    // Image / sampler write (lock-free via ConcurrentSlab).
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
                         continue;
@@ -9009,31 +9187,54 @@ impl CpTokenSink<'_> {
                         || dt == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                     if wants_img && e.handle_a != 0 {
                         let vh = GenHandle(e.handle_a);
-                        if let Some(view) = views.get(vh.slot(), vh.generation()) {
-                            if let Some(img) =
-                                imgs.get(view.image.slot(), view.image.generation())
-                            {
-                                ds.write_image(binding_idx, img.to_descriptor_binding(view));
+                        if let Some(view) = unsafe {
+                            pools
+                                .image_views
+                                .get_ref_lockfree(vh.slot(), vh.generation())
+                        } {
+                            if let Some(ref binding) = view.cached_desc_binding {
+                                ds.write_image_ref(binding_idx, binding);
+                            } else {
+                                let imgs = pools.images.lock().unwrap();
+                                if let Some(img) =
+                                    imgs.get(view.image.slot(), view.image.generation())
+                                {
+                                    let b = img.to_descriptor_binding(view);
+                                    ds.write_image_ref(binding_idx, &b);
+                                }
                             }
                         }
                     }
                     if wants_samp && e.handle_b != 0 {
                         let sh = GenHandle(e.handle_b);
-                        if let Some(samp) = samplers.get(sh.slot(), sh.generation()) {
-                            ds.write_sampler(binding_idx, samp.0);
+                        if let Some(samp) = unsafe {
+                            pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
+                        } {
+                            ds.write_sampler_ref(binding_idx, &samp.0);
                         }
                     }
                 }
                 2 => {
-                    // Texel buffer view write
+                    // Texel buffer view write (lock-free via ConcurrentSlab).
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
                         continue;
                     }
                     let bvh = GenHandle(e.handle_a);
-                    if let Some(bv) = buf_views.get(bvh.slot(), bvh.generation()) {
-                        if let Some(buf) = bufs.get(bv.buffer.slot(), bv.buffer.generation()) {
-                            ds.write_image(binding_idx, bv.to_descriptor_binding(buf));
+                    if let Some(bv) = unsafe {
+                        pools
+                            .buffer_views
+                            .get_ref_lockfree(bvh.slot(), bvh.generation())
+                    } {
+                        if let Some(ref binding) = bv.cached_desc_binding {
+                            ds.write_image_ref(binding_idx, binding);
+                        } else if let Some(buf) = unsafe {
+                            pools
+                                .buffers
+                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                        } {
+                            let b = bv.to_descriptor_binding(buf);
+                            ds.write_image_ref(binding_idx, &b);
                         }
                     }
                 }
@@ -9075,8 +9276,9 @@ impl CpTokenSink<'_> {
                         continue;
                     }
                     let ash = GenHandle(e.handle_a);
+                    let accel_structs = pools.accel_structs.lock().unwrap();
                     if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
-                        let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                        let (a_ptr, a_size) = unsafe { resolve_as_ptr_size_lockfree(pools, a) };
                         ds.write_buffer(
                             binding_idx,
                             DescriptorBufferBinding {
@@ -9112,18 +9314,6 @@ impl CpTokenSink<'_> {
         ext_refs: &mut [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
         inline_refs: &mut [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     ) {
-        let mut any_pool_bound = false;
-        for (set_idx, h) in bound_sets.iter().enumerate() {
-            if (push_mask & (1u8 << set_idx)) == 0 && h.matches_kind(HandleKind::DescriptorSet) {
-                any_pool_bound = true;
-                break;
-            }
-        }
-        let sets_guard = if any_pool_bound {
-            Some(self.shared.pools.desc_sets.lock().unwrap())
-        } else {
-            None
-        };
         for set_idx in 0..MAX_DESCRIPTOR_SETS {
             let old_bm = pop_buf[set_idx];
             let old_im = pop_img[set_idx];
@@ -9134,9 +9324,12 @@ impl CpTokenSink<'_> {
             } else {
                 let h = bound_sets[set_idx];
                 if h.matches_kind(HandleKind::DescriptorSet) {
-                    sets_guard
-                        .as_ref()
-                        .and_then(|g| g.get(h.slot(), h.generation()))
+                    unsafe {
+                        self.shared
+                            .pools
+                            .desc_sets
+                            .get_ref_lockfree(h.slot(), h.generation())
+                    }
                 } else {
                     None
                 }
@@ -10309,11 +10502,32 @@ impl CpTokenSink<'_> {
         let eff_vattrs_ptr = eff_vattrs_ref as *const [Option<VertexAttrDesc>; 16];
 
         // Fast path: reuse the previously populated `GraphicsDrawState` slot when pipeline,
-        // descriptors, dynamic FS/ROP/clip state, render targets, and view did not change!
-        let cur_desc_epoch = self.shared.pools.descriptor_epoch.load(Ordering::Acquire);
+        // descriptors (including per-set lock-free update_version), dynamic FS/ROP/clip state,
+        // render targets, and view did not change!
+        let cur_desc_epoch = self.shared.pools.combined_descriptor_epoch();
+        let mut cur_set_versions = [0u64; MAX_DESCRIPTOR_SETS];
+        let mut sets_unchanged = cur_desc_epoch == self.state.cached_desc_epoch;
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            if (self.state.push_desc_mask_gfx & (1u8 << s)) == 0 {
+                let h = self.state.bound_graphics_sets[s];
+                if h.matches_kind(HandleKind::DescriptorSet) {
+                    let v = unsafe {
+                        self.shared
+                            .pools
+                            .desc_sets
+                            .get_ref_lockfree(h.slot(), h.generation())
+                            .map_or(0, |ds| ds.update_version.load(Ordering::Acquire))
+                    };
+                    cur_set_versions[s] = v;
+                    if v != self.state.cached_gfx_set_versions[s] {
+                        sets_unchanged = false;
+                    }
+                }
+            }
+        }
         let can_reuse_slot = !self.state.gfx_state_dirty
             && pipe.gs.is_none()
-            && cur_desc_epoch == self.state.cached_desc_epoch
+            && sets_unchanged
             && cur_buf_epoch == self.state.cached_desc_buf_epoch
             && self.state.current_view_index == self.state.last_gfx_view_index
             && self.state.current_view_ord == self.state.last_gfx_view_ord;
@@ -10690,6 +10904,7 @@ impl CpTokenSink<'_> {
                     self.state.last_gfx_view_ord = self.state.current_view_ord;
                     self.state.cached_desc_epoch = cur_desc_epoch;
                     self.state.cached_desc_buf_epoch = cur_buf_epoch;
+                    self.state.cached_gfx_set_versions = cur_set_versions;
                 } else {
                     self.state.gfx_state_dirty = true;
                     self.state.last_gfx_state_slot = None;
@@ -15336,6 +15551,9 @@ impl VrooomDevice {
             next_epoch: AtomicU64::new(1),
             completed_epoch: AtomicU64::new(0),
             submitted_count: AtomicU64::new(0),
+            completed_submit_seq: AtomicU64::new(0),
+            idle_waiters: AtomicU32::new(0),
+            cp_sleeping: AtomicBool::new(false),
             wake_notify: WakeNotify::new(),
             idle_lock: Mutex::new(0),
             idle_cv: Condvar::new(),
@@ -15393,6 +15611,7 @@ impl VrooomDevice {
                     last_gfx_view_ord: 0,
                     cached_desc_epoch: 0,
                     cached_desc_buf_epoch: 0,
+                    cached_gfx_set_versions: [0; MAX_DESCRIPTOR_SETS],
                     push_desc_gfx: core::array::from_fn(|_| DescriptorSetState::default()),
                     push_desc_comp: core::array::from_fn(|_| DescriptorSetState::default()),
                     push_desc_layout_gfx: [0; MAX_DESCRIPTOR_SETS],
@@ -15574,11 +15793,14 @@ impl VrooomDevice {
                                 .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
                         cp_state.epoch = pkt.epoch;
+                        let has_cmds = pkt.cmd_count > 0 || !pkt.extra_cmds.is_empty();
                         // O(1) generation bump at submission boundary so any external CPU/GPU
                         // updates between vkQueueSubmit calls are always visible without stale tiles.
-                        vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+                        if has_cmds {
+                            vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+                        }
                         let mut executed = 0u64;
-                        {
+                        if has_cmds {
                             let mut sink = CpTokenSink {
                                 shared: &cp_clone,
                                 state: &mut cp_state,
@@ -15587,13 +15809,17 @@ impl VrooomDevice {
                                 let cb_ptr = pkt.cmd_buffers[i];
                                 if !cb_ptr.is_null() {
                                     let cb = unsafe { &*cb_ptr };
-                                    executed += execute_chunk_threaded(&cb.tokens, &mut sink);
+                                    if !cb.tokens.is_empty() {
+                                        executed += execute_chunk_threaded(&cb.tokens, &mut sink);
+                                    }
                                 }
                             }
                             for &cb_ptr in &pkt.extra_cmds {
                                 if !cb_ptr.is_null() {
                                     let cb = unsafe { &*cb_ptr };
-                                    executed += execute_chunk_threaded(&cb.tokens, &mut sink);
+                                    if !cb.tokens.is_empty() {
+                                        executed += execute_chunk_threaded(&cb.tokens, &mut sink);
+                                    }
                                 }
                             }
                             sink.flush_pending_rast();
@@ -15687,14 +15913,21 @@ impl VrooomDevice {
                         } else if pkt.submit_seq > contiguous_retired + 1 {
                             completed_seqs.insert(pkt.submit_seq);
                         }
-                        let mut idle = cp_clone.idle_lock.lock().unwrap();
-                        if contiguous_retired > *idle {
-                            *idle = contiguous_retired;
-                            cp_clone.idle_cv.notify_all();
+                        cp_clone
+                            .completed_submit_seq
+                            .store(contiguous_retired, Ordering::Release);
+                        core::sync::atomic::fence(Ordering::SeqCst);
+                        if cp_clone.idle_waiters.load(Ordering::Relaxed) > 0 {
+                            let mut idle = cp_clone.idle_lock.lock().unwrap();
+                            if contiguous_retired > *idle {
+                                *idle = contiguous_retired;
+                                cp_clone.idle_cv.notify_all();
+                            }
                         }
                         continue;
                     }
                     let seq = cp_clone.wake_notify.lock.lock().unwrap();
+                    cp_clone.cp_sleeping.store(true, Ordering::SeqCst);
                     if !cp_clone.shutdown.load(Ordering::Acquire)
                         && cp_clone.submit_ring.approx_len() == 0
                     {
@@ -15710,6 +15943,7 @@ impl VrooomDevice {
                             drop(guard);
                         }
                     }
+                    cp_clone.cp_sleeping.store(false, Ordering::Relaxed);
                 }
             })
             .expect("failed to spawn vrooom command processor thread");

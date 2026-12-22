@@ -175,6 +175,11 @@ impl TokenChunk {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.active_slab == 0 && self.slab_used[0] == 0
+    }
+
+    #[inline]
     pub fn remaining_bytes(&self) -> usize {
         Self::USABLE_SLAB_BYTES.saturating_sub(self.slab_used[self.active_slab])
     }

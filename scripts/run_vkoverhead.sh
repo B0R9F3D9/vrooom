@@ -333,7 +333,7 @@ def parse_csv(path):
                 continue
             if parts[0] == "#":
                 cat = parts[1]
-                unit = parts[2]
+                unit = parts[2].split()[0] if parts[2] else "op/s"
                 continue
             if not re.match(r"^\d+$", parts[0]):
                 continue

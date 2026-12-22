@@ -37,14 +37,15 @@ use std::time::{Duration, Instant};
 
 use depth_stencil::StencilFaceState;
 use device::{
-    execute_as_cmd_job, resolve_as_ptr_size, resolve_as_ptr_size_with_bufs, vk_cull_mode_to_rast,
-    vk_front_face_to_rast, AccelerationStructureState,
-    AsBuildEntry, AsCmdJob, BufferState, CommandPoolState, DeferredOperationState,
-    DescriptorPoolState, DescriptorSetLayoutState, DescriptorSetState,
+    execute_as_cmd_job, resolve_as_ptr_size, resolve_as_ptr_size_lockfree,
+    resolve_as_ptr_size_with_bufs, vk_cull_mode_to_rast, vk_front_face_to_rast,
+    AccelerationStructureState, AsBuildEntry, AsCmdJob, BufferState, CommandPoolState,
+    DeferredOperationState, DescriptorPoolState, DescriptorSetLayoutState, DescriptorSetState,
     DescriptorUpdateTemplateState, DeviceMemoryReportCallback, DeviceMemoryState, EventState,
     FenceState, PipelineBinaryState, PipelineCacheState, PipelineLayoutState, PipelineState,
     PrivateDataSlotState, QueryPoolState, SamplerState, SemaphoreState, ShaderModuleState,
     SubmitPacket, VrooomCommandBuffer, VrooomDevice, VrooomQueue, MAX_INLINE_UBO_SLAB_BYTES,
+    SUBMIT_INLINE_CMDS,
 };
 use graphics::{
     BufferViewState, ColorBlendState, DescriptorSetExtStorage, FramebufferState,
@@ -4414,10 +4415,16 @@ impl VulkanDriver for VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let target = dev.cp_shared.submitted_count.load(Ordering::Acquire);
+        if dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) >= target {
+            return sys::VK_SUCCESS;
+        }
+        dev.cp_shared.idle_waiters.fetch_add(1, Ordering::SeqCst);
         let mut g = dev.cp_shared.idle_lock.lock().unwrap();
-        while *g < target {
+        while dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) < target {
             g = dev.cp_shared.idle_cv.wait(g).unwrap();
         }
+        drop(g);
+        dev.cp_shared.idle_waiters.fetch_sub(1, Ordering::Relaxed);
         sys::VK_SUCCESS
     }
 
@@ -6069,9 +6076,9 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_create_info;
         let sr = info.subresourceRange;
-        let mut guard = dev.pools.image_views.lock().unwrap();
-        let Some((slot, gen)) = guard.insert(ImageViewState {
-            image: GenHandle::from_raw_handle(info.image),
+        let image_h = GenHandle::from_raw_handle(info.image);
+        let mut view_state = ImageViewState {
+            image: image_h,
             format: info.format,
             view_type: info.viewType,
             base_mip: sr.baseMipLevel,
@@ -6101,7 +6108,20 @@ impl VulkanDriver for VrooomDriver {
                     info.components.a as u8
                 },
             ],
-        }) else {
+            cached_desc_binding: None,
+        };
+        {
+            let imgs = dev.pools.images.lock().unwrap();
+            if let Some(img) = imgs.get(image_h.slot(), image_h.generation()) {
+                let is_bound = !img.bound_ptr.is_null()
+                    || (img.plane_count > 1 && !img.plane_ptrs[0].is_null());
+                if is_bound {
+                    view_state.cached_desc_binding = Some(img.to_descriptor_binding(&view_state));
+                }
+            }
+        }
+        let mut guard = dev.pools.image_views.lock().unwrap();
+        let Some((slot, gen)) = guard.insert(view_state) else {
             stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
             stats::log_anomaly("pool", "image_views pool exhausted!");
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -6144,14 +6164,25 @@ impl VulkanDriver for VrooomDriver {
         let bpp = format_info(info.format)
             .map(|f| f.block_size.max(1) as u32)
             .unwrap_or(4);
-        let mut guard = dev.pools.buffer_views.lock().unwrap();
-        let Some((slot, gen)) = guard.insert(BufferViewState {
-            buffer: GenHandle::from_raw_handle(info.buffer),
+        let buf_h = GenHandle::from_raw_handle(info.buffer);
+        let mut bv_state = BufferViewState {
+            buffer: buf_h,
             format: info.format,
             offset: info.offset,
             range: info.range,
             bpp,
-        }) else {
+            cached_desc_binding: None,
+        };
+        {
+            let bufs = dev.pools.buffers.lock().unwrap();
+            if let Some(buf) = bufs.get(buf_h.slot(), buf_h.generation()) {
+                if !buf.bound_ptr.is_null() {
+                    bv_state.cached_desc_binding = Some(bv_state.to_descriptor_binding(buf));
+                }
+            }
+        }
+        let mut guard = dev.pools.buffer_views.lock().unwrap();
+        let Some((slot, gen)) = guard.insert(bv_state) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
         *p_view = GenHandle::pack(HandleKind::BufferView, slot, gen).into_raw_handle();
@@ -6842,6 +6873,7 @@ impl VulkanDriver for VrooomDriver {
                             if let Some(s) = samplers_guard.get(sh.slot(), sh.generation()) {
                                 if idx < MAX_BINDINGS_PER_SET {
                                     state.immutable_samplers[idx] = Some(s.0);
+                                    state.has_immutable_samplers = true;
                                 }
                                 ext_imm.push((idx as u32, s.0));
                             }
@@ -6922,6 +6954,7 @@ impl VulkanDriver for VrooomDriver {
                             let sh = GenHandle::from_raw_handle(*b.pImmutableSamplers.add(e));
                             if let Some(s) = samplers_guard.get(sh.slot(), sh.generation()) {
                                 state.immutable_samplers[idx] = Some(s.0);
+                                state.has_immutable_samplers = true;
                             }
                         }
                     }
@@ -7200,9 +7233,13 @@ impl VulkanDriver for VrooomDriver {
                 if !pool.allocated_sets.is_empty() {
                     let mut sets = dev.pools.desc_sets.lock().unwrap();
                     for sh in pool.allocated_sets {
-                        sets.remove(sh.slot(), sh.generation());
+                        sets.remove_recycle(
+                            sh.slot(),
+                            sh.generation(),
+                            DescriptorSetState::reset_for_reuse,
+                        );
                     }
-                    dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                    dev.pools.bump_desc_sets_epoch_locked();
                 }
             }
         }
@@ -7219,19 +7256,19 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(descriptor_pool);
         if h.matches_kind(HandleKind::DescriptorPool) {
-            let to_free: Vec<GenHandle> = {
-                let mut pools = dev.pools.desc_pools.lock().unwrap();
-                pools
-                    .get_mut(h.slot(), h.generation())
-                    .map(|p| core::mem::take(&mut p.allocated_sets))
-                    .unwrap_or_default()
-            };
-            if !to_free.is_empty() {
-                let mut sets = dev.pools.desc_sets.lock().unwrap();
-                for sh in to_free {
-                    sets.remove(sh.slot(), sh.generation());
+            let mut pools = dev.pools.desc_pools.lock().unwrap();
+            if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
+                if !pool.allocated_sets.is_empty() {
+                    let mut sets = dev.pools.desc_sets.lock().unwrap();
+                    for sh in pool.allocated_sets.drain(..) {
+                        sets.remove_recycle(
+                            sh.slot(),
+                            sh.generation(),
+                            DescriptorSetState::reset_for_reuse,
+                        );
+                    }
+                    dev.pools.bump_desc_sets_epoch_locked();
                 }
-                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
             }
         }
         sys::VK_SUCCESS
@@ -7247,46 +7284,82 @@ impl VulkanDriver for VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_allocate_info;
+        let count = info.descriptorSetCount as usize;
+        if count == 0 {
+            return sys::VK_SUCCESS;
+        }
         let pool_h = GenHandle::from_raw_handle(info.descriptorPool);
         let layouts = dev.pools.desc_set_layouts.lock().unwrap();
         let mut pools = dev.pools.desc_pools.lock().unwrap();
         let mut sets = dev.pools.desc_sets.lock().unwrap();
         let mut var_counts_ptr: *const u32 = core::ptr::null();
         let mut var_counts_len: usize = 0;
-        walk_pnext(info.pNext, |node| {
-            if (*node).sType
-                == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
-            {
-                let vi = &*(node as *const sys::VkDescriptorSetVariableDescriptorCountAllocateInfo);
-                if !vi.pDescriptorCounts.is_null() && vi.descriptorSetCount > 0 {
-                    var_counts_ptr = vi.pDescriptorCounts;
-                    var_counts_len = vi.descriptorSetCount as usize;
+        if !info.pNext.is_null() {
+            walk_pnext(info.pNext, |node| {
+                if (*node).sType
+                    == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
+                {
+                    let vi =
+                        &*(node as *const sys::VkDescriptorSetVariableDescriptorCountAllocateInfo);
+                    if !vi.pDescriptorCounts.is_null() && vi.descriptorSetCount > 0 {
+                        var_counts_ptr = vi.pDescriptorCounts;
+                        var_counts_len = vi.descriptorSetCount as usize;
+                    }
                 }
-            }
-        });
-        let mut new_handles: Vec<GenHandle> =
-            Vec::with_capacity(info.descriptorSetCount as usize);
-        for i in 0..info.descriptorSetCount as usize {
-            let mut ds = DescriptorSetState::default();
-            if !info.pSetLayouts.is_null() {
-                let lh = GenHandle::from_raw_handle(*info.pSetLayouts.add(i));
-                ds.layout = lh;
-                if let Some(layout) = layouts.get(lh.slot(), lh.generation()) {
-                    ds.dynamic_bindings = layout.dynamic_bindings;
-                    ds.dynamic_count = layout.dynamic_count as u8;
-                    ds.sparse_bindings = layout.sparse_bindings;
-                    ds.sparse_count = layout.sparse_count;
-                    ds.inline_offsets = layout.inline_offsets;
-                    ds.inline_sizes = layout.inline_sizes;
-                    ds.inline_mask = layout.inline_mask;
+            });
+        }
 
-                    let var_count_opt = if layout.has_variable_count && i < var_counts_len {
-                        Some(*var_counts_ptr.add(i))
-                    } else if layout.has_variable_count {
-                        Some(0)
-                    } else {
-                        None
-                    };
+        let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
+            pools.get_mut(pool_h.slot(), pool_h.generation())
+        } else {
+            None
+        };
+        let prev_pool_len = pool_opt.as_ref().map_or(0, |p| p.allocated_sets.len());
+        let mut fallback_handles: Vec<GenHandle> = if pool_opt.is_none() && count > 1 {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
+
+        for i in 0..count {
+            let lh = if !info.pSetLayouts.is_null() {
+                GenHandle::from_raw_handle(*info.pSetLayouts.add(i))
+            } else {
+                GenHandle::NULL
+            };
+            let layout_opt = if !lh.is_null() {
+                layouts.get(lh.slot(), lh.generation())
+            } else {
+                None
+            };
+            let var_count_opt = if let Some(layout) = layout_opt {
+                if layout.has_variable_count && i < var_counts_len {
+                    Some(*var_counts_ptr.add(i))
+                } else if layout.has_variable_count {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let Some((slot, gen)) = sets.alloc_reused(DescriptorSetState::default, |ds| {
+                ds.layout = lh;
+                if let Some(layout) = layout_opt {
+                    ds.dynamic_count = layout.dynamic_count as u8;
+                    if layout.dynamic_count > 0 {
+                        ds.dynamic_bindings = layout.dynamic_bindings;
+                    }
+                    ds.sparse_count = layout.sparse_count;
+                    if layout.sparse_count > 0 {
+                        ds.sparse_bindings = layout.sparse_bindings;
+                    }
+                    ds.inline_mask = layout.inline_mask;
+                    if layout.inline_mask != 0 {
+                        ds.inline_offsets = layout.inline_offsets;
+                        ds.inline_sizes = layout.inline_sizes;
+                    }
 
                     let actual_total_slots: u32 = if let Some(var_cnt) = var_count_opt {
                         if layout.variable_is_inline {
@@ -7317,52 +7390,65 @@ impl VulkanDriver for VrooomDriver {
                             layout.variable_base_slot.saturating_add(var_cnt)
                         }
                     } else {
-                        ds.ext_bindings = layout.ext_bindings.clone();
+                        if layout.ext_bindings.is_some() {
+                            ds.ext_bindings = layout.ext_bindings.clone();
+                        }
                         layout.total_slots
                     };
 
                     ds.total_slots = actual_total_slots;
-                    let needs_ext_storage = (actual_total_slots as usize) > MAX_BINDINGS_PER_SET;
-                    if needs_ext_storage {
+                    if (actual_total_slots as usize) > MAX_BINDINGS_PER_SET {
                         ds.ext = Some(Arc::new(DescriptorSetExtStorage::default()));
                     }
                     if let Some(ref ext_imm) = layout.ext_immutable_samplers {
-                        for &(slot, imm) in ext_imm.iter() {
-                            if (slot as usize) < ds.slot_capacity() {
-                                ds.write_immutable_sampler(slot as usize, imm);
+                        for &(s_idx, imm) in ext_imm.iter() {
+                            if (s_idx as usize) < ds.slot_capacity() {
+                                ds.write_immutable_sampler(s_idx as usize, imm);
                             }
                         }
-                    } else {
+                    } else if layout.has_immutable_samplers {
                         for b in 0..MAX_BINDINGS_PER_SET {
                             if let Some(imm) = layout.immutable_samplers[b] {
                                 ds.write_immutable_sampler(b, imm);
                             }
                         }
                     }
+                    if ds.inline_mask != 0 {
+                        ds.init_inline_ubo();
+                    }
                 }
-            }
-            let Some((slot, gen)) = sets.insert(ds) else {
+            }) else {
                 // Roll back any sets allocated earlier in this call per Vulkan spec.
-                for prev in new_handles {
-                    sets.remove(prev.slot(), prev.generation());
+                if let Some(ref mut pool) = pool_opt {
+                    for prev in pool.allocated_sets.drain(prev_pool_len..) {
+                        sets.remove_recycle(
+                            prev.slot(),
+                            prev.generation(),
+                            DescriptorSetState::reset_for_reuse,
+                        );
+                    }
+                } else {
+                    for prev in fallback_handles {
+                        sets.remove_recycle(
+                            prev.slot(),
+                            prev.generation(),
+                            DescriptorSetState::reset_for_reuse,
+                        );
+                    }
                 }
                 stats::STATS.desc_sets_fail.fetch_add(1, Ordering::Relaxed);
                 stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
                 stats::log_anomaly("pool", "desc_sets pool exhausted!");
                 return sys::VK_ERROR_OUT_OF_POOL_MEMORY;
             };
-            if let Some(ds_mut) = sets.get_mut(slot, gen) {
-                ds_mut.init_inline_ubo();
-            }
             let sh = GenHandle::pack(HandleKind::DescriptorSet, slot, gen);
-            new_handles.push(sh);
+            if let Some(ref mut pool) = pool_opt {
+                pool.allocated_sets.push(sh);
+            } else if count > 1 {
+                fallback_handles.push(sh);
+            }
             stats::STATS.desc_sets_alloc.fetch_add(1, Ordering::Relaxed);
             *p_descriptor_sets.add(i) = sh.into_raw_handle();
-        }
-        if pool_h.matches_kind(HandleKind::DescriptorPool) {
-            if let Some(pool) = pools.get_mut(pool_h.slot(), pool_h.generation()) {
-                pool.allocated_sets.extend(new_handles);
-            }
         }
         sys::VK_SUCCESS
     }
@@ -7388,7 +7474,11 @@ impl VulkanDriver for VrooomDriver {
         for i in 0..descriptor_set_count as usize {
             let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
             if h.matches_kind(HandleKind::DescriptorSet) {
-                sets.remove(h.slot(), h.generation());
+                sets.remove_recycle(
+                    h.slot(),
+                    h.generation(),
+                    DescriptorSetState::reset_for_reuse,
+                );
                 if let Some(ref mut pool) = pool_opt {
                     if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
                         pool.allocated_sets.swap_remove(pos);
@@ -7397,7 +7487,7 @@ impl VulkanDriver for VrooomDriver {
             }
         }
         if descriptor_set_count > 0 {
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            dev.pools.bump_desc_sets_epoch_locked();
         }
         sys::VK_SUCCESS
     }
@@ -7412,42 +7502,85 @@ impl VulkanDriver for VrooomDriver {
         if device.is_null() {
             return;
         }
+        let write_n = if p_descriptor_writes.is_null() {
+            0
+        } else {
+            descriptor_write_count as usize
+        };
+        let copy_n = if p_descriptor_copies.is_null() {
+            0
+        } else {
+            descriptor_copy_count as usize
+        };
+        if write_n == 0 && copy_n == 0 {
+            return;
+        }
         let dev = &*(device as *const VrooomDevice);
-        let bufs = dev.pools.buffers.lock().unwrap();
-        let buf_views = dev.pools.buffer_views.lock().unwrap();
-        let imgs = dev.pools.images.lock().unwrap();
-        let views = dev.pools.image_views.lock().unwrap();
-        let samplers = dev.pools.samplers.lock().unwrap();
-        let accel_structs = dev.pools.accel_structs.lock().unwrap();
-        let mut sets = dev.pools.desc_sets.lock().unwrap();
+        let pools = &dev.pools;
 
-        if !p_descriptor_writes.is_null() {
-            for i in 0..descriptor_write_count as usize {
-                let w = &*p_descriptor_writes.add(i);
-                let set_h = GenHandle::from_raw_handle(w.dstSet);
-                let Some(ds) = sets.get_mut(set_h.slot(), set_h.generation()) else {
-                    continue;
-                };
-                let cap = ds.slot_capacity();
-                match w.descriptorType {
-                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                    | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
-                        if w.pBufferInfo.is_null() {
-                            continue;
+        // Lock-free updates using ConcurrentSlab: per Vulkan §14.2.5, host access to
+        // `pDescriptorWrites[i].dstSet` and `pDescriptorCopies[i].dstSet` is externally
+        // synchronized, and referenced buffers/views/samplers remain valid and immutable
+        // for the duration of the call.
+        for i in 0..write_n {
+            let w = &*p_descriptor_writes.add(i);
+            let set_h = GenHandle::from_raw_handle(w.dstSet);
+            let Some(ds) = pools
+                .desc_sets
+                .get_mut_lockfree(set_h.slot(), set_h.generation())
+            else {
+                continue;
+            };
+            let fast_linear =
+                ds.ext.is_none() && ds.ext_bindings.is_none() && ds.sparse_count == 0;
+            let cnt = w.descriptorCount as usize;
+            match w.descriptorType {
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
+                    if w.pBufferInfo.is_null() {
+                        continue;
+                    }
+                    if fast_linear {
+                        let base = (w.dstBinding as usize).saturating_add(w.dstArrayElement as usize);
+                        let end = base.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base..end {
+                            let bi = &*w.pBufferInfo.add(idx - base);
+                            if bi.buffer.is_null() {
+                                ds.buffers[idx] = DescriptorBufferBinding::default();
+                                ds.buffer_avail_sizes[idx] = 0;
+                                ds.buffer_whole_size[idx] = false;
+                                ds.buffers_mask &= !(1u16 << idx);
+                                continue;
+                            }
+                            let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
+                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                    let avail = buf.bound_size - bi.offset;
+                                    let whole = bi.range == u64::MAX;
+                                    let range = if whole { avail } else { bi.range.min(avail) };
+                                    ds.buffers[idx] = DescriptorBufferBinding {
+                                        ptr: buf.bound_ptr.add(bi.offset as usize),
+                                        size: range,
+                                    };
+                                    ds.buffer_avail_sizes[idx] = avail;
+                                    ds.buffer_whole_size[idx] = whole;
+                                    ds.buffers_mask |= 1u16 << idx;
+                                }
+                            }
                         }
-                        for d in 0..w.descriptorCount as usize {
+                    } else {
+                        let cap = ds.slot_capacity();
+                        for d in 0..cnt {
                             let binding_idx = ds.map_binding(
                                 w.dstBinding,
                                 w.dstArrayElement.saturating_add(d as u32),
                             );
                             if binding_idx >= cap {
                                 stats::STATS.binding_oob.fetch_add(1, Ordering::Relaxed);
-                                stats::log_anomaly(
-                                    "desc_oob",
-                                    &format!("buffer write binding_idx={binding_idx} cap={cap} (dstBinding={}, arr={}, d={d})", w.dstBinding, w.dstArrayElement),
-                                );
                                 break;
                             }
                             let bi = &*w.pBufferInfo.add(d);
@@ -7461,15 +7594,13 @@ impl VulkanDriver for VrooomDriver {
                                 continue;
                             }
                             let buf_h = GenHandle::from_raw_handle(bi.buffer);
-                            if let Some(buf) = bufs.get(buf_h.slot(), buf_h.generation()) {
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
                                 if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
                                     let avail = buf.bound_size - bi.offset;
                                     let whole = bi.range == u64::MAX;
-                                    let range = if whole {
-                                        avail
-                                    } else {
-                                        bi.range.min(avail)
-                                    };
+                                    let range = if whole { avail } else { bi.range.min(avail) };
                                     ds.write_buffer(
                                         binding_idx,
                                         DescriptorBufferBinding {
@@ -7483,62 +7614,202 @@ impl VulkanDriver for VrooomDriver {
                             }
                         }
                     }
-                    sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                    | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                    | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
-                    | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
-                        if w.pImageInfo.is_null() {
-                            continue;
+                }
+                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                    if w.pImageInfo.is_null() {
+                        continue;
+                    }
+                    let wants_img = w.descriptorType != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
+                    let wants_samp = w.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                        || w.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    if fast_linear {
+                        let base = (w.dstBinding as usize).saturating_add(w.dstArrayElement as usize);
+                        let end = base.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base..end {
+                            let ii = &*w.pImageInfo.add(idx - base);
+                            if wants_img {
+                                if ii.imageView.is_null() {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                } else {
+                                    let vh = GenHandle::from_raw_handle(ii.imageView);
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                    {
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.images[idx] = *binding;
+                                            if !binding.ptr.is_null() {
+                                                ds.images_mask |= 1u16 << idx;
+                                            } else {
+                                                ds.images_mask &= !(1u16 << idx);
+                                            }
+                                        } else {
+                                            let imgs = pools.images.lock().unwrap();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.images[idx] = b;
+                                                if !b.ptr.is_null() {
+                                                    ds.images_mask |= 1u16 << idx;
+                                                } else {
+                                                    ds.images_mask &= !(1u16 << idx);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
+                            {
+                                let sh = GenHandle::from_raw_handle(ii.sampler);
+                                if let Some(samp) = pools
+                                    .samplers
+                                    .get_ref_lockfree(sh.slot(), sh.generation())
+                                {
+                                    ds.samplers[idx] = samp.0;
+                                    ds.samplers_mask |= 1u16 << idx;
+                                }
+                            }
                         }
-                        let wants_img = w.descriptorType != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
-                        let wants_samp = w.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
-                            || w.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                        for d in 0..w.descriptorCount as usize {
+                    } else {
+                        let cap = ds.slot_capacity();
+                        for d in 0..cnt {
                             let binding_idx = ds.map_binding(
                                 w.dstBinding,
                                 w.dstArrayElement.saturating_add(d as u32),
                             );
                             if binding_idx >= cap {
                                 stats::STATS.binding_oob.fetch_add(1, Ordering::Relaxed);
-                                stats::log_anomaly(
-                                    "desc_oob",
-                                    &format!("image write binding_idx={binding_idx} cap={cap} (dstBinding={}, arr={}, d={d}, type={:?})", w.dstBinding, w.dstArrayElement, w.descriptorType),
-                                );
                                 break;
                             }
                             let ii = &*w.pImageInfo.add(d);
                             if wants_img {
                                 if ii.imageView.is_null() {
-                                    ds.write_image(binding_idx, DescriptorImageBinding::default());
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
                                 } else {
                                     let vh = GenHandle::from_raw_handle(ii.imageView);
-                                    if let Some(view) = views.get(vh.slot(), vh.generation()) {
-                                        if let Some(img) =
-                                            imgs.get(view.image.slot(), view.image.generation())
-                                        {
-                                            ds.write_image(
-                                                binding_idx,
-                                                img.to_descriptor_binding(view),
-                                            );
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                    {
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.write_image_ref(binding_idx, binding);
+                                        } else {
+                                            let imgs = pools.images.lock().unwrap();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.write_image_ref(binding_idx, &b);
+                                            }
                                         }
                                     }
                                 }
                             }
                             if wants_samp && !ii.sampler.is_null() {
                                 let sh = GenHandle::from_raw_handle(ii.sampler);
-                                if let Some(samp) = samplers.get(sh.slot(), sh.generation()) {
-                                    ds.write_sampler(binding_idx, samp.0);
+                                if let Some(samp) = pools
+                                    .samplers
+                                    .get_ref_lockfree(sh.slot(), sh.generation())
+                                {
+                                    ds.write_sampler_ref(binding_idx, &samp.0);
                                 }
                             }
                         }
                     }
-                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
-                        if w.pTexelBufferView.is_null() {
+                }
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    if w.pTexelBufferView.is_null() {
+                        continue;
+                    }
+                    let cap = ds.slot_capacity();
+                    for d in 0..cnt {
+                        let binding_idx = if fast_linear {
+                            (w.dstBinding as usize)
+                                .saturating_add(w.dstArrayElement as usize)
+                                .saturating_add(d)
+                        } else {
+                            ds.map_binding(
+                                w.dstBinding,
+                                w.dstArrayElement.saturating_add(d as u32),
+                            )
+                        };
+                        if binding_idx >= cap {
+                            break;
+                        }
+                        let bv_raw = *w.pTexelBufferView.add(d);
+                        if bv_raw.is_null() {
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
                             continue;
                         }
-                        for d in 0..w.descriptorCount as usize {
+                        let bvh = GenHandle::from_raw_handle(bv_raw);
+                        if let Some(bv) = pools
+                            .buffer_views
+                            .get_ref_lockfree(bvh.slot(), bvh.generation())
+                        {
+                            if let Some(ref binding) = bv.cached_desc_binding {
+                                ds.write_image_ref(binding_idx, binding);
+                            } else if let Some(buf) = pools
+                                .buffers
+                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                            {
+                                let b = bv.to_descriptor_binding(buf);
+                                ds.write_image_ref(binding_idx, &b);
+                            }
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
+                    let mut inline_ptr: *const u8 = core::ptr::null();
+                    let mut inline_size: usize = 0;
+                    walk_pnext(w.pNext, |node| {
+                        if (*node).sType
+                            == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK
+                        {
+                            let ib = &*(node
+                                as *const sys::VkWriteDescriptorSetInlineUniformBlock);
+                            inline_ptr = ib.pData as *const u8;
+                            inline_size = ib.dataSize as usize;
+                        }
+                    });
+                    if !inline_ptr.is_null() && inline_size > 0 {
+                        let binding_idx = ds.map_binding(w.dstBinding, 0);
+                        let copy_len = inline_size.min(cnt);
+                        if copy_len > 0 {
+                            let src = core::slice::from_raw_parts(inline_ptr, copy_len);
+                            ds.write_inline_ubo(binding_idx, w.dstArrayElement as usize, src);
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    let mut as_ptr_arr: *const sys::VkAccelerationStructureKHR =
+                        core::ptr::null();
+                    let mut as_count: usize = 0;
+                    walk_pnext(w.pNext, |node| {
+                        if (*node).sType
+                            == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+                        {
+                            let aw = &*(node
+                                as *const sys::VkWriteDescriptorSetAccelerationStructureKHR);
+                            as_ptr_arr = aw.pAccelerationStructures;
+                            as_count = aw.accelerationStructureCount as usize;
+                        }
+                    });
+                    if !as_ptr_arr.is_null() {
+                        let accel_structs = pools.accel_structs.lock().unwrap();
+                        let cap = ds.slot_capacity();
+                        let n = as_count.min(cnt);
+                        for d in 0..n {
                             let binding_idx = ds.map_binding(
                                 w.dstBinding,
                                 w.dstArrayElement.saturating_add(d as u32),
@@ -7546,164 +7817,139 @@ impl VulkanDriver for VrooomDriver {
                             if binding_idx >= cap {
                                 break;
                             }
-                            let bv_raw = *w.pTexelBufferView.add(d);
-                            if bv_raw.is_null() {
-                                ds.write_image(binding_idx, DescriptorImageBinding::default());
-                                continue;
-                            }
-                            let bvh = GenHandle::from_raw_handle(bv_raw);
-                            if let Some(bv) = buf_views.get(bvh.slot(), bvh.generation()) {
-                                if let Some(buf) =
-                                    bufs.get(bv.buffer.slot(), bv.buffer.generation())
-                                {
-                                    ds.write_image(binding_idx, bv.to_descriptor_binding(buf));
-                                }
-                            }
-                        }
-                    }
-                    sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
-                        let mut inline_ptr: *const u8 = core::ptr::null();
-                        let mut inline_size: usize = 0;
-                        walk_pnext(w.pNext, |node| {
-                            if (*node).sType
-                                == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK
-                            {
-                                let ib = &*(node
-                                    as *const sys::VkWriteDescriptorSetInlineUniformBlock);
-                                inline_ptr = ib.pData as *const u8;
-                                inline_size = ib.dataSize as usize;
-                            }
-                        });
-                        if !inline_ptr.is_null() && inline_size > 0 {
-                            let binding_idx = ds.map_binding(w.dstBinding, 0);
-                            let copy_n = inline_size.min(w.descriptorCount as usize);
-                            if copy_n > 0 {
-                                let src = core::slice::from_raw_parts(inline_ptr, copy_n);
-                                ds.write_inline_ubo(binding_idx, w.dstArrayElement as usize, src);
-                            }
-                        }
-                    }
-                    sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
-                        let mut as_ptr_arr: *const sys::VkAccelerationStructureKHR =
-                            core::ptr::null();
-                        let mut as_count: usize = 0;
-                        walk_pnext(w.pNext, |node| {
-                            if (*node).sType
-                                == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
-                            {
-                                let aw = &*(node
-                                    as *const sys::VkWriteDescriptorSetAccelerationStructureKHR);
-                                as_ptr_arr = aw.pAccelerationStructures;
-                                as_count = aw.accelerationStructureCount as usize;
-                            }
-                        });
-                        if !as_ptr_arr.is_null() {
-                            let n = as_count.min(w.descriptorCount as usize);
-                            for d in 0..n {
-                                let binding_idx = ds.map_binding(
-                                    w.dstBinding,
-                                    w.dstArrayElement.saturating_add(d as u32),
+                            let raw_as = *as_ptr_arr.add(d);
+                            if raw_as.is_null() {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
                                 );
-                                if binding_idx >= cap {
-                                    break;
-                                }
-                                let raw_as = *as_ptr_arr.add(d);
-                                if raw_as.is_null() {
+                            } else {
+                                let ash = GenHandle::from_raw_handle(raw_as);
+                                if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
+                                    let (a_ptr, a_size) = resolve_as_ptr_size_lockfree(pools, a);
+                                    ds.write_buffer(
+                                        binding_idx,
+                                        DescriptorBufferBinding {
+                                            ptr: a_ptr,
+                                            size: a_size,
+                                        },
+                                        a_size,
+                                        false,
+                                    );
+                                } else {
                                     ds.write_buffer(
                                         binding_idx,
                                         DescriptorBufferBinding::default(),
                                         0,
                                         false,
                                     );
-                                } else {
-                                    let ash = GenHandle::from_raw_handle(raw_as);
-                                    if let Some(a) = accel_structs.get(ash.slot(), ash.generation())
-                                    {
-                                        let (a_ptr, a_size) =
-                                            resolve_as_ptr_size_with_bufs(a, &bufs);
-                                        ds.write_buffer(
-                                            binding_idx,
-                                            DescriptorBufferBinding {
-                                                ptr: a_ptr,
-                                                size: a_size,
-                                            },
-                                            a_size,
-                                            false,
-                                        );
-                                    } else {
-                                        ds.write_buffer(
-                                            binding_idx,
-                                            DescriptorBufferBinding::default(),
-                                            0,
-                                            false,
-                                        );
-                                    }
                                 }
                             }
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
+            }
+            ds.bump_version();
+        }
+
+        #[inline]
+        fn apply_desc_copy(
+            src_ref: &DescriptorSetState,
+            dst: &mut DescriptorSetState,
+            c: &sys::VkCopyDescriptorSet,
+        ) {
+            let fast_linear = src_ref.ext.is_none()
+                && dst.ext.is_none()
+                && src_ref.ext_bindings.is_none()
+                && dst.ext_bindings.is_none()
+                && src_ref.sparse_count == 0
+                && dst.sparse_count == 0
+                && src_ref.inline_mask == 0
+                && dst.inline_mask == 0;
+            if fast_linear {
+                let s_base = (c.srcBinding as usize).saturating_add(c.srcArrayElement as usize);
+                let d_base = (c.dstBinding as usize).saturating_add(c.dstArrayElement as usize);
+                let n = (c.descriptorCount as usize)
+                    .min(MAX_BINDINGS_PER_SET.saturating_sub(s_base))
+                    .min(MAX_BINDINGS_PER_SET.saturating_sub(d_base));
+                for d in 0..n {
+                    dst.copy_slot_from(d_base + d, src_ref, s_base + d);
+                }
+                return;
+            }
+            let s0 = src_ref.map_binding(c.srcBinding, 0);
+            let d0 = dst.map_binding(c.dstBinding, 0);
+            if s0 < MAX_BINDINGS_PER_SET
+                && d0 < MAX_BINDINGS_PER_SET
+                && (src_ref.inline_mask & (1u16 << s0)) != 0
+                && (dst.inline_mask & (1u16 << d0)) != 0
+            {
+                if let Some(ref src_slab) = src_ref.inline_ubo {
+                    let s_base = src_ref.inline_offsets[s0] as usize;
+                    let s_off = c.srcArrayElement as usize;
+                    let d_off = c.dstArrayElement as usize;
+                    let s_sz = src_ref.inline_sizes[s0] as usize;
+                    let d_sz = dst.inline_sizes[d0] as usize;
+                    if s_off < s_sz && d_off < d_sz {
+                        let copy_len = (c.descriptorCount as usize)
+                            .min(s_sz - s_off)
+                            .min(d_sz - d_off);
+                        if copy_len > 0
+                            && s_base.saturating_add(s_off).saturating_add(copy_len)
+                                <= MAX_INLINE_UBO_SLAB_BYTES
+                        {
+                            dst.write_inline_ubo(
+                                d0,
+                                d_off,
+                                &src_slab[s_base + s_off..s_base + s_off + copy_len],
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            let src_cap = src_ref.slot_capacity();
+            let dst_cap = dst.slot_capacity();
+            for d in 0..c.descriptorCount as usize {
+                let s_idx = src_ref
+                    .map_binding(c.srcBinding, c.srcArrayElement.saturating_add(d as u32));
+                let d_idx =
+                    dst.map_binding(c.dstBinding, c.dstArrayElement.saturating_add(d as u32));
+                if s_idx >= src_cap || d_idx >= dst_cap {
+                    break;
+                }
+                dst.copy_slot_from(d_idx, src_ref, s_idx);
             }
         }
 
-        if !p_descriptor_copies.is_null() {
-            for i in 0..descriptor_copy_count as usize {
-                let c = &*p_descriptor_copies.add(i);
-                let src_h = GenHandle::from_raw_handle(c.srcSet);
-                let dst_h = GenHandle::from_raw_handle(c.dstSet);
-                let Some(src_copy) = sets.get(src_h.slot(), src_h.generation()).cloned() else {
-                    continue;
-                };
-                let Some(dst) = sets.get_mut(dst_h.slot(), dst_h.generation()) else {
-                    continue;
-                };
-                let s0 = src_copy.map_binding(c.srcBinding, 0);
-                let d0 = dst.map_binding(c.dstBinding, 0);
-                if s0 < MAX_BINDINGS_PER_SET
-                    && d0 < MAX_BINDINGS_PER_SET
-                    && (src_copy.inline_mask & (1u16 << s0)) != 0
-                    && (dst.inline_mask & (1u16 << d0)) != 0
-                {
-                    if let Some(ref src_slab) = src_copy.inline_ubo {
-                        let s_base = src_copy.inline_offsets[s0] as usize;
-                        let s_off = c.srcArrayElement as usize;
-                        let d_off = c.dstArrayElement as usize;
-                        let s_sz = src_copy.inline_sizes[s0] as usize;
-                        let d_sz = dst.inline_sizes[d0] as usize;
-                        if s_off < s_sz && d_off < d_sz {
-                            let copy_n = (c.descriptorCount as usize)
-                                .min(s_sz - s_off)
-                                .min(d_sz - d_off);
-                            if copy_n > 0
-                                && s_base.saturating_add(s_off).saturating_add(copy_n)
-                                    <= MAX_INLINE_UBO_SLAB_BYTES
-                            {
-                                dst.write_inline_ubo(
-                                    d0,
-                                    d_off,
-                                    &src_slab[s_base + s_off..s_base + s_off + copy_n],
-                                );
-                            }
-                        }
-                    }
-                    continue;
+        for i in 0..copy_n {
+            let c = &*p_descriptor_copies.add(i);
+            let src_h = GenHandle::from_raw_handle(c.srcSet);
+            let dst_h = GenHandle::from_raw_handle(c.dstSet);
+            if src_h.slot() != dst_h.slot() {
+                if let (Some(src_ref), Some(dst_mut)) = (
+                    pools
+                        .desc_sets
+                        .get_ref_lockfree(src_h.slot(), src_h.generation()),
+                    pools
+                        .desc_sets
+                        .get_mut_lockfree(dst_h.slot(), dst_h.generation()),
+                ) {
+                    apply_desc_copy(src_ref, dst_mut, c);
+                    dst_mut.bump_version();
                 }
-                let src_cap = src_copy.slot_capacity();
-                let dst_cap = dst.slot_capacity();
-                for d in 0..c.descriptorCount as usize {
-                    let s_idx = src_copy
-                        .map_binding(c.srcBinding, c.srcArrayElement.saturating_add(d as u32));
-                    let d_idx =
-                        dst.map_binding(c.dstBinding, c.dstArrayElement.saturating_add(d as u32));
-                    if s_idx >= src_cap || d_idx >= dst_cap {
-                        break;
-                    }
-                    dst.copy_slot_from(d_idx, &src_copy, s_idx);
-                }
+            } else if let Some(dst_mut) = pools
+                .desc_sets
+                .get_mut_lockfree(dst_h.slot(), dst_h.generation())
+            {
+                let src_copy = dst_mut.clone();
+                apply_desc_copy(&src_copy, dst_mut, c);
+                dst_mut.bump_version();
             }
         }
-        dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
     }
 
     unsafe fn create_descriptor_update_template(
@@ -7717,19 +7963,44 @@ impl VulkanDriver for VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let ci = &*p_create_info;
-        let mut entries = Vec::with_capacity(ci.descriptorUpdateEntryCount as usize);
+        let mut entries_vec = Vec::with_capacity(ci.descriptorUpdateEntryCount as usize);
         if !ci.pDescriptorUpdateEntries.is_null() {
             for i in 0..ci.descriptorUpdateEntryCount as usize {
-                entries.push(*ci.pDescriptorUpdateEntries.add(i));
+                entries_vec.push(*ci.pDescriptorUpdateEntries.add(i));
             }
         }
+        let pipeline_layout = GenHandle::from_raw_handle(ci.pipelineLayout);
+        let push_dsl_id = if pipeline_layout.matches_kind(HandleKind::PipelineLayout)
+            && (ci.set as usize) < MAX_DESCRIPTOR_SETS
+        {
+            let dsl_opt = {
+                let pls = dev.pools.pipeline_layouts.lock().unwrap();
+                pls.get(pipeline_layout.slot(), pipeline_layout.generation())
+                    .and_then(|pl| pl.set_layouts[ci.set as usize].clone())
+            };
+            if let Some(dsl_arc) = dsl_opt {
+                let id = dsl_arc.id;
+                dev.pools
+                    .retained_push_layouts
+                    .lock()
+                    .unwrap()
+                    .entry(id)
+                    .or_insert(dsl_arc);
+                id
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let mut guard = dev.pools.desc_update_templates.lock().unwrap();
         let Some((slot, gen)) = guard.insert(DescriptorUpdateTemplateState {
-            entries,
+            entries: Arc::from(entries_vec),
             template_type: ci.templateType,
             pipeline_bind_point: ci.pipelineBindPoint,
-            pipeline_layout: GenHandle::from_raw_handle(ci.pipelineLayout),
+            pipeline_layout,
             set: ci.set,
+            push_dsl_id,
         }) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -7771,67 +8042,107 @@ impl VulkanDriver for VrooomDriver {
             return;
         }
         let dev = &*(device as *const VrooomDevice);
+        let pools = &dev.pools;
         let tpl_h = GenHandle::from_raw_handle(descriptor_update_template);
-        let entries = {
-            let guard = dev.pools.desc_update_templates.lock().unwrap();
-            let Some(tpl) = guard.get(tpl_h.slot(), tpl_h.generation()) else {
-                return;
-            };
-            tpl.entries.clone()
+        let Some(tpl) = pools
+            .desc_update_templates
+            .get_ref_lockfree(tpl_h.slot(), tpl_h.generation())
+        else {
+            return;
         };
-        let bufs = dev.pools.buffers.lock().unwrap();
-        let buf_views = dev.pools.buffer_views.lock().unwrap();
-        let imgs = dev.pools.images.lock().unwrap();
-        let views = dev.pools.image_views.lock().unwrap();
-        let samplers = dev.pools.samplers.lock().unwrap();
-        let accel_structs = dev.pools.accel_structs.lock().unwrap();
-        let mut sets = dev.pools.desc_sets.lock().unwrap();
+        let entries = &*tpl.entries;
+        if entries.is_empty() {
+            return;
+        }
         let set_h = GenHandle::from_raw_handle(descriptor_set);
-        let Some(ds) = sets.get_mut(set_h.slot(), set_h.generation()) else {
+        let Some(ds) = pools
+            .desc_sets
+            .get_mut_lockfree(set_h.slot(), set_h.generation())
+        else {
             return;
         };
         let data_bytes = p_data as *const u8;
+        let fast_linear = ds.ext.is_none() && ds.ext_bindings.is_none() && ds.sparse_count == 0;
         let cap = ds.slot_capacity();
-        for entry in &entries {
+        for entry in entries {
             let base = data_bytes.add(entry.offset);
+            let cnt = entry.descriptorCount as usize;
             match entry.descriptorType {
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
-                    for d in 0..entry.descriptorCount as usize {
-                        let binding_idx = ds.map_binding(
-                            entry.dstBinding,
-                            entry.dstArrayElement.saturating_add(d as u32),
-                        );
-                        if binding_idx >= cap {
-                            break;
-                        }
-                        let bi = &*(base.add(d * entry.stride) as *const sys::VkDescriptorBufferInfo);
-                        if bi.buffer.is_null() {
-                            ds.write_buffer(
-                                binding_idx,
-                                DescriptorBufferBinding::default(),
-                                0,
-                                false,
-                            );
-                            continue;
-                        }
-                        let buf_h = GenHandle::from_raw_handle(bi.buffer);
-                        if let Some(buf) = bufs.get(buf_h.slot(), buf_h.generation()) {
-                            if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
-                                let avail = buf.bound_size - bi.offset;
-                                let whole = bi.range == u64::MAX;
-                                let range = if whole { avail } else { bi.range.min(avail) };
-                                ds.write_buffer(
-                                    binding_idx,
-                                    DescriptorBufferBinding {
+                    if fast_linear {
+                        let base_idx = (entry.dstBinding as usize)
+                            .saturating_add(entry.dstArrayElement as usize);
+                        let end = base_idx.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base_idx..end {
+                            let d = idx - base_idx;
+                            let bi = &*(base.add(d * entry.stride)
+                                as *const sys::VkDescriptorBufferInfo);
+                            if bi.buffer.is_null() {
+                                ds.buffers[idx] = DescriptorBufferBinding::default();
+                                ds.buffer_avail_sizes[idx] = 0;
+                                ds.buffer_whole_size[idx] = false;
+                                ds.buffers_mask &= !(1u16 << idx);
+                                continue;
+                            }
+                            let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
+                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                    let avail = buf.bound_size - bi.offset;
+                                    let whole = bi.range == u64::MAX;
+                                    let range = if whole { avail } else { bi.range.min(avail) };
+                                    ds.buffers[idx] = DescriptorBufferBinding {
                                         ptr: buf.bound_ptr.add(bi.offset as usize),
                                         size: range,
-                                    },
-                                    avail,
-                                    whole,
+                                    };
+                                    ds.buffer_avail_sizes[idx] = avail;
+                                    ds.buffer_whole_size[idx] = whole;
+                                    ds.buffers_mask |= 1u16 << idx;
+                                }
+                            }
+                        }
+                    } else {
+                        for d in 0..cnt {
+                            let binding_idx = ds.map_binding(
+                                entry.dstBinding,
+                                entry.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if binding_idx >= cap {
+                                break;
+                            }
+                            let bi = &*(base.add(d * entry.stride)
+                                as *const sys::VkDescriptorBufferInfo);
+                            if bi.buffer.is_null() {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
                                 );
+                                continue;
+                            }
+                            let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
+                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                    let avail = buf.bound_size - bi.offset;
+                                    let whole = bi.range == u64::MAX;
+                                    let range = if whole { avail } else { bi.range.min(avail) };
+                                    ds.write_buffer(
+                                        binding_idx,
+                                        DescriptorBufferBinding {
+                                            ptr: buf.bound_ptr.add(bi.offset as usize),
+                                            size: range,
+                                        },
+                                        avail,
+                                        whole,
+                                    );
+                                }
                             }
                         }
                     }
@@ -7844,70 +8155,157 @@ impl VulkanDriver for VrooomDriver {
                     let wants_img = entry.descriptorType != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
                     let wants_samp = entry.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
                         || entry.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    for d in 0..entry.descriptorCount as usize {
-                        let binding_idx = ds.map_binding(
-                            entry.dstBinding,
-                            entry.dstArrayElement.saturating_add(d as u32),
-                        );
-                        if binding_idx >= cap {
-                            break;
-                        }
-                        let ii = &*(base.add(d * entry.stride) as *const sys::VkDescriptorImageInfo);
-                        if wants_img {
-                            if ii.imageView.is_null() {
-                                ds.write_image(binding_idx, DescriptorImageBinding::default());
-                            } else {
-                                let vh = GenHandle::from_raw_handle(ii.imageView);
-                                if let Some(view) = views.get(vh.slot(), vh.generation()) {
-                                    if let Some(img) =
-                                        imgs.get(view.image.slot(), view.image.generation())
+                    if fast_linear {
+                        let base_idx = (entry.dstBinding as usize)
+                            .saturating_add(entry.dstArrayElement as usize);
+                        let end = base_idx.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base_idx..end {
+                            let d = idx - base_idx;
+                            let ii = &*(base.add(d * entry.stride)
+                                as *const sys::VkDescriptorImageInfo);
+                            if wants_img {
+                                if ii.imageView.is_null() {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                } else {
+                                    let vh = GenHandle::from_raw_handle(ii.imageView);
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
                                     {
-                                        ds.write_image(binding_idx, img.to_descriptor_binding(view));
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.images[idx] = *binding;
+                                            if !binding.ptr.is_null() {
+                                                ds.images_mask |= 1u16 << idx;
+                                            } else {
+                                                ds.images_mask &= !(1u16 << idx);
+                                            }
+                                        } else {
+                                            let imgs = pools.images.lock().unwrap();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.images[idx] = b;
+                                                if !b.ptr.is_null() {
+                                                    ds.images_mask |= 1u16 << idx;
+                                                } else {
+                                                    ds.images_mask &= !(1u16 << idx);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
+                            {
+                                let sh = GenHandle::from_raw_handle(ii.sampler);
+                                if let Some(samp) = pools
+                                    .samplers
+                                    .get_ref_lockfree(sh.slot(), sh.generation())
+                                {
+                                    ds.samplers[idx] = samp.0;
+                                    ds.samplers_mask |= 1u16 << idx;
+                                }
+                            }
                         }
-                        if wants_samp && !ii.sampler.is_null() {
-                            let sh = GenHandle::from_raw_handle(ii.sampler);
-                            if let Some(samp) = samplers.get(sh.slot(), sh.generation()) {
-                                ds.write_sampler(binding_idx, samp.0);
+                    } else {
+                        for d in 0..cnt {
+                            let binding_idx = ds.map_binding(
+                                entry.dstBinding,
+                                entry.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if binding_idx >= cap {
+                                break;
+                            }
+                            let ii = &*(base.add(d * entry.stride)
+                                as *const sys::VkDescriptorImageInfo);
+                            if wants_img {
+                                if ii.imageView.is_null() {
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
+                                } else {
+                                    let vh = GenHandle::from_raw_handle(ii.imageView);
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                    {
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.write_image_ref(binding_idx, binding);
+                                        } else {
+                                            let imgs = pools.images.lock().unwrap();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.write_image_ref(binding_idx, &b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if wants_samp && !ii.sampler.is_null() {
+                                let sh = GenHandle::from_raw_handle(ii.sampler);
+                                if let Some(samp) = pools
+                                    .samplers
+                                    .get_ref_lockfree(sh.slot(), sh.generation())
+                                {
+                                    ds.write_sampler_ref(binding_idx, &samp.0);
+                                }
                             }
                         }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
-                    for d in 0..entry.descriptorCount as usize {
-                        let binding_idx = ds.map_binding(
-                            entry.dstBinding,
-                            entry.dstArrayElement.saturating_add(d as u32),
-                        );
+                    for d in 0..cnt {
+                        let binding_idx = if fast_linear {
+                            (entry.dstBinding as usize)
+                                .saturating_add(entry.dstArrayElement as usize)
+                                .saturating_add(d)
+                        } else {
+                            ds.map_binding(
+                                entry.dstBinding,
+                                entry.dstArrayElement.saturating_add(d as u32),
+                            )
+                        };
                         if binding_idx >= cap {
                             break;
                         }
                         let bv_raw = *(base.add(d * entry.stride) as *const sys::VkBufferView);
                         if bv_raw.is_null() {
-                            ds.write_image(binding_idx, DescriptorImageBinding::default());
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
                             continue;
                         }
                         let bvh = GenHandle::from_raw_handle(bv_raw);
-                        if let Some(bv) = buf_views.get(bvh.slot(), bvh.generation()) {
-                            if let Some(buf) = bufs.get(bv.buffer.slot(), bv.buffer.generation()) {
-                                ds.write_image(binding_idx, bv.to_descriptor_binding(buf));
+                        if let Some(bv) = pools
+                            .buffer_views
+                            .get_ref_lockfree(bvh.slot(), bvh.generation())
+                        {
+                            if let Some(ref binding) = bv.cached_desc_binding {
+                                ds.write_image_ref(binding_idx, binding);
+                            } else if let Some(buf) = pools
+                                .buffers
+                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                            {
+                                let b = bv.to_descriptor_binding(buf);
+                                ds.write_image_ref(binding_idx, &b);
                             }
                         }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
                     let binding_idx = ds.map_binding(entry.dstBinding, 0);
-                    let n = entry.descriptorCount as usize;
-                    if n > 0 {
-                        let src = core::slice::from_raw_parts(base, n);
+                    if cnt > 0 {
+                        let src = core::slice::from_raw_parts(base, cnt);
                         ds.write_inline_ubo(binding_idx, entry.dstArrayElement as usize, src);
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
-                    for d in 0..entry.descriptorCount as usize {
+                    let accel_structs = pools.accel_structs.lock().unwrap();
+                    for d in 0..cnt {
                         let binding_idx = ds.map_binding(
                             entry.dstBinding,
                             entry.dstArrayElement.saturating_add(d as u32),
@@ -7927,7 +8325,7 @@ impl VulkanDriver for VrooomDriver {
                         } else {
                             let ash = GenHandle::from_raw_handle(raw_as);
                             if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
-                                let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                                let (a_ptr, a_size) = resolve_as_ptr_size_lockfree(pools, a);
                                 ds.write_buffer(
                                     binding_idx,
                                     DescriptorBufferBinding {
@@ -7951,7 +8349,7 @@ impl VulkanDriver for VrooomDriver {
                 _ => {}
             }
         }
-        dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+        ds.bump_version();
     }
 
     unsafe fn create_pipeline_cache(
@@ -9444,8 +9842,31 @@ impl VulkanDriver for VrooomDriver {
             0
         };
 
-        let mut entries: Vec<PushDescriptorWriteEntry> = Vec::new();
+        let mut stack_entries = [PushDescriptorWriteEntry {
+            dst_binding: 0,
+            dst_array_elem: 0,
+            desc_type: 0,
+            kind: 0,
+            handle_a: 0,
+            handle_b: 0,
+            offset: 0,
+            range: 0,
+        }; 16];
+        let mut stack_len: usize = 0;
+        let mut heap_entries: Vec<PushDescriptorWriteEntry> = Vec::new();
         let mut inline_blobs: Vec<u8> = Vec::new();
+        let mut push_entry = |e: PushDescriptorWriteEntry| {
+            if heap_entries.is_empty() && stack_len < stack_entries.len() {
+                stack_entries[stack_len] = e;
+                stack_len += 1;
+            } else {
+                if heap_entries.is_empty() {
+                    heap_entries.reserve(stack_len + 16);
+                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
+                }
+                heap_entries.push(e);
+            }
+        };
         for i in 0..descriptor_write_count as usize {
             let w = &*p_descriptor_writes.add(i);
             match w.descriptorType {
@@ -9458,7 +9879,7 @@ impl VulkanDriver for VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let bi = &*w.pBufferInfo.add(d);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: w.dstBinding,
                             dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                             desc_type: w.descriptorType as u32,
@@ -9480,7 +9901,7 @@ impl VulkanDriver for VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let ii = &*w.pImageInfo.add(d);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: w.dstBinding,
                             dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                             desc_type: w.descriptorType as u32,
@@ -9499,7 +9920,7 @@ impl VulkanDriver for VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let bv = *w.pTexelBufferView.add(d);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: w.dstBinding,
                             dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                             desc_type: w.descriptorType as u32,
@@ -9528,7 +9949,7 @@ impl VulkanDriver for VrooomDriver {
                         let n = inline_size
                             .min(w.descriptorCount as usize)
                             .min(MAX_INLINE_UBO_SLAB_BYTES);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: w.dstBinding,
                             dst_array_elem: w.dstArrayElement,
                             desc_type: w.descriptorType as u32,
@@ -9558,7 +9979,7 @@ impl VulkanDriver for VrooomDriver {
                         let n = as_count.min(w.descriptorCount as usize);
                         for d in 0..n {
                             let raw_as = *as_ptr_arr.add(d);
-                            entries.push(PushDescriptorWriteEntry {
+                            push_entry(PushDescriptorWriteEntry {
                                 dst_binding: w.dstBinding,
                                 dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
                                 desc_type: w.descriptorType as u32,
@@ -9574,25 +9995,45 @@ impl VulkanDriver for VrooomDriver {
                 _ => {}
             }
         }
+        let entries_slice: &[PushDescriptorWriteEntry] = if heap_entries.is_empty() {
+            &stack_entries[..stack_len]
+        } else {
+            &heap_entries
+        };
         let hdr = CmdPushDescriptorSetHeader {
             bind_point: pipeline_bind_point as u32,
             set,
             layout: dsl_id,
-            entry_count: entries.len() as u32,
+            entry_count: entries_slice.len() as u32,
             _pad: 0,
         };
-        let entry_bytes_len = entries.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
-        let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
-        if !entries.is_empty() {
-            extra.extend_from_slice(core::slice::from_raw_parts(
-                entries.as_ptr() as *const u8,
-                entry_bytes_len,
-            ));
+        let entry_bytes_len =
+            entries_slice.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
+        if inline_blobs.is_empty() {
+            let entry_bytes = if entry_bytes_len > 0 {
+                core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
+            } else {
+                &[]
+            };
+            let _ = cb.tokens.push_pod_with_bytes(
+                CmdOpcode::PushDescriptorSet,
+                0,
+                &hdr,
+                entry_bytes,
+            );
+        } else {
+            let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
+            if entry_bytes_len > 0 {
+                extra.extend_from_slice(core::slice::from_raw_parts(
+                    entries_slice.as_ptr() as *const u8,
+                    entry_bytes_len,
+                ));
+            }
+            extra.extend_from_slice(&inline_blobs);
+            let _ = cb
+                .tokens
+                .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
         }
-        extra.extend_from_slice(&inline_blobs);
-        let _ = cb
-            .tokens
-            .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
     }
 
     unsafe fn cmd_push_descriptor_set2(
@@ -9645,20 +10086,27 @@ impl VulkanDriver for VrooomDriver {
         }
         let dev = &*cb.device;
         let tpl_h = GenHandle::from_raw_handle(descriptor_update_template);
-        let tpl_opt = {
-            let guard = dev.pools.desc_update_templates.lock().unwrap();
-            guard.get(tpl_h.slot(), tpl_h.generation()).cloned()
-        };
-        let Some(tpl) = tpl_opt else {
+        let Some(tpl) = dev
+            .pools
+            .desc_update_templates
+            .get_ref_lockfree(tpl_h.slot(), tpl_h.generation())
+        else {
             return;
         };
+        let tpl_entries = &*tpl.entries;
+        let tpl_bind_point = tpl.pipeline_bind_point;
+        let tpl_layout = tpl.pipeline_layout;
+        let tpl_set = tpl.set;
+        let tpl_push_dsl_id = tpl.push_dsl_id;
         let eff_layout_h = if !layout.is_null() {
             GenHandle::from_raw_handle(layout)
         } else {
-            tpl.pipeline_layout
+            tpl_layout
         };
         let eff_set = set;
-        let dsl_id = if eff_layout_h.matches_kind(HandleKind::PipelineLayout)
+        let dsl_id = if tpl_push_dsl_id != 0 && eff_layout_h == tpl_layout && eff_set == tpl_set {
+            tpl_push_dsl_id
+        } else if eff_layout_h.matches_kind(HandleKind::PipelineLayout)
             && (eff_set as usize) < MAX_DESCRIPTOR_SETS
         {
             let dsl_opt = {
@@ -9683,9 +10131,32 @@ impl VulkanDriver for VrooomDriver {
         };
 
         let data_bytes = p_data as *const u8;
-        let mut entries: Vec<PushDescriptorWriteEntry> = Vec::new();
+        let mut stack_entries = [PushDescriptorWriteEntry {
+            dst_binding: 0,
+            dst_array_elem: 0,
+            desc_type: 0,
+            kind: 0,
+            handle_a: 0,
+            handle_b: 0,
+            offset: 0,
+            range: 0,
+        }; 16];
+        let mut stack_len: usize = 0;
+        let mut heap_entries: Vec<PushDescriptorWriteEntry> = Vec::new();
         let mut inline_blobs: Vec<u8> = Vec::new();
-        for entry in &tpl.entries {
+        let mut push_entry = |e: PushDescriptorWriteEntry| {
+            if heap_entries.is_empty() && stack_len < stack_entries.len() {
+                stack_entries[stack_len] = e;
+                stack_len += 1;
+            } else {
+                if heap_entries.is_empty() {
+                    heap_entries.reserve(stack_len + 16);
+                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
+                }
+                heap_entries.push(e);
+            }
+        };
+        for entry in tpl_entries.iter() {
             let base = data_bytes.add(entry.offset);
             match entry.descriptorType {
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
@@ -9695,7 +10166,7 @@ impl VulkanDriver for VrooomDriver {
                     for d in 0..entry.descriptorCount as usize {
                         let bi =
                             &*(base.add(d * entry.stride) as *const sys::VkDescriptorBufferInfo);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -9715,7 +10186,7 @@ impl VulkanDriver for VrooomDriver {
                     for d in 0..entry.descriptorCount as usize {
                         let ii =
                             &*(base.add(d * entry.stride) as *const sys::VkDescriptorImageInfo);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -9731,7 +10202,7 @@ impl VulkanDriver for VrooomDriver {
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
                     for d in 0..entry.descriptorCount as usize {
                         let bv = *(base.add(d * entry.stride) as *const sys::VkBufferView);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -9746,7 +10217,7 @@ impl VulkanDriver for VrooomDriver {
                 sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
                     let n = (entry.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
                     if n > 0 {
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement,
                             desc_type: entry.descriptorType as u32,
@@ -9763,7 +10234,7 @@ impl VulkanDriver for VrooomDriver {
                     for d in 0..entry.descriptorCount as usize {
                         let raw_as =
                             *(base.add(d * entry.stride) as *const sys::VkAccelerationStructureKHR);
-                        entries.push(PushDescriptorWriteEntry {
+                        push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
                             desc_type: entry.descriptorType as u32,
@@ -9778,25 +10249,45 @@ impl VulkanDriver for VrooomDriver {
                 _ => {}
             }
         }
+        let entries_slice: &[PushDescriptorWriteEntry] = if heap_entries.is_empty() {
+            &stack_entries[..stack_len]
+        } else {
+            &heap_entries
+        };
         let hdr = CmdPushDescriptorSetHeader {
-            bind_point: tpl.pipeline_bind_point as u32,
+            bind_point: tpl_bind_point as u32,
             set: eff_set,
             layout: dsl_id,
-            entry_count: entries.len() as u32,
+            entry_count: entries_slice.len() as u32,
             _pad: 0,
         };
-        let entry_bytes_len = entries.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
-        let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
-        if !entries.is_empty() {
-            extra.extend_from_slice(core::slice::from_raw_parts(
-                entries.as_ptr() as *const u8,
-                entry_bytes_len,
-            ));
+        let entry_bytes_len =
+            entries_slice.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
+        if inline_blobs.is_empty() {
+            let entry_bytes = if entry_bytes_len > 0 {
+                core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
+            } else {
+                &[]
+            };
+            let _ = cb.tokens.push_pod_with_bytes(
+                CmdOpcode::PushDescriptorSet,
+                0,
+                &hdr,
+                entry_bytes,
+            );
+        } else {
+            let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
+            if entry_bytes_len > 0 {
+                extra.extend_from_slice(core::slice::from_raw_parts(
+                    entries_slice.as_ptr() as *const u8,
+                    entry_bytes_len,
+                ));
+            }
+            extra.extend_from_slice(&inline_blobs);
+            let _ = cb
+                .tokens
+                .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
         }
-        extra.extend_from_slice(&inline_blobs);
-        let _ = cb
-            .tokens
-            .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
     }
 
     unsafe fn cmd_push_descriptor_set_with_template2(
@@ -12929,22 +13420,45 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let wait_any = (info.flags & sys::VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
-        let mut targets: Vec<(Arc<SemaphoreState>, u64)> = Vec::with_capacity(count);
+        let mut stack_targets: [Option<(Arc<SemaphoreState>, u64)>; 8] = Default::default();
+        let mut stack_len: usize = 0;
+        let mut heap_targets: Vec<(Arc<SemaphoreState>, u64)> = if count > 8 {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
         {
             let sems = dev.pools.semaphores.lock().unwrap();
             for i in 0..count {
                 let h = GenHandle::from_raw_handle(*info.pSemaphores.add(i));
                 let val = *info.pValues.add(i);
                 if let Some(sem) = sems.get(h.slot(), h.generation()) {
-                    targets.push((Arc::clone(sem), val));
+                    if count <= 8 {
+                        stack_targets[stack_len] = Some((Arc::clone(sem), val));
+                        stack_len += 1;
+                    } else {
+                        heap_targets.push((Arc::clone(sem), val));
+                    }
                 }
             }
         }
         let check_ready = || -> bool {
-            if wait_any {
-                targets.iter().any(|(s, v)| s.get_counter_value() >= *v)
+            if count <= 8 {
+                if wait_any {
+                    stack_targets[..stack_len]
+                        .iter()
+                        .flatten()
+                        .any(|(s, v)| s.get_counter_value() >= *v)
+                } else {
+                    stack_targets[..stack_len]
+                        .iter()
+                        .flatten()
+                        .all(|(s, v)| s.get_counter_value() >= *v)
+                }
+            } else if wait_any {
+                heap_targets.iter().any(|(s, v)| s.get_counter_value() >= *v)
             } else {
-                targets.iter().all(|(s, v)| s.get_counter_value() >= *v)
+                heap_targets.iter().all(|(s, v)| s.get_counter_value() >= *v)
             }
         };
         if check_ready() {
@@ -12953,7 +13467,14 @@ impl VulkanDriver for VrooomDriver {
         if timeout == 0 {
             return sys::VK_TIMEOUT;
         }
-        let any_external = targets.iter().any(|(s, _)| s.has_external_timeline());
+        let any_external = if count <= 8 {
+            stack_targets[..stack_len]
+                .iter()
+                .flatten()
+                .any(|(s, _)| s.has_external_timeline())
+        } else {
+            heap_targets.iter().any(|(s, _)| s.has_external_timeline())
+        };
         let mut seq = dev.cp_shared.wake_notify.lock.lock().unwrap();
         if check_ready() {
             return sys::VK_SUCCESS;
@@ -13365,7 +13886,7 @@ impl VulkanDriver for VrooomDriver {
                     epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                     submit_seq,
                     queue_index: q.queue_index,
-                    cmd_buffers: [core::ptr::null(); 16],
+                    cmd_buffers: [core::ptr::null(); SUBMIT_INLINE_CMDS],
                     cmd_count: 0,
                     extra_cmds: Vec::new(),
                     wait_semaphores: Default::default(),
@@ -13396,22 +13917,46 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
 
+        let mut pushed_any = false;
         for s in 0..submit_count as usize {
             let sub = &*p_submits.add(s);
             let is_last = s + 1 == submit_count as usize;
+            let has_waits = sub.waitSemaphoreCount > 0 && !sub.pWaitSemaphores.is_null();
+            let has_signals = sub.signalSemaphoreCount > 0 && !sub.pSignalSemaphores.is_null();
+            let has_fence = is_last && fence_arc.is_some();
+            let total_cmds = if sub.pCommandBuffers.is_null() {
+                0
+            } else {
+                sub.commandBufferCount as usize
+            };
+            if !has_waits && !has_signals && !has_fence {
+                let mut all_empty = true;
+                for i in 0..total_cmds {
+                    let cb_ptr = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
+                    if !cb_ptr.is_null() && !(*cb_ptr).tokens.is_empty() {
+                        all_empty = false;
+                        break;
+                    }
+                }
+                if all_empty {
+                    continue;
+                }
+            }
             let mut tl_wait_vals: *const u64 = core::ptr::null();
             let mut tl_wait_cnt = 0usize;
             let mut tl_sig_vals: *const u64 = core::ptr::null();
             let mut tl_sig_cnt = 0usize;
-            walk_pnext(sub.pNext, |node| {
-                if (*node).sType == sys::VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO {
-                    let tsi = &*(node as *const sys::VkTimelineSemaphoreSubmitInfo);
-                    tl_wait_vals = tsi.pWaitSemaphoreValues;
-                    tl_wait_cnt = tsi.waitSemaphoreValueCount as usize;
-                    tl_sig_vals = tsi.pSignalSemaphoreValues;
-                    tl_sig_cnt = tsi.signalSemaphoreValueCount as usize;
-                }
-            });
+            if !sub.pNext.is_null() {
+                walk_pnext(sub.pNext, |node| {
+                    if (*node).sType == sys::VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO {
+                        let tsi = &*(node as *const sys::VkTimelineSemaphoreSubmitInfo);
+                        tl_wait_vals = tsi.pWaitSemaphoreValues;
+                        tl_wait_cnt = tsi.waitSemaphoreValueCount as usize;
+                        tl_sig_vals = tsi.pSignalSemaphoreValues;
+                        tl_sig_cnt = tsi.signalSemaphoreValueCount as usize;
+                    }
+                });
+            }
             let mut wait_semaphores: [Option<Arc<SemaphoreState>>; 8] = Default::default();
             let mut wait_values = [0u64; 8];
             let mut wait_sem_count = 0usize;
@@ -13420,9 +13965,9 @@ impl VulkanDriver for VrooomDriver {
             let mut signal_values = [0u64; 8];
             let mut signal_sem_count = 0usize;
             let mut extra_signals: Vec<(Arc<SemaphoreState>, u64)> = Vec::new();
-            {
+            if has_waits || has_signals {
                 let sems = dev.pools.semaphores.lock().unwrap();
-                if !sub.pWaitSemaphores.is_null() {
+                if has_waits {
                     let n = sub.waitSemaphoreCount as usize;
                     for i in 0..n {
                         let h = GenHandle::from_raw_handle(*sub.pWaitSemaphores.add(i));
@@ -13442,7 +13987,7 @@ impl VulkanDriver for VrooomDriver {
                         }
                     }
                 }
-                if !sub.pSignalSemaphores.is_null() {
+                if has_signals {
                     let n = sub.signalSemaphoreCount as usize;
                     for i in 0..n {
                         let h = GenHandle::from_raw_handle(*sub.pSignalSemaphores.add(i));
@@ -13463,15 +14008,18 @@ impl VulkanDriver for VrooomDriver {
                     }
                 }
             }
-            let total_cmds = sub.commandBufferCount as usize;
-            let inline_cmds = total_cmds.min(16);
-            let mut extra_cmds = Vec::new();
+            let inline_cmds = total_cmds.min(SUBMIT_INLINE_CMDS);
+            let mut extra_cmds = if total_cmds > SUBMIT_INLINE_CMDS {
+                Vec::with_capacity(total_cmds - SUBMIT_INLINE_CMDS)
+            } else {
+                Vec::new()
+            };
             let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::AcqRel) + 1;
             let mut pkt = SubmitPacket {
                 epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                 submit_seq,
                 queue_index: q.queue_index,
-                cmd_buffers: [core::ptr::null(); 16],
+                cmd_buffers: [core::ptr::null(); SUBMIT_INLINE_CMDS],
                 cmd_count: inline_cmds,
                 extra_cmds: Vec::new(),
                 wait_semaphores,
@@ -13484,7 +14032,7 @@ impl VulkanDriver for VrooomDriver {
                 extra_signals,
                 fence: if is_last { fence_arc.clone() } else { None },
             };
-            if !sub.pCommandBuffers.is_null() {
+            if total_cmds > 0 {
                 for i in 0..inline_cmds {
                     pkt.cmd_buffers[i] = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
                 }
@@ -13498,12 +14046,15 @@ impl VulkanDriver for VrooomDriver {
                     Ok(()) => break,
                     Err(returned) => {
                         pkt = returned;
-                        dev.cp_shared.wake_notify.notify_all();
+                        dev.cp_shared.wake_cp();
                         thread::yield_now();
                     }
                 }
             }
-            dev.cp_shared.wake_notify.notify_all();
+            pushed_any = true;
+        }
+        if pushed_any {
+            dev.cp_shared.wake_cp();
         }
         sys::VK_SUCCESS
     }
@@ -13545,7 +14096,7 @@ impl VulkanDriver for VrooomDriver {
                     epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                     submit_seq,
                     queue_index: q.queue_index,
-                    cmd_buffers: [core::ptr::null(); 16],
+                    cmd_buffers: [core::ptr::null(); SUBMIT_INLINE_CMDS],
                     cmd_count: 0,
                     extra_cmds: Vec::new(),
                     wait_semaphores: Default::default(),
@@ -13576,9 +14127,33 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
 
+        let mut pushed_any = false;
         for s in 0..submit_count as usize {
             let sub = &*p_submits.add(s);
             let is_last = s + 1 == submit_count as usize;
+            let has_waits = sub.waitSemaphoreInfoCount > 0 && !sub.pWaitSemaphoreInfos.is_null();
+            let has_signals =
+                sub.signalSemaphoreInfoCount > 0 && !sub.pSignalSemaphoreInfos.is_null();
+            let has_fence = is_last && fence_arc.is_some();
+            let total_cmds = if sub.pCommandBufferInfos.is_null() {
+                0
+            } else {
+                sub.commandBufferInfoCount as usize
+            };
+            if !has_waits && !has_signals && !has_fence {
+                let mut all_empty = true;
+                for i in 0..total_cmds {
+                    let cb_info = &*sub.pCommandBufferInfos.add(i);
+                    let cb_ptr = cb_info.commandBuffer as *const VrooomCommandBuffer;
+                    if !cb_ptr.is_null() && !(*cb_ptr).tokens.is_empty() {
+                        all_empty = false;
+                        break;
+                    }
+                }
+                if all_empty {
+                    continue;
+                }
+            }
             let mut wait_semaphores: [Option<Arc<SemaphoreState>>; 8] = Default::default();
             let mut wait_values = [0u64; 8];
             let mut wait_sem_count = 0usize;
@@ -13587,9 +14162,9 @@ impl VulkanDriver for VrooomDriver {
             let mut signal_values = [0u64; 8];
             let mut signal_sem_count = 0usize;
             let mut extra_signals: Vec<(Arc<SemaphoreState>, u64)> = Vec::new();
-            {
+            if has_waits || has_signals {
                 let sems = dev.pools.semaphores.lock().unwrap();
-                if !sub.pWaitSemaphoreInfos.is_null() {
+                if has_waits {
                     let n = sub.waitSemaphoreInfoCount as usize;
                     for i in 0..n {
                         let info = &*sub.pWaitSemaphoreInfos.add(i);
@@ -13605,7 +14180,7 @@ impl VulkanDriver for VrooomDriver {
                         }
                     }
                 }
-                if !sub.pSignalSemaphoreInfos.is_null() {
+                if has_signals {
                     let n = sub.signalSemaphoreInfoCount as usize;
                     for i in 0..n {
                         let info = &*sub.pSignalSemaphoreInfos.add(i);
@@ -13622,15 +14197,18 @@ impl VulkanDriver for VrooomDriver {
                     }
                 }
             }
-            let total_cmds = sub.commandBufferInfoCount as usize;
-            let inline_cmds = total_cmds.min(16);
-            let mut extra_cmds = Vec::new();
+            let inline_cmds = total_cmds.min(SUBMIT_INLINE_CMDS);
+            let mut extra_cmds = if total_cmds > SUBMIT_INLINE_CMDS {
+                Vec::with_capacity(total_cmds - SUBMIT_INLINE_CMDS)
+            } else {
+                Vec::new()
+            };
             let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::AcqRel) + 1;
             let mut pkt = SubmitPacket {
                 epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                 submit_seq,
                 queue_index: q.queue_index,
-                cmd_buffers: [core::ptr::null(); 16],
+                cmd_buffers: [core::ptr::null(); SUBMIT_INLINE_CMDS],
                 cmd_count: inline_cmds,
                 extra_cmds: Vec::new(),
                 wait_semaphores,
@@ -13643,7 +14221,7 @@ impl VulkanDriver for VrooomDriver {
                 extra_signals,
                 fence: if is_last { fence_arc.clone() } else { None },
             };
-            if !sub.pCommandBufferInfos.is_null() {
+            if total_cmds > 0 {
                 for i in 0..inline_cmds {
                     let cb_info = &*sub.pCommandBufferInfos.add(i);
                     pkt.cmd_buffers[i] = cb_info.commandBuffer as *const VrooomCommandBuffer;
@@ -13659,12 +14237,15 @@ impl VulkanDriver for VrooomDriver {
                     Ok(()) => break,
                     Err(returned) => {
                         pkt = returned;
-                        dev.cp_shared.wake_notify.notify_all();
+                        dev.cp_shared.wake_cp();
                         thread::yield_now();
                     }
                 }
             }
-            dev.cp_shared.wake_notify.notify_all();
+            pushed_any = true;
+        }
+        if pushed_any {
+            dev.cp_shared.wake_cp();
         }
         sys::VK_SUCCESS
     }

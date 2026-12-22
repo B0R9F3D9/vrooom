@@ -28,9 +28,9 @@ pub use tile_sched::{
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 /// Cache-line padded wrapper (`128 B` to eliminate both x86-64 L2 spatial-prefetcher pair
@@ -609,6 +609,7 @@ pub struct SlotPool<T, const CAP: usize> {
 struct SlotEntry<T> {
     generation: u32,
     occupied: bool,
+    initialized: bool,
     value: MaybeUninit<T>,
 }
 
@@ -630,7 +631,11 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
         if let Some(slot) = self.free_queue.pop_front() {
             let entry = &mut self.entries[slot as usize];
             debug_assert!(!entry.occupied);
+            if entry.initialized {
+                unsafe { entry.value.assume_init_drop() };
+            }
             entry.occupied = true;
+            entry.initialized = true;
             entry.value.write(value);
             self.live += 1;
             return Ok((slot, entry.generation));
@@ -645,10 +650,51 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
         self.entries.push(SlotEntry {
             generation: 1,
             occupied: true,
+            initialized: true,
             value: MaybeUninit::new(value),
         });
         self.live += 1;
         Ok((slot, 1))
+    }
+
+    /// Allocate a slot, reusing an already-initialized recycled value in-place when available
+    /// (avoiding zeroing/moving large structs across alloc/reset cycles), then calling `init`.
+    pub fn alloc_reused<D, I>(&mut self, default_fn: D, init: I) -> Option<(u32, u32)>
+    where
+        D: FnOnce() -> T,
+        I: FnOnce(&mut T),
+    {
+        if let Some(slot) = self.free_queue.pop_front() {
+            let entry = &mut self.entries[slot as usize];
+            debug_assert!(!entry.occupied);
+            let val_ref = if entry.initialized {
+                unsafe { entry.value.assume_init_mut() }
+            } else {
+                entry.initialized = true;
+                entry.value.write(default_fn())
+            };
+            init(val_ref);
+            entry.occupied = true;
+            self.live += 1;
+            return Some((slot, entry.generation));
+        }
+        if self.entries.len() >= MAX_SLOT_POOL_CAP {
+            return None;
+        }
+        if self.entries.try_reserve(1).is_err() {
+            return None;
+        }
+        let slot = self.entries.len() as u32;
+        let mut val = default_fn();
+        init(&mut val);
+        self.entries.push(SlotEntry {
+            generation: 1,
+            occupied: true,
+            initialized: true,
+            value: MaybeUninit::new(val),
+        });
+        self.live += 1;
+        Some((slot, 1))
     }
 
     pub fn get(&self, slot: u32, generation: u32) -> Option<&T> {
@@ -669,12 +715,47 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
         }
     }
 
+    /// Borrow two distinct live slots simultaneously (`slot_a != slot_b`), returning
+    /// `(None, None)` if `slot_a == slot_b`.
+    pub fn get_two_mut(
+        &mut self,
+        slot_a: u32,
+        gen_a: u32,
+        slot_b: u32,
+        gen_b: u32,
+    ) -> (Option<&mut T>, Option<&mut T>) {
+        let ia = slot_a as usize;
+        let ib = slot_b as usize;
+        if ia == ib || ia >= self.entries.len() || ib >= self.entries.len() {
+            return (None, None);
+        }
+        let (ea, eb) = if ia < ib {
+            let (left, right) = self.entries.split_at_mut(ib);
+            (&mut left[ia], &mut right[0])
+        } else {
+            let (left, right) = self.entries.split_at_mut(ia);
+            (&mut right[0], &mut left[ib])
+        };
+        let ra = if ea.occupied && ea.generation == gen_a {
+            Some(unsafe { ea.value.assume_init_mut() })
+        } else {
+            None
+        };
+        let rb = if eb.occupied && eb.generation == gen_b {
+            Some(unsafe { eb.value.assume_init_mut() })
+        } else {
+            None
+        };
+        (ra, rb)
+    }
+
     pub fn remove(&mut self, slot: u32, generation: u32) -> Option<T> {
         let entry = self.entries.get_mut(slot as usize)?;
         if !entry.occupied || entry.generation != generation {
             return None;
         }
         entry.occupied = false;
+        entry.initialized = false;
         // Increment 24-bit generation, skipping 0.
         entry.generation = (entry.generation.wrapping_add(1)) & 0x00ff_ffff;
         if entry.generation == 0 {
@@ -688,6 +769,31 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
         Some(val)
     }
 
+    /// Release a slot back to the free queue while keeping its backing value initialized
+    /// after running `reset` in-place, for fast `alloc_reused` recycling.
+    pub fn remove_recycle<R>(&mut self, slot: u32, generation: u32, reset: R) -> bool
+    where
+        R: FnOnce(&mut T),
+    {
+        let Some(entry) = self.entries.get_mut(slot as usize) else {
+            return false;
+        };
+        if !entry.occupied || entry.generation != generation {
+            return false;
+        }
+        entry.occupied = false;
+        entry.generation = (entry.generation.wrapping_add(1)) & 0x00ff_ffff;
+        if entry.generation == 0 {
+            entry.generation = 1;
+        }
+        reset(unsafe { entry.value.assume_init_mut() });
+        if self.free_queue.try_reserve(1).is_ok() {
+            self.free_queue.push_back(slot);
+        }
+        self.live -= 1;
+        true
+    }
+
     pub fn live_count(&self) -> usize {
         self.live
     }
@@ -696,9 +802,374 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
 impl<T, const CAP: usize> Drop for SlotPool<T, CAP> {
     fn drop(&mut self) {
         for entry in self.entries.iter_mut() {
-            if entry.occupied {
+            if entry.initialized {
                 unsafe { entry.value.assume_init_drop() };
                 entry.occupied = false;
+                entry.initialized = false;
+            }
+        }
+    }
+}
+
+const SLAB_OCCUPIED_BIT: u32 = 1u32 << 31;
+const SLAB_GEN_MASK: u32 = 0x00ff_ffff;
+
+struct ConcurrentSlabSlot<T> {
+    /// Bit 31 = occupied (1 = live, 0 = free); bits 23..0 = non-zero 24-bit generation.
+    state: AtomicU32,
+    /// True when `value` holds an initialized `T` (only mutated under `alloc` lock).
+    initialized: UnsafeCell<bool>,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+struct ConcurrentSlabAlloc {
+    next_slot: u32,
+    free_queue: VecDeque<u32>,
+    live: usize,
+}
+
+/// Lock-free-read chunked generational object slab.
+///
+/// Chunks are heap-allocated on demand and NEVER moved or freed until `Drop`, so
+/// `get_ref_lockfree` and `get_mut_lockfree` resolve `(slot, generation)` in two
+/// acquire loads with zero mutex locks and zero atomic RMWs, while preserving full
+/// 24-bit generational stale-handle detection.
+pub struct ConcurrentSlab<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize> {
+    chunks: Box<[AtomicPtr<ConcurrentSlabSlot<T>>]>,
+    alloc: Mutex<ConcurrentSlabAlloc>,
+    live_atomic: AtomicUsize,
+}
+
+unsafe impl<T: Send, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize> Send
+    for ConcurrentSlab<T, CHUNK_SHIFT, NUM_CHUNKS>
+{
+}
+unsafe impl<T: Send + Sync, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize> Sync
+    for ConcurrentSlab<T, CHUNK_SHIFT, NUM_CHUNKS>
+{
+}
+
+pub struct ConcurrentSlabGuard<'a, T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize> {
+    slab: &'a ConcurrentSlab<T, CHUNK_SHIFT, NUM_CHUNKS>,
+    alloc: MutexGuard<'a, ConcurrentSlabAlloc>,
+}
+
+impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
+    ConcurrentSlab<T, CHUNK_SHIFT, NUM_CHUNKS>
+{
+    const CHUNK_LEN: usize = 1usize << CHUNK_SHIFT;
+    const CHUNK_MASK: u32 = (Self::CHUNK_LEN as u32) - 1;
+    const MAX_SLOTS: usize = Self::CHUNK_LEN * NUM_CHUNKS;
+
+    pub fn new_boxed() -> Self {
+        let mut dir = Vec::with_capacity(NUM_CHUNKS);
+        for _ in 0..NUM_CHUNKS {
+            dir.push(AtomicPtr::new(core::ptr::null_mut()));
+        }
+        Self {
+            chunks: dir.into_boxed_slice(),
+            alloc: Mutex::new(ConcurrentSlabAlloc {
+                next_slot: 0,
+                free_queue: VecDeque::with_capacity(Self::CHUNK_LEN.min(256)),
+                live: 0,
+            }),
+            live_atomic: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn lock(
+        &self,
+    ) -> Result<
+        ConcurrentSlabGuard<'_, T, CHUNK_SHIFT, NUM_CHUNKS>,
+        PoisonError<ConcurrentSlabGuard<'_, T, CHUNK_SHIFT, NUM_CHUNKS>>,
+    > {
+        match self.alloc.lock() {
+            Ok(alloc) => Ok(ConcurrentSlabGuard { slab: self, alloc }),
+            Err(e) => Err(PoisonError::new(ConcurrentSlabGuard {
+                slab: self,
+                alloc: e.into_inner(),
+            })),
+        }
+    }
+
+    #[inline]
+    pub fn live_count_lockfree(&self) -> usize {
+        self.live_atomic.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn slot_ptr(&self, slot: u32) -> *const ConcurrentSlabSlot<T> {
+        let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
+        if chunk_idx >= NUM_CHUNKS {
+            return core::ptr::null();
+        }
+        let chunk_ptr = self.chunks[chunk_idx].load(Ordering::Acquire);
+        if chunk_ptr.is_null() {
+            return core::ptr::null();
+        }
+        unsafe { chunk_ptr.add((slot & Self::CHUNK_MASK) as usize) }
+    }
+
+    fn ensure_chunk(&self, chunk_idx: usize) -> Option<*mut ConcurrentSlabSlot<T>> {
+        let existing = self.chunks[chunk_idx].load(Ordering::Relaxed);
+        if !existing.is_null() {
+            return Some(existing);
+        }
+        let mut slots = Vec::<ConcurrentSlabSlot<T>>::new();
+        if slots.try_reserve_exact(Self::CHUNK_LEN).is_err() {
+            return None;
+        }
+        for _ in 0..Self::CHUNK_LEN {
+            slots.push(ConcurrentSlabSlot {
+                state: AtomicU32::new(1),
+                initialized: UnsafeCell::new(false),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            });
+        }
+        let boxed = slots.into_boxed_slice();
+        let raw = Box::into_raw(boxed) as *mut ConcurrentSlabSlot<T>;
+        self.chunks[chunk_idx].store(raw, Ordering::Release);
+        Some(raw)
+    }
+
+    /// Lock-free O(1) shared lookup by `(slot, generation)` — zero mutex, zero atomic RMW.
+    ///
+    /// # Safety
+    /// Caller must ensure the object at `(slot, generation)` is not concurrently destroyed
+    /// or mutably modified while the returned reference is live (guaranteed by Vulkan external
+    /// synchronization for referenced buffers/views/samplers/templates during descriptor updates).
+    #[inline(always)]
+    pub unsafe fn get_ref_lockfree(&self, slot: u32, generation: u32) -> Option<&T> {
+        let sp = self.slot_ptr(slot);
+        if sp.is_null() {
+            return None;
+        }
+        let entry = &*sp;
+        if entry.state.load(Ordering::Acquire) == (SLAB_OCCUPIED_BIT | (generation & SLAB_GEN_MASK))
+        {
+            Some((*entry.value.get()).assume_init_ref())
+        } else {
+            None
+        }
+    }
+
+    /// Lock-free O(1) exclusive lookup for externally-synchronized Vulkan objects (e.g.
+    /// `VkDescriptorSet` during `vkUpdateDescriptorSets`, per Vulkan §14.2.5).
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive access to `(slot, generation)` (no concurrent access
+    /// to the same handle; concurrent access to distinct handles is safe).
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn get_mut_lockfree(&self, slot: u32, generation: u32) -> Option<&mut T> {
+        let sp = self.slot_ptr(slot);
+        if sp.is_null() {
+            return None;
+        }
+        let entry = &*sp;
+        if entry.state.load(Ordering::Acquire) == (SLAB_OCCUPIED_BIT | (generation & SLAB_GEN_MASK))
+        {
+            Some((*entry.value.get()).assume_init_mut())
+        } else {
+            None
+        }
+    }
+}
+
+impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
+    ConcurrentSlabGuard<'_, T, CHUNK_SHIFT, NUM_CHUNKS>
+{
+    pub fn insert(&mut self, value: T) -> Option<(u32, u32)> {
+        self.try_insert(value).ok()
+    }
+
+    pub fn try_insert(&mut self, value: T) -> Result<(u32, u32), T> {
+        if let Some(slot) = self.alloc.free_queue.pop_front() {
+            let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
+            let chunk_ptr = self.slab.chunks[chunk_idx].load(Ordering::Relaxed);
+            let entry = unsafe { &*chunk_ptr.add((slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize) };
+            let cur_state = entry.state.load(Ordering::Relaxed);
+            debug_assert!((cur_state & SLAB_OCCUPIED_BIT) == 0);
+            let gen = cur_state & SLAB_GEN_MASK;
+            unsafe {
+                if *entry.initialized.get() {
+                    (*entry.value.get()).assume_init_drop();
+                }
+                *entry.initialized.get() = true;
+                (*entry.value.get()).write(value);
+            }
+            entry.state.store(SLAB_OCCUPIED_BIT | gen, Ordering::Release);
+            self.alloc.live += 1;
+            self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+            return Ok((slot, gen));
+        }
+        let slot = self.alloc.next_slot;
+        if (slot as usize) >= ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::MAX_SLOTS {
+            return Err(value);
+        }
+        let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
+        let Some(chunk_ptr) = self.slab.ensure_chunk(chunk_idx) else {
+            return Err(value);
+        };
+        let entry = unsafe {
+            &*chunk_ptr.add(
+                (slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize,
+            )
+        };
+        unsafe {
+            *entry.initialized.get() = true;
+            (*entry.value.get()).write(value);
+        }
+        entry.state.store(SLAB_OCCUPIED_BIT | 1, Ordering::Release);
+        self.alloc.next_slot = slot + 1;
+        self.alloc.live += 1;
+        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        Ok((slot, 1))
+    }
+
+    pub fn alloc_reused<D, I>(&mut self, default_fn: D, init: I) -> Option<(u32, u32)>
+    where
+        D: FnOnce() -> T,
+        I: FnOnce(&mut T),
+    {
+        if let Some(slot) = self.alloc.free_queue.pop_front() {
+            let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
+            let chunk_ptr = self.slab.chunks[chunk_idx].load(Ordering::Relaxed);
+            let entry = unsafe {
+                &*chunk_ptr.add(
+                    (slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize,
+                )
+            };
+            let cur_state = entry.state.load(Ordering::Relaxed);
+            debug_assert!((cur_state & SLAB_OCCUPIED_BIT) == 0);
+            let gen = cur_state & SLAB_GEN_MASK;
+            unsafe {
+                let val_ref = if *entry.initialized.get() {
+                    (*entry.value.get()).assume_init_mut()
+                } else {
+                    *entry.initialized.get() = true;
+                    (*entry.value.get()).write(default_fn())
+                };
+                init(val_ref);
+            }
+            entry.state.store(SLAB_OCCUPIED_BIT | gen, Ordering::Release);
+            self.alloc.live += 1;
+            self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+            return Some((slot, gen));
+        }
+        let slot = self.alloc.next_slot;
+        if (slot as usize) >= ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::MAX_SLOTS {
+            return None;
+        }
+        let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
+        let chunk_ptr = self.slab.ensure_chunk(chunk_idx)?;
+        let entry = unsafe {
+            &*chunk_ptr.add(
+                (slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize,
+            )
+        };
+        let mut val = default_fn();
+        init(&mut val);
+        unsafe {
+            *entry.initialized.get() = true;
+            (*entry.value.get()).write(val);
+        }
+        entry.state.store(SLAB_OCCUPIED_BIT | 1, Ordering::Release);
+        self.alloc.next_slot = slot + 1;
+        self.alloc.live += 1;
+        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        Some((slot, 1))
+    }
+
+    #[inline]
+    pub fn get(&self, slot: u32, generation: u32) -> Option<&T> {
+        unsafe { self.slab.get_ref_lockfree(slot, generation) }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, slot: u32, generation: u32) -> Option<&mut T> {
+        unsafe { self.slab.get_mut_lockfree(slot, generation) }
+    }
+
+    pub fn remove(&mut self, slot: u32, generation: u32) -> Option<T> {
+        let sp = self.slab.slot_ptr(slot);
+        if sp.is_null() {
+            return None;
+        }
+        let entry = unsafe { &*sp };
+        let expected = SLAB_OCCUPIED_BIT | (generation & SLAB_GEN_MASK);
+        if entry.state.load(Ordering::Relaxed) != expected {
+            return None;
+        }
+        let mut next_gen = (generation.wrapping_add(1)) & SLAB_GEN_MASK;
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+        entry.state.store(next_gen, Ordering::Release);
+        let val = unsafe {
+            *entry.initialized.get() = false;
+            (*entry.value.get()).assume_init_read()
+        };
+        if self.alloc.free_queue.try_reserve(1).is_ok() {
+            self.alloc.free_queue.push_back(slot);
+        }
+        self.alloc.live -= 1;
+        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        Some(val)
+    }
+
+    pub fn remove_recycle<R>(&mut self, slot: u32, generation: u32, reset: R) -> bool
+    where
+        R: FnOnce(&mut T),
+    {
+        let sp = self.slab.slot_ptr(slot);
+        if sp.is_null() {
+            return false;
+        }
+        let entry = unsafe { &*sp };
+        let expected = SLAB_OCCUPIED_BIT | (generation & SLAB_GEN_MASK);
+        if entry.state.load(Ordering::Relaxed) != expected {
+            return false;
+        }
+        let mut next_gen = (generation.wrapping_add(1)) & SLAB_GEN_MASK;
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+        entry.state.store(next_gen, Ordering::Release);
+        unsafe {
+            reset((*entry.value.get()).assume_init_mut());
+        }
+        if self.alloc.free_queue.try_reserve(1).is_ok() {
+            self.alloc.free_queue.push_back(slot);
+        }
+        self.alloc.live -= 1;
+        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        true
+    }
+
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.alloc.live
+    }
+}
+
+impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize> Drop
+    for ConcurrentSlab<T, CHUNK_SHIFT, NUM_CHUNKS>
+{
+    fn drop(&mut self) {
+        let chunk_len = Self::CHUNK_LEN;
+        for dir_slot in self.chunks.iter_mut() {
+            let raw = *dir_slot.get_mut();
+            if !raw.is_null() {
+                let slice_ptr = core::ptr::slice_from_raw_parts_mut(raw, chunk_len);
+                let mut boxed = unsafe { Box::from_raw(slice_ptr) };
+                for entry in boxed.iter_mut() {
+                    if *entry.initialized.get_mut() {
+                        unsafe { entry.value.get_mut().assume_init_drop() };
+                        *entry.initialized.get_mut() = false;
+                    }
+                }
             }
         }
     }
@@ -1217,6 +1688,97 @@ mod tests {
         for (i, &(s, g)) in extra.iter().enumerate() {
             assert_eq!(pool.get(s, g), Some(&(300 + i as u32)));
         }
+    }
+
+    #[test]
+    fn slot_pool_recycle_and_get_two_mut() {
+        let mut pool = SlotPool::<(u32, u32), 4>::new_boxed();
+        let (s0, g0) = pool.alloc_reused(|| (0, 0), |v| *v = (10, 100)).unwrap();
+        let (s1, g1) = pool.alloc_reused(|| (0, 0), |v| *v = (20, 200)).unwrap();
+        assert_eq!(pool.live_count(), 2);
+
+        // Same-slot get_two_mut returns (None, None).
+        assert_eq!(pool.get_two_mut(s0, g0, s0, g0), (None, None));
+        // Distinct slots borrow simultaneously in either order.
+        {
+            let (a, b) = pool.get_two_mut(s0, g0, s1, g1);
+            let a = a.unwrap();
+            let b = b.unwrap();
+            b.0 += a.0;
+        }
+        assert_eq!(pool.get(s1, g1), Some(&(30, 200)));
+        {
+            let (a, b) = pool.get_two_mut(s1, g1, s0, g0);
+            let a = a.unwrap();
+            let b = b.unwrap();
+            b.1 += a.1;
+        }
+        assert_eq!(pool.get(s0, g0), Some(&(10, 300)));
+
+        // Recycle s0 in-place: preserves untouched field (v.1 == 300), bumps generation.
+        assert!(pool.remove_recycle(s0, g0, |v| v.0 = 0));
+        assert_eq!(pool.get(s0, g0), None);
+        assert_eq!(pool.live_count(), 1);
+
+        let (s2, g2) = pool
+            .alloc_reused(|| panic!("must reuse recycled slot without default_fn"), |v| v.0 = 77)
+            .unwrap();
+        assert_eq!(s2, s0);
+        assert_ne!(g2, g0);
+        assert_eq!(pool.get(s2, g2), Some(&(77, 300)));
+    }
+
+    #[test]
+    fn concurrent_slab_lockfree_reads_recycle_and_multithread() {
+        // Chunk size = 16 (shift 4), up to 16 chunks = 256 slots.
+        let slab = Arc::new(ConcurrentSlab::<(u32, u32), 4, 16>::new_boxed());
+        let mut handles = Vec::new();
+        // Cross multiple chunk boundaries (40 > 16).
+        {
+            let mut g = slab.lock().unwrap();
+            for i in 0..40u32 {
+                handles.push(g.insert((i, i * 10)).unwrap());
+            }
+            assert_eq!(g.live_count(), 40);
+        }
+        assert_eq!(slab.live_count_lockfree(), 40);
+
+        // Concurrent lock-free readers while another thread allocates/recycles distinct slots.
+        let reader_slab = Arc::clone(&slab);
+        let reader_handles = handles.clone();
+        let reader = thread::spawn(move || {
+            for _ in 0..1000 {
+                for (i, &(s, gen)) in reader_handles.iter().enumerate() {
+                    let v = unsafe { reader_slab.get_ref_lockfree(s, gen) }.unwrap();
+                    assert_eq!(*v, (i as u32, (i as u32) * 10));
+                }
+            }
+        });
+
+        let mut extra = Vec::new();
+        for _ in 0..20 {
+            let mut g = slab.lock().unwrap();
+            for j in 0..32u32 {
+                extra.push(
+                    g.alloc_reused(|| (0, 999), |v| v.0 = j + 1000)
+                        .unwrap(),
+                );
+            }
+            for (s, gen) in extra.drain(..) {
+                assert!(g.remove_recycle(s, gen, |v| v.0 = 0));
+                // Stale generation must fail lock-free lookup!
+                assert_eq!(unsafe { slab.get_ref_lockfree(s, gen) }, None);
+            }
+        }
+        reader.join().unwrap();
+
+        // Verify recycled slot kept its untouched field `v.1 == 999`.
+        let (s_new, g_new) = slab
+            .lock()
+            .unwrap()
+            .alloc_reused(|| panic!("must reuse recycled slot"), |v| v.0 = 42)
+            .unwrap();
+        assert_eq!(unsafe { slab.get_ref_lockfree(s_new, g_new) }, Some(&(42, 999)));
     }
 
     #[test]
