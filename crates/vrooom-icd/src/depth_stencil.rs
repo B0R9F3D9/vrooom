@@ -1798,6 +1798,318 @@ unsafe fn early_z_tile_d32f_neon(
     pass_mask & live_mask
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_cmp_nonneg_i32(
+    src: core::arch::x86_64::__m256i,
+    dst: core::arch::x86_64::__m256i,
+    cmp: sys::VkCompareOp,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    let all_ff = _mm256_set1_epi32(-1);
+    match cmp {
+        sys::VK_COMPARE_OP_NEVER => _mm256_setzero_si256(),
+        sys::VK_COMPARE_OP_LESS => _mm256_cmpgt_epi32(dst, src),
+        sys::VK_COMPARE_OP_EQUAL => _mm256_cmpeq_epi32(src, dst),
+        sys::VK_COMPARE_OP_LESS_OR_EQUAL => _mm256_xor_si256(_mm256_cmpgt_epi32(src, dst), all_ff),
+        sys::VK_COMPARE_OP_GREATER => _mm256_cmpgt_epi32(src, dst),
+        sys::VK_COMPARE_OP_NOT_EQUAL => _mm256_xor_si256(_mm256_cmpeq_epi32(src, dst), all_ff),
+        sys::VK_COMPARE_OP_GREATER_OR_EQUAL => _mm256_xor_si256(_mm256_cmpgt_epi32(dst, src), all_ff),
+        _ => all_ff,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_quantize_d24(z: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let zc = _mm256_min_ps(_mm256_max_ps(z, zero), one);
+    let q = _mm256_cvtps_epi32(_mm256_mul_ps(zc, _mm256_set1_ps(D24_MAX)));
+    _mm256_min_epi32(_mm256_max_epi32(q, _mm256_setzero_si256()), _mm256_set1_epi32(0x00FF_FFFF))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_quantize_d16(z: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let zc = _mm256_min_ps(_mm256_max_ps(z, zero), one);
+    let q = _mm256_cvtps_epi32(_mm256_mul_ps(zc, _mm256_set1_ps(D16_MAX)));
+    _mm256_min_epi32(_mm256_max_epi32(q, _mm256_setzero_si256()), _mm256_set1_epi32(0xFFFF))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn early_z_tile_d24_avx2(
+    z_tile: &[u32; 64],
+    cmp: sys::VkCompareOp,
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+) -> u64 {
+    use core::arch::x86_64::*;
+    let off_x = _mm256_setr_ps(0.5, 1.5, 0.5, 1.5, 2.5, 3.5, 2.5, 3.5);
+    let off_y = _mm256_setr_ps(0.5, 0.5, 1.5, 1.5, 0.5, 0.5, 1.5, 1.5);
+    let dx0 = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(tile_px_x as f32), off_x), _mm256_set1_ps(tri.x0));
+    let dy0 = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(tile_px_y as f32), off_y), _mm256_set1_ps(tri.y0));
+    let db1_dx = _mm256_set1_ps(tri.db1_dx);
+    let db1_dy = _mm256_set1_ps(tri.db1_dy);
+    let db2_dx = _mm256_set1_ps(tri.db2_dx);
+    let db2_dy = _mm256_set1_ps(tri.db2_dy);
+    let b1_0 = _mm256_fmadd_ps(dy0, db1_dy, _mm256_mul_ps(dx0, db1_dx));
+    let b2_0 = _mm256_fmadd_ps(dy0, db2_dy, _mm256_mul_ps(dx0, db2_dx));
+    let z0 = _mm256_set1_ps(tri.z0);
+    let dz10 = _mm256_set1_ps(tri.dz10);
+    let dz20 = _mm256_set1_ps(tri.dz20);
+    let zmin = _mm256_set1_ps(tri.z_clamp_min);
+    let zmax = _mm256_set1_ps(tri.z_clamp_max);
+    let d24_mask = _mm256_set1_epi32(0x00FF_FFFF);
+
+    const PAIR_OFFS: [(f32, f32); 8] = [
+        (0.0, 0.0), (0.0, 2.0), (4.0, 0.0), (4.0, 2.0),
+        (0.0, 4.0), (0.0, 6.0), (4.0, 4.0), (4.0, 6.0),
+    ];
+    let zp = z_tile.as_ptr();
+    let mut pass_mask = 0u64;
+    for (i, &(ox, oy)) in PAIR_OFFS.iter().enumerate() {
+        let lane = i * 8;
+        if ((live_mask >> lane) & 0xFF) == 0 {
+            continue;
+        }
+        let ox_v = _mm256_set1_ps(ox);
+        let oy_v = _mm256_set1_ps(oy);
+        let b1 = _mm256_fmadd_ps(oy_v, db1_dy, _mm256_fmadd_ps(ox_v, db1_dx, b1_0));
+        let b2 = _mm256_fmadd_ps(oy_v, db2_dy, _mm256_fmadd_ps(ox_v, db2_dx, b2_0));
+        let z_raw = _mm256_fmadd_ps(b2, dz20, _mm256_fmadd_ps(b1, dz10, z0));
+        let src_z = _mm256_min_ps(_mm256_max_ps(z_raw, zmin), zmax);
+        let src_q = avx2_quantize_d24(src_z);
+        let dst_q = _mm256_and_si256(_mm256_loadu_si256(zp.add(lane) as *const __m256i), d24_mask);
+        let cm = avx2_cmp_nonneg_i32(src_q, dst_q, cmp);
+        let bits = (_mm256_movemask_ps(_mm256_castsi256_ps(cm)) as u32 & 0xFF) as u64;
+        pass_mask |= bits << lane;
+    }
+    pass_mask & live_mask
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn early_z_tile_d16_avx2(
+    z_tile: *const u16,
+    cmp: sys::VkCompareOp,
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+) -> u64 {
+    use core::arch::x86_64::*;
+    let off_x = _mm256_setr_ps(0.5, 1.5, 0.5, 1.5, 2.5, 3.5, 2.5, 3.5);
+    let off_y = _mm256_setr_ps(0.5, 0.5, 1.5, 1.5, 0.5, 0.5, 1.5, 1.5);
+    let dx0 = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(tile_px_x as f32), off_x), _mm256_set1_ps(tri.x0));
+    let dy0 = _mm256_sub_ps(_mm256_add_ps(_mm256_set1_ps(tile_px_y as f32), off_y), _mm256_set1_ps(tri.y0));
+    let db1_dx = _mm256_set1_ps(tri.db1_dx);
+    let db1_dy = _mm256_set1_ps(tri.db1_dy);
+    let db2_dx = _mm256_set1_ps(tri.db2_dx);
+    let db2_dy = _mm256_set1_ps(tri.db2_dy);
+    let b1_0 = _mm256_fmadd_ps(dy0, db1_dy, _mm256_mul_ps(dx0, db1_dx));
+    let b2_0 = _mm256_fmadd_ps(dy0, db2_dy, _mm256_mul_ps(dx0, db2_dx));
+    let z0 = _mm256_set1_ps(tri.z0);
+    let dz10 = _mm256_set1_ps(tri.dz10);
+    let dz20 = _mm256_set1_ps(tri.dz20);
+    let zmin = _mm256_set1_ps(tri.z_clamp_min);
+    let zmax = _mm256_set1_ps(tri.z_clamp_max);
+
+    const PAIR_OFFS: [(f32, f32); 8] = [
+        (0.0, 0.0), (0.0, 2.0), (4.0, 0.0), (4.0, 2.0),
+        (0.0, 4.0), (0.0, 6.0), (4.0, 4.0), (4.0, 6.0),
+    ];
+    let mut pass_mask = 0u64;
+    for (i, &(ox, oy)) in PAIR_OFFS.iter().enumerate() {
+        let lane = i * 8;
+        if ((live_mask >> lane) & 0xFF) == 0 {
+            continue;
+        }
+        let ox_v = _mm256_set1_ps(ox);
+        let oy_v = _mm256_set1_ps(oy);
+        let b1 = _mm256_fmadd_ps(oy_v, db1_dy, _mm256_fmadd_ps(ox_v, db1_dx, b1_0));
+        let b2 = _mm256_fmadd_ps(oy_v, db2_dy, _mm256_fmadd_ps(ox_v, db2_dx, b2_0));
+        let z_raw = _mm256_fmadd_ps(b2, dz20, _mm256_fmadd_ps(b1, dz10, z0));
+        let src_z = _mm256_min_ps(_mm256_max_ps(z_raw, zmin), zmax);
+        let src_q = avx2_quantize_d16(src_z);
+        let dst_q = _mm256_cvtepu16_epi32(_mm_loadu_si128(z_tile.add(lane) as *const __m128i));
+        let cm = avx2_cmp_nonneg_i32(src_q, dst_q, cmp);
+        let bits = (_mm256_movemask_ps(_mm256_castsi256_ps(cm)) as u32 & 0xFF) as u64;
+        pass_mask |= bits << lane;
+    }
+    pass_mask & live_mask
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_cmp_u32(
+    src: core::arch::aarch64::uint32x4_t,
+    dst: core::arch::aarch64::uint32x4_t,
+    cmp: sys::VkCompareOp,
+) -> core::arch::aarch64::uint32x4_t {
+    use core::arch::aarch64::*;
+    match cmp {
+        sys::VK_COMPARE_OP_NEVER => vdupq_n_u32(0),
+        sys::VK_COMPARE_OP_LESS => vcltq_u32(src, dst),
+        sys::VK_COMPARE_OP_EQUAL => vceqq_u32(src, dst),
+        sys::VK_COMPARE_OP_LESS_OR_EQUAL => vcleq_u32(src, dst),
+        sys::VK_COMPARE_OP_GREATER => vcgtq_u32(src, dst),
+        sys::VK_COMPARE_OP_NOT_EQUAL => vmvnq_u32(vceqq_u32(src, dst)),
+        sys::VK_COMPARE_OP_GREATER_OR_EQUAL => vcgeq_u32(src, dst),
+        _ => vdupq_n_u32(u32::MAX),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_cmp_u16(
+    src: core::arch::aarch64::uint16x8_t,
+    dst: core::arch::aarch64::uint16x8_t,
+    cmp: sys::VkCompareOp,
+) -> core::arch::aarch64::uint16x8_t {
+    use core::arch::aarch64::*;
+    match cmp {
+        sys::VK_COMPARE_OP_NEVER => vdupq_n_u16(0),
+        sys::VK_COMPARE_OP_LESS => vcltq_u16(src, dst),
+        sys::VK_COMPARE_OP_EQUAL => vceqq_u16(src, dst),
+        sys::VK_COMPARE_OP_LESS_OR_EQUAL => vcleq_u16(src, dst),
+        sys::VK_COMPARE_OP_GREATER => vcgtq_u16(src, dst),
+        sys::VK_COMPARE_OP_NOT_EQUAL => vmvnq_u16(vceqq_u16(src, dst)),
+        sys::VK_COMPARE_OP_GREATER_OR_EQUAL => vcgeq_u16(src, dst),
+        _ => vdupq_n_u16(u16::MAX),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_quantize_d24(z: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::uint32x4_t {
+    use core::arch::aarch64::*;
+    let zc = vminnmq_f32(vmaxnmq_f32(z, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+    vminq_u32(vcvtnq_u32_f32(vmulq_n_f32(zc, D24_MAX)), vdupq_n_u32(0x00FF_FFFF))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_quantize_d16_4(z: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::uint16x4_t {
+    use core::arch::aarch64::*;
+    let zc = vminnmq_f32(vmaxnmq_f32(z, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+    vmovn_u32(vminq_u32(vcvtnq_u32_f32(vmulq_n_f32(zc, D16_MAX)), vdupq_n_u32(0xFFFF)))
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn early_z_tile_d24_neon(
+    z_tile: &[u32; 64],
+    cmp: sys::VkCompareOp,
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+) -> u64 {
+    use core::arch::aarch64::*;
+    const OFF_X: [f32; 4] = [0.5, 1.5, 0.5, 1.5];
+    const OFF_Y: [f32; 4] = [0.5, 0.5, 1.5, 1.5];
+    const BIT_W: [u32; 4] = [1, 2, 4, 8];
+    let off_x = vld1q_f32(OFF_X.as_ptr());
+    let off_y = vld1q_f32(OFF_Y.as_ptr());
+    let bit_weights = vld1q_u32(BIT_W.as_ptr());
+    let dx0 = vsubq_f32(vaddq_f32(vdupq_n_f32(tile_px_x as f32), off_x), vdupq_n_f32(tri.x0));
+    let dy0 = vsubq_f32(vaddq_f32(vdupq_n_f32(tile_px_y as f32), off_y), vdupq_n_f32(tri.y0));
+    let db1_dx = vdupq_n_f32(tri.db1_dx);
+    let db1_dy = vdupq_n_f32(tri.db1_dy);
+    let db2_dx = vdupq_n_f32(tri.db2_dx);
+    let db2_dy = vdupq_n_f32(tri.db2_dy);
+    let b1_0 = vfmaq_f32(vmulq_f32(dx0, db1_dx), dy0, db1_dy);
+    let b2_0 = vfmaq_f32(vmulq_f32(dx0, db2_dx), dy0, db2_dy);
+    let z0 = vdupq_n_f32(tri.z0);
+    let dz10 = vdupq_n_f32(tri.dz10);
+    let dz20 = vdupq_n_f32(tri.dz20);
+    let zmin = vdupq_n_f32(tri.z_clamp_min);
+    let zmax = vdupq_n_f32(tri.z_clamp_max);
+    let d24_mask = vdupq_n_u32(0x00FF_FFFF);
+
+    let zp = z_tile.as_ptr();
+    let mut pass_mask = 0u64;
+    for (q, &(qx, qy)) in Z_ORDER_QUAD_OFFSETS.iter().enumerate() {
+        let lane = q * 4;
+        if ((live_mask >> lane) & 0xF) == 0 {
+            continue;
+        }
+        let ox_v = vdupq_n_f32(qx as f32);
+        let oy_v = vdupq_n_f32(qy as f32);
+        let b1 = vfmaq_f32(vfmaq_f32(b1_0, ox_v, db1_dx), oy_v, db1_dy);
+        let b2 = vfmaq_f32(vfmaq_f32(b2_0, ox_v, db2_dx), oy_v, db2_dy);
+        let z_raw = vfmaq_f32(vfmaq_f32(z0, b1, dz10), b2, dz20);
+        let src_z = vminnmq_f32(vmaxnmq_f32(z_raw, zmin), zmax);
+        let src_q = neon_quantize_d24(src_z);
+        let dst_q = vandq_u32(vld1q_u32(zp.add(lane)), d24_mask);
+        let cm = neon_cmp_u32(src_q, dst_q, cmp);
+        let bits = vaddvq_u32(vandq_u32(cm, bit_weights)) as u64;
+        pass_mask |= bits << lane;
+    }
+    pass_mask & live_mask
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn early_z_tile_d16_neon(
+    z_tile: *const u16,
+    cmp: sys::VkCompareOp,
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+) -> u64 {
+    use core::arch::aarch64::*;
+    const OFF_X: [f32; 4] = [0.5, 1.5, 0.5, 1.5];
+    const OFF_Y: [f32; 4] = [0.5, 0.5, 1.5, 1.5];
+    const BIT_W8: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+    let off_x = vld1q_f32(OFF_X.as_ptr());
+    let off_y = vld1q_f32(OFF_Y.as_ptr());
+    let bit_w8 = vld1q_u16(BIT_W8.as_ptr());
+    let dx0 = vsubq_f32(vaddq_f32(vdupq_n_f32(tile_px_x as f32), off_x), vdupq_n_f32(tri.x0));
+    let dy0 = vsubq_f32(vaddq_f32(vdupq_n_f32(tile_px_y as f32), off_y), vdupq_n_f32(tri.y0));
+    let db1_dx = vdupq_n_f32(tri.db1_dx);
+    let db1_dy = vdupq_n_f32(tri.db1_dy);
+    let db2_dx = vdupq_n_f32(tri.db2_dx);
+    let db2_dy = vdupq_n_f32(tri.db2_dy);
+    let b1_0 = vfmaq_f32(vmulq_f32(dx0, db1_dx), dy0, db1_dy);
+    let b2_0 = vfmaq_f32(vmulq_f32(dx0, db2_dx), dy0, db2_dy);
+    let z0 = vdupq_n_f32(tri.z0);
+    let dz10 = vdupq_n_f32(tri.dz10);
+    let dz20 = vdupq_n_f32(tri.dz20);
+    let zmin = vdupq_n_f32(tri.z_clamp_min);
+    let zmax = vdupq_n_f32(tri.z_clamp_max);
+
+    let mut pass_mask = 0u64;
+    let mut q = 0usize;
+    while q < 16 {
+        let lane = q * 4;
+        if ((live_mask >> lane) & 0xFF) != 0 {
+            let (qx0, qy0) = Z_ORDER_QUAD_OFFSETS[q];
+            let (qx1, qy1) = Z_ORDER_QUAD_OFFSETS[q + 1];
+            let b1a = vfmaq_f32(vfmaq_f32(b1_0, vdupq_n_f32(qx0 as f32), db1_dx), vdupq_n_f32(qy0 as f32), db1_dy);
+            let b2a = vfmaq_f32(vfmaq_f32(b2_0, vdupq_n_f32(qx0 as f32), db2_dx), vdupq_n_f32(qy0 as f32), db2_dy);
+            let za = vminnmq_f32(vmaxnmq_f32(vfmaq_f32(vfmaq_f32(z0, b1a, dz10), b2a, dz20), zmin), zmax);
+            let b1b = vfmaq_f32(vfmaq_f32(b1_0, vdupq_n_f32(qx1 as f32), db1_dx), vdupq_n_f32(qy1 as f32), db1_dy);
+            let b2b = vfmaq_f32(vfmaq_f32(b2_0, vdupq_n_f32(qx1 as f32), db2_dx), vdupq_n_f32(qy1 as f32), db2_dy);
+            let zb = vminnmq_f32(vmaxnmq_f32(vfmaq_f32(vfmaq_f32(z0, b1b, dz10), b2b, dz20), zmin), zmax);
+            let src_q = vcombine_u16(neon_quantize_d16_4(za), neon_quantize_d16_4(zb));
+            let dst_q = vld1q_u16(z_tile.add(lane));
+            let cm = neon_cmp_u16(src_q, dst_q, cmp);
+            let bits = vaddvq_u16(vandq_u16(cm, bit_w8)) as u64;
+            pass_mask |= bits << lane;
+        }
+        q += 2;
+    }
+    pass_mask & live_mask
+}
+
 /// Early-Z test directly against an L1-resident quad-linear 8×8 `TileU32` depth tile.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -1821,16 +2133,18 @@ pub unsafe fn early_z_tile_32(
         return 0;
     }
     #[cfg(target_arch = "x86_64")]
-    if format == sys::VK_FORMAT_D32_SFLOAT
-        && interior
-        && quad_base == 0
-        && crate::rop::has_avx2_fma()
-    {
-        return early_z_tile_d32f_avx2(tile.as_f32_slice(), cmp, tri, tile_px_x, tile_px_y, live_mask);
+    if interior && quad_base == 0 && crate::rop::has_avx2_fma() {
+        if format == sys::VK_FORMAT_D32_SFLOAT {
+            return early_z_tile_d32f_avx2(tile.as_f32_slice(), cmp, tri, tile_px_x, tile_px_y, live_mask);
+        }
+        return early_z_tile_d24_avx2(&tile.0, cmp, tri, tile_px_x, tile_px_y, live_mask);
     }
     #[cfg(target_arch = "aarch64")]
-    if format == sys::VK_FORMAT_D32_SFLOAT && interior && quad_base == 0 {
-        return early_z_tile_d32f_neon(tile.as_f32_slice(), cmp, tri, tile_px_x, tile_px_y, live_mask);
+    if interior && quad_base == 0 {
+        if format == sys::VK_FORMAT_D32_SFLOAT {
+            return early_z_tile_d32f_neon(tile.as_f32_slice(), cmp, tri, tile_px_x, tile_px_y, live_mask);
+        }
+        return early_z_tile_d24_neon(&tile.0, cmp, tri, tile_px_x, tile_px_y, live_mask);
     }
 
     let base_lane = (quad_base as usize) * 4;
@@ -1892,21 +2206,43 @@ unsafe fn hmin_hmax_256(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn ds_tile_d32f_full_avx2(
+unsafe fn avx2_expand_u8_to_f32_mask(m8: u8) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let mv = _mm256_set1_epi32(m8 as i32);
+    let bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(mv, bits), bits))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ds_tile_d32f_avx2(
     z_tile: &mut [f32; 64],
     out_depth: &[f32; 64],
+    live_mask: u64,
     early_z_passed: bool,
     write_depth: bool,
     cmp: sys::VkCompareOp,
 ) -> (DepthTileSummary, bool) {
     use core::arch::x86_64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
     let sp = out_depth.as_ptr();
     let dp = z_tile.as_mut_ptr();
     if early_z_passed || cmp == sys::VK_COMPARE_OP_ALWAYS {
         if !write_depth {
             return (
                 DepthTileSummary {
-                    surviving_mask: u64::MAX,
+                    surviving_mask: live_mask,
                     wrote_any_depth: false,
                     written_z_min: f32::INFINITY,
                     written_z_max: f32::NEG_INFINITY,
@@ -1918,21 +2254,42 @@ unsafe fn ds_tile_d32f_full_avx2(
         let mut vmin = _mm256_set1_ps(f32::INFINITY);
         let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
         let mut lane = 0usize;
-        while lane < 64 {
-            let zv = _mm256_loadu_ps(sp.add(lane));
-            vmin = _mm256_min_ps(vmin, zv);
-            vmax = _mm256_max_ps(vmax, zv);
-            _mm256_storeu_ps(dp.add(lane), zv);
-            lane += 8;
+        if live_mask == u64::MAX {
+            while lane < 64 {
+                let zv = _mm256_loadu_ps(sp.add(lane));
+                vmin = _mm256_min_ps(vmin, zv);
+                vmax = _mm256_max_ps(vmax, zv);
+                _mm256_storeu_ps(dp.add(lane), zv);
+                lane += 8;
+            }
+        } else {
+            while lane < 64 {
+                let m8 = ((live_mask >> lane) & 0xFF) as u8;
+                if m8 == 0xFF {
+                    let zv = _mm256_loadu_ps(sp.add(lane));
+                    vmin = _mm256_min_ps(vmin, zv);
+                    vmax = _mm256_max_ps(vmax, zv);
+                    _mm256_storeu_ps(dp.add(lane), zv);
+                } else if m8 != 0 {
+                    let lm = avx2_expand_u8_to_f32_mask(m8);
+                    let src = _mm256_loadu_ps(sp.add(lane));
+                    let dst = _mm256_loadu_ps(dp.add(lane));
+                    _mm256_storeu_ps(dp.add(lane), _mm256_blendv_ps(dst, src, lm));
+                    vmin = _mm256_blendv_ps(vmin, _mm256_min_ps(vmin, src), lm);
+                    vmax = _mm256_blendv_ps(vmax, _mm256_max_ps(vmax, src), lm);
+                }
+                lane += 8;
+            }
         }
+        let write_cnt = live_mask.count_ones();
         let (written_z_min, written_z_max) = hmin_hmax_256(vmin, vmax);
         return (
             DepthTileSummary {
-                surviving_mask: u64::MAX,
+                surviving_mask: live_mask,
                 wrote_any_depth: true,
                 written_z_min,
                 written_z_max,
-                written_depth_count: 64,
+                written_depth_count: write_cnt,
             },
             true,
         );
@@ -1943,16 +2300,22 @@ unsafe fn ds_tile_d32f_full_avx2(
     let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
     let mut lane = 0usize;
     while lane < 64 {
-        let src = _mm256_loadu_ps(sp.add(lane));
-        let dst = _mm256_loadu_ps(dp.add(lane));
-        let cm = avx2_cmp_f32(src, dst, cmp);
-        let bits = (_mm256_movemask_ps(cm) as u32 & 0xFF) as u64;
-        surviving |= bits << lane;
-        if write_depth && bits != 0 {
-            let merged = _mm256_blendv_ps(dst, src, cm);
-            _mm256_storeu_ps(dp.add(lane), merged);
-            vmin = _mm256_blendv_ps(vmin, _mm256_min_ps(vmin, src), cm);
-            vmax = _mm256_blendv_ps(vmax, _mm256_max_ps(vmax, src), cm);
+        let m8 = ((live_mask >> lane) & 0xFF) as u8;
+        if m8 != 0 {
+            let src = _mm256_loadu_ps(sp.add(lane));
+            let dst = _mm256_loadu_ps(dp.add(lane));
+            let mut cm = avx2_cmp_f32(src, dst, cmp);
+            if m8 != 0xFF {
+                cm = _mm256_and_ps(cm, avx2_expand_u8_to_f32_mask(m8));
+            }
+            let bits = (_mm256_movemask_ps(cm) as u32 & 0xFF) as u64;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                let merged = _mm256_blendv_ps(dst, src, cm);
+                _mm256_storeu_ps(dp.add(lane), merged);
+                vmin = _mm256_blendv_ps(vmin, _mm256_min_ps(vmin, src), cm);
+                vmax = _mm256_blendv_ps(vmax, _mm256_max_ps(vmax, src), cm);
+            }
         }
         lane += 8;
     }
@@ -1975,6 +2338,209 @@ unsafe fn ds_tile_d32f_full_avx2(
             written_depth_count: write_cnt,
         },
         write_cnt > 0,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_expand_u32_to_u8x32(m32: u32) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    let v = _mm256_set1_epi32(m32 as i32);
+    let shuf = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bit_m = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        1, 2, 4, 8, 16, 32, 64, -128,
+    );
+    let bytes = _mm256_shuffle_epi8(v, shuf);
+    _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit_m), bit_m)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_stencil_cmp_u8(
+    op: sys::VkCompareOp,
+    r_v: core::arch::x86_64::__m256i,
+    r_s: core::arch::x86_64::__m256i,
+    d_v: core::arch::x86_64::__m256i,
+    sign_flip: core::arch::x86_64::__m256i,
+    all_ff: core::arch::x86_64::__m256i,
+    zero: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    match op {
+        sys::VK_COMPARE_OP_NEVER => zero,
+        sys::VK_COMPARE_OP_LESS => _mm256_cmpgt_epi8(_mm256_xor_si256(d_v, sign_flip), r_s),
+        sys::VK_COMPARE_OP_EQUAL => _mm256_cmpeq_epi8(r_v, d_v),
+        sys::VK_COMPARE_OP_LESS_OR_EQUAL => {
+            _mm256_xor_si256(_mm256_cmpgt_epi8(r_s, _mm256_xor_si256(d_v, sign_flip)), all_ff)
+        }
+        sys::VK_COMPARE_OP_GREATER => _mm256_cmpgt_epi8(r_s, _mm256_xor_si256(d_v, sign_flip)),
+        sys::VK_COMPARE_OP_NOT_EQUAL => _mm256_xor_si256(_mm256_cmpeq_epi8(r_v, d_v), all_ff),
+        sys::VK_COMPARE_OP_GREATER_OR_EQUAL => {
+            _mm256_xor_si256(_mm256_cmpgt_epi8(_mm256_xor_si256(d_v, sign_flip), r_s), all_ff)
+        }
+        _ => all_ff,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn avx2_stencil_op_u8(
+    op: sys::VkStencilOp,
+    dst: core::arch::x86_64::__m256i,
+    ref_v: core::arch::x86_64::__m256i,
+    one: core::arch::x86_64::__m256i,
+    all_ff: core::arch::x86_64::__m256i,
+    zero: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    match op {
+        sys::VK_STENCIL_OP_KEEP => dst,
+        sys::VK_STENCIL_OP_ZERO => zero,
+        sys::VK_STENCIL_OP_REPLACE => ref_v,
+        sys::VK_STENCIL_OP_INCREMENT_AND_CLAMP => _mm256_adds_epu8(dst, one),
+        sys::VK_STENCIL_OP_DECREMENT_AND_CLAMP => _mm256_subs_epu8(dst, one),
+        sys::VK_STENCIL_OP_INVERT => _mm256_xor_si256(dst, all_ff),
+        sys::VK_STENCIL_OP_INCREMENT_AND_WRAP => _mm256_add_epi8(dst, one),
+        sys::VK_STENCIL_OP_DECREMENT_AND_WRAP => _mm256_sub_epi8(dst, one),
+        _ => dst,
+    }
+}
+
+/// 32-wide AVX2 stencil test & op directly over a 64-byte quad-linear `S8_UINT` tile.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn ds_tile_s8_avx2(
+    tile_ptr: *mut u8,
+    live_mask: u64,
+    stencil_face: &StencilFaceState,
+) -> (DepthTileSummary, bool) {
+    use core::arch::x86_64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    let ref_u8 = (stencil_face.reference & 0xFF) as u8;
+    let cmp_mask = (stencil_face.compare_mask & 0xFF) as u8;
+    let wr_mask = (stencil_face.write_mask & 0xFF) as u8;
+    let cmp_op = stencil_face.compare_op;
+    let fail_op = stencil_face.fail_op;
+    let pass_op = stencil_face.pass_op;
+    let read_only = wr_mask == 0
+        || (fail_op == sys::VK_STENCIL_OP_KEEP && pass_op == sys::VK_STENCIL_OP_KEEP);
+
+    if read_only {
+        if cmp_op == sys::VK_COMPARE_OP_ALWAYS {
+            return (
+                DepthTileSummary {
+                    surviving_mask: live_mask,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        if cmp_op == sys::VK_COMPARE_OP_NEVER {
+            return (
+                DepthTileSummary {
+                    surviving_mask: 0,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        let zero = _mm256_setzero_si256();
+        let all_ff = _mm256_set1_epi8(-1);
+        let sign_flip = _mm256_set1_epi8(-128i8);
+        let cmp_m_v = _mm256_set1_epi8(cmp_mask as i8);
+        let r_v = _mm256_set1_epi8((ref_u8 & cmp_mask) as i8);
+        let r_s = _mm256_xor_si256(r_v, sign_flip);
+        let mut surviving = 0u64;
+        for k in 0..2usize {
+            let m32 = ((live_mask >> (k * 32)) & 0xFFFF_FFFF) as u32;
+            if m32 == 0 {
+                continue;
+            }
+            let dst = _mm256_loadu_si256(tile_ptr.add(k * 32) as *const __m256i);
+            let d_v = _mm256_and_si256(dst, cmp_m_v);
+            let pass_v = avx2_stencil_cmp_u8(cmp_op, r_v, r_s, d_v, sign_flip, all_ff, zero);
+            let bits = (_mm256_movemask_epi8(pass_v) as u32) & m32;
+            surviving |= (bits as u64) << (k * 32);
+        }
+        return (
+            DepthTileSummary {
+                surviving_mask: surviving,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+
+    let zero = _mm256_setzero_si256();
+    let one = _mm256_set1_epi8(1);
+    let all_ff = _mm256_set1_epi8(-1);
+    let sign_flip = _mm256_set1_epi8(-128i8);
+    let ref_v = _mm256_set1_epi8(ref_u8 as i8);
+    let cmp_m_v = _mm256_set1_epi8(cmp_mask as i8);
+    let wr_m_v = _mm256_set1_epi8(wr_mask as i8);
+    let r_v = _mm256_set1_epi8((ref_u8 & cmp_mask) as i8);
+    let r_s = _mm256_xor_si256(r_v, sign_flip);
+    let mut surviving = 0u64;
+    let mut diff_acc = zero;
+    for k in 0..2usize {
+        let m32 = ((live_mask >> (k * 32)) & 0xFFFF_FFFF) as u32;
+        if m32 == 0 {
+            continue;
+        }
+        let ptr = tile_ptr.add(k * 32) as *mut __m256i;
+        let dst = _mm256_loadu_si256(ptr);
+        let d_v = _mm256_and_si256(dst, cmp_m_v);
+        let pass_v = avx2_stencil_cmp_u8(cmp_op, r_v, r_s, d_v, sign_flip, all_ff, zero);
+        let bits = (_mm256_movemask_epi8(pass_v) as u32) & m32;
+        surviving |= (bits as u64) << (k * 32);
+
+        let pass_val = avx2_stencil_op_u8(pass_op, dst, ref_v, one, all_ff, zero);
+        let fail_val = avx2_stencil_op_u8(fail_op, dst, ref_v, one, all_ff, zero);
+        let op_val = _mm256_blendv_epi8(fail_val, pass_val, pass_v);
+        let live_v = if m32 == u32::MAX {
+            all_ff
+        } else {
+            avx2_expand_u32_to_u8x32(m32)
+        };
+        let eff_wr = _mm256_and_si256(live_v, wr_m_v);
+        let new_s = _mm256_or_si256(_mm256_and_si256(op_val, eff_wr), _mm256_andnot_si256(eff_wr, dst));
+        diff_acc = _mm256_or_si256(diff_acc, _mm256_xor_si256(new_s, dst));
+        _mm256_storeu_si256(ptr, new_s);
+    }
+    let dirty = _mm256_testz_si256(diff_acc, diff_acc) == 0;
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: false,
+            written_z_min: f32::INFINITY,
+            written_z_max: f32::NEG_INFINITY,
+            written_depth_count: 0,
+        },
+        dirty,
     )
 }
 
@@ -2002,21 +2568,46 @@ unsafe fn hmin_hmax_128_neon(
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn ds_tile_d32f_full_neon(
+#[inline(always)]
+unsafe fn neon_expand_u4_to_u32x4(
+    m4: u32,
+    bit_weights: core::arch::aarch64::uint32x4_t,
+) -> core::arch::aarch64::uint32x4_t {
+    use core::arch::aarch64::*;
+    vtstq_u32(vdupq_n_u32(m4), bit_weights)
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn ds_tile_d32f_neon(
     z_tile: &mut [f32; 64],
     out_depth: &[f32; 64],
+    live_mask: u64,
     early_z_passed: bool,
     write_depth: bool,
     cmp: sys::VkCompareOp,
 ) -> (DepthTileSummary, bool) {
     use core::arch::aarch64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    const BIT_W: [u32; 4] = [1, 2, 4, 8];
+    let bit_weights = vld1q_u32(BIT_W.as_ptr());
     let sp = out_depth.as_ptr();
     let dp = z_tile.as_mut_ptr();
     if early_z_passed || cmp == sys::VK_COMPARE_OP_ALWAYS {
         if !write_depth {
             return (
                 DepthTileSummary {
-                    surviving_mask: u64::MAX,
+                    surviving_mask: live_mask,
                     wrote_any_depth: false,
                     written_z_min: f32::INFINITY,
                     written_z_max: f32::NEG_INFINITY,
@@ -2028,42 +2619,67 @@ unsafe fn ds_tile_d32f_full_neon(
         let mut vmin = vdupq_n_f32(f32::INFINITY);
         let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
         let mut lane = 0usize;
-        while lane < 64 {
-            let zv = vld1q_f32(sp.add(lane));
-            vmin = vminq_f32(vmin, zv);
-            vmax = vmaxq_f32(vmax, zv);
-            vst1q_f32(dp.add(lane), zv);
-            lane += 4;
+        if live_mask == u64::MAX {
+            while lane < 64 {
+                let zv = vld1q_f32(sp.add(lane));
+                vmin = vminq_f32(vmin, zv);
+                vmax = vmaxq_f32(vmax, zv);
+                vst1q_f32(dp.add(lane), zv);
+                lane += 4;
+            }
+        } else {
+            while lane < 64 {
+                let m4 = ((live_mask >> lane) & 0xF) as u32;
+                if m4 == 0xF {
+                    let zv = vld1q_f32(sp.add(lane));
+                    vmin = vminq_f32(vmin, zv);
+                    vmax = vmaxq_f32(vmax, zv);
+                    vst1q_f32(dp.add(lane), zv);
+                } else if m4 != 0 {
+                    let lm = neon_expand_u4_to_u32x4(m4, bit_weights);
+                    let src = vld1q_f32(sp.add(lane));
+                    let dst = vld1q_f32(dp.add(lane));
+                    vst1q_f32(dp.add(lane), vbslq_f32(lm, src, dst));
+                    vmin = vbslq_f32(lm, vminq_f32(vmin, src), vmin);
+                    vmax = vbslq_f32(lm, vmaxq_f32(vmax, src), vmax);
+                }
+                lane += 4;
+            }
         }
+        let write_cnt = live_mask.count_ones();
         let (written_z_min, written_z_max) = hmin_hmax_128_neon(vmin, vmax);
         return (
             DepthTileSummary {
-                surviving_mask: u64::MAX,
+                surviving_mask: live_mask,
                 wrote_any_depth: true,
                 written_z_min,
                 written_z_max,
-                written_depth_count: 64,
+                written_depth_count: write_cnt,
             },
             true,
         );
     }
 
-    const BIT_W: [u32; 4] = [1, 2, 4, 8];
-    let bit_weights = vld1q_u32(BIT_W.as_ptr());
     let mut surviving = 0u64;
     let mut vmin = vdupq_n_f32(f32::INFINITY);
     let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
     let mut lane = 0usize;
     while lane < 64 {
-        let src = vld1q_f32(sp.add(lane));
-        let dst = vld1q_f32(dp.add(lane));
-        let cm = neon_cmp_f32(src, dst, cmp);
-        let bits = vaddvq_u32(vandq_u32(cm, bit_weights)) as u64;
-        surviving |= bits << lane;
-        if write_depth && bits != 0 {
-            vst1q_f32(dp.add(lane), vbslq_f32(cm, src, dst));
-            vmin = vbslq_f32(cm, vminq_f32(vmin, src), vmin);
-            vmax = vbslq_f32(cm, vmaxq_f32(vmax, src), vmax);
+        let m4 = ((live_mask >> lane) & 0xF) as u32;
+        if m4 != 0 {
+            let src = vld1q_f32(sp.add(lane));
+            let dst = vld1q_f32(dp.add(lane));
+            let mut cm = neon_cmp_f32(src, dst, cmp);
+            if m4 != 0xF {
+                cm = vandq_u32(cm, neon_expand_u4_to_u32x4(m4, bit_weights));
+            }
+            let bits = vaddvq_u32(vandq_u32(cm, bit_weights)) as u64;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                vst1q_f32(dp.add(lane), vbslq_f32(cm, src, dst));
+                vmin = vbslq_f32(cm, vminq_f32(vmin, src), vmin);
+                vmax = vbslq_f32(cm, vmaxq_f32(vmax, src), vmax);
+            }
         }
         lane += 4;
     }
@@ -2074,6 +2690,724 @@ unsafe fn ds_tile_d32f_full_neon(
     };
     let (written_z_min, written_z_max) = if write_cnt > 0 {
         hmin_hmax_128_neon(vmin, vmax)
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_movemask_u8(
+    mask: core::arch::aarch64::uint8x16_t,
+    bit_m: core::arch::aarch64::uint8x16_t,
+) -> u64 {
+    use core::arch::aarch64::*;
+    let bits = vandq_u8(mask, bit_m);
+    let lo = vaddv_u8(vget_low_u8(bits)) as u64;
+    let hi = vaddv_u8(vget_high_u8(bits)) as u64;
+    lo | (hi << 8)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_expand_u16_to_u8x16(
+    m16: u16,
+    bit_m: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    use core::arch::aarch64::*;
+    let mb = vcombine_u8(vdup_n_u8(m16 as u8), vdup_n_u8((m16 >> 8) as u8));
+    vtstq_u8(mb, bit_m)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_stencil_cmp_u8(
+    op: sys::VkCompareOp,
+    r_v: core::arch::aarch64::uint8x16_t,
+    d_v: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    use core::arch::aarch64::*;
+    match op {
+        sys::VK_COMPARE_OP_NEVER => vdupq_n_u8(0),
+        sys::VK_COMPARE_OP_LESS => vcltq_u8(r_v, d_v),
+        sys::VK_COMPARE_OP_EQUAL => vceqq_u8(r_v, d_v),
+        sys::VK_COMPARE_OP_LESS_OR_EQUAL => vcleq_u8(r_v, d_v),
+        sys::VK_COMPARE_OP_GREATER => vcgtq_u8(r_v, d_v),
+        sys::VK_COMPARE_OP_NOT_EQUAL => vmvnq_u8(vceqq_u8(r_v, d_v)),
+        sys::VK_COMPARE_OP_GREATER_OR_EQUAL => vcgeq_u8(r_v, d_v),
+        _ => vdupq_n_u8(0xFF),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_stencil_op_u8(
+    op: sys::VkStencilOp,
+    dst: core::arch::aarch64::uint8x16_t,
+    ref_v: core::arch::aarch64::uint8x16_t,
+) -> core::arch::aarch64::uint8x16_t {
+    use core::arch::aarch64::*;
+    match op {
+        sys::VK_STENCIL_OP_KEEP => dst,
+        sys::VK_STENCIL_OP_ZERO => vdupq_n_u8(0),
+        sys::VK_STENCIL_OP_REPLACE => ref_v,
+        sys::VK_STENCIL_OP_INCREMENT_AND_CLAMP => vqaddq_u8(dst, vdupq_n_u8(1)),
+        sys::VK_STENCIL_OP_DECREMENT_AND_CLAMP => vqsubq_u8(dst, vdupq_n_u8(1)),
+        sys::VK_STENCIL_OP_INVERT => vmvnq_u8(dst),
+        sys::VK_STENCIL_OP_INCREMENT_AND_WRAP => vaddq_u8(dst, vdupq_n_u8(1)),
+        sys::VK_STENCIL_OP_DECREMENT_AND_WRAP => vsubq_u8(dst, vdupq_n_u8(1)),
+        _ => dst,
+    }
+}
+
+/// 16-wide ARM64 NEON stencil test & op directly over a 64-byte quad-linear `S8_UINT` tile.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn ds_tile_s8_neon(
+    tile_ptr: *mut u8,
+    live_mask: u64,
+    stencil_face: &StencilFaceState,
+) -> (DepthTileSummary, bool) {
+    use core::arch::aarch64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    const BIT_M: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let bit_m = vld1q_u8(BIT_M.as_ptr());
+    let ref_u8 = (stencil_face.reference & 0xFF) as u8;
+    let cmp_mask = (stencil_face.compare_mask & 0xFF) as u8;
+    let wr_mask = (stencil_face.write_mask & 0xFF) as u8;
+    let cmp_op = stencil_face.compare_op;
+    let fail_op = stencil_face.fail_op;
+    let pass_op = stencil_face.pass_op;
+    let read_only = wr_mask == 0
+        || (fail_op == sys::VK_STENCIL_OP_KEEP && pass_op == sys::VK_STENCIL_OP_KEEP);
+
+    if read_only {
+        if cmp_op == sys::VK_COMPARE_OP_ALWAYS {
+            return (
+                DepthTileSummary {
+                    surviving_mask: live_mask,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        if cmp_op == sys::VK_COMPARE_OP_NEVER {
+            return (
+                DepthTileSummary {
+                    surviving_mask: 0,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        let cmp_m_v = vdupq_n_u8(cmp_mask);
+        let r_v = vdupq_n_u8(ref_u8 & cmp_mask);
+        let mut surviving = 0u64;
+        for k in 0..4usize {
+            let m16 = ((live_mask >> (k * 16)) & 0xFFFF) as u16;
+            if m16 == 0 {
+                continue;
+            }
+            let dst = vld1q_u8(tile_ptr.add(k * 16));
+            let pass_v = neon_stencil_cmp_u8(cmp_op, r_v, vandq_u8(dst, cmp_m_v));
+            let bits = neon_movemask_u8(pass_v, bit_m) & (m16 as u64);
+            surviving |= bits << (k * 16);
+        }
+        return (
+            DepthTileSummary {
+                surviving_mask: surviving,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+
+    let ref_v = vdupq_n_u8(ref_u8);
+    let cmp_m_v = vdupq_n_u8(cmp_mask);
+    let wr_m_v = vdupq_n_u8(wr_mask);
+    let r_v = vdupq_n_u8(ref_u8 & cmp_mask);
+    let all_ff = vdupq_n_u8(0xFF);
+    let mut surviving = 0u64;
+    let mut diff_acc = vdupq_n_u8(0);
+    for k in 0..4usize {
+        let m16 = ((live_mask >> (k * 16)) & 0xFFFF) as u16;
+        if m16 == 0 {
+            continue;
+        }
+        let ptr = tile_ptr.add(k * 16);
+        let dst = vld1q_u8(ptr);
+        let pass_v = neon_stencil_cmp_u8(cmp_op, r_v, vandq_u8(dst, cmp_m_v));
+        let bits = neon_movemask_u8(pass_v, bit_m) & (m16 as u64);
+        surviving |= bits << (k * 16);
+
+        let pass_val = neon_stencil_op_u8(pass_op, dst, ref_v);
+        let fail_val = neon_stencil_op_u8(fail_op, dst, ref_v);
+        let op_val = vbslq_u8(pass_v, pass_val, fail_val);
+        let live_v = if m16 == 0xFFFF {
+            all_ff
+        } else {
+            neon_expand_u16_to_u8x16(m16, bit_m)
+        };
+        let eff_wr = vandq_u8(live_v, wr_m_v);
+        let new_s = vbslq_u8(eff_wr, op_val, dst);
+        diff_acc = vorrq_u8(diff_acc, veorq_u8(new_s, dst));
+        vst1q_u8(ptr, new_s);
+    }
+    let dirty = vmaxvq_u8(diff_acc) != 0;
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: false,
+            written_z_min: f32::INFINITY,
+            written_z_max: f32::NEG_INFINITY,
+            written_depth_count: 0,
+        },
+        dirty,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hmin_hmax_256_i32(
+    vmin: core::arch::x86_64::__m256i,
+    vmax: core::arch::x86_64::__m256i,
+) -> (i32, i32) {
+    use core::arch::x86_64::*;
+    let mut mins = [0i32; 8];
+    let mut maxs = [0i32; 8];
+    _mm256_storeu_si256(mins.as_mut_ptr() as *mut __m256i, vmin);
+    _mm256_storeu_si256(maxs.as_mut_ptr() as *mut __m256i, vmax);
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for i in 0..8 {
+        lo = lo.min(mins[i]);
+        hi = hi.max(maxs[i]);
+    }
+    (lo, hi)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ds_tile_d24_avx2<const PRESERVE_STENCIL: bool>(
+    z_tile: &mut [u32; 64],
+    out_depth: &[f32; 64],
+    live_mask: u64,
+    early_z_passed: bool,
+    write_depth: bool,
+    cmp: sys::VkCompareOp,
+) -> (DepthTileSummary, bool) {
+    use core::arch::x86_64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    let sp = out_depth.as_ptr();
+    let dp = z_tile.as_mut_ptr();
+    let d24_mask = _mm256_set1_epi32(0x00FF_FFFF);
+    let s8_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+    if early_z_passed || cmp == sys::VK_COMPARE_OP_ALWAYS {
+        if !write_depth {
+            return (
+                DepthTileSummary {
+                    surviving_mask: live_mask,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        let mut vmin = _mm256_set1_epi32(i32::MAX);
+        let mut vmax = _mm256_set1_epi32(0);
+        let mut lane = 0usize;
+        while lane < 64 {
+            let m8 = ((live_mask >> lane) & 0xFF) as u8;
+            if m8 != 0 {
+                let src_q = avx2_quantize_d24(_mm256_loadu_ps(sp.add(lane)));
+                let dst_w = _mm256_loadu_si256(dp.add(lane) as *const __m256i);
+                let new_w = if PRESERVE_STENCIL {
+                    _mm256_or_si256(_mm256_and_si256(dst_w, s8_mask), src_q)
+                } else {
+                    src_q
+                };
+                if m8 == 0xFF {
+                    _mm256_storeu_si256(dp.add(lane) as *mut __m256i, new_w);
+                    vmin = _mm256_min_epi32(vmin, src_q);
+                    vmax = _mm256_max_epi32(vmax, src_q);
+                } else {
+                    let lm = _mm256_castps_si256(avx2_expand_u8_to_f32_mask(m8));
+                    _mm256_storeu_si256(dp.add(lane) as *mut __m256i, _mm256_blendv_epi8(dst_w, new_w, lm));
+                    vmin = _mm256_blendv_epi8(vmin, _mm256_min_epi32(vmin, src_q), lm);
+                    vmax = _mm256_blendv_epi8(vmax, _mm256_max_epi32(vmax, src_q), lm);
+                }
+            }
+            lane += 8;
+        }
+        let write_cnt = live_mask.count_ones();
+        let (lo, hi) = hmin_hmax_256_i32(vmin, vmax);
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: true,
+                written_z_min: (lo as f32) * D24_INV,
+                written_z_max: (hi as f32) * D24_INV,
+                written_depth_count: write_cnt,
+            },
+            true,
+        );
+    }
+
+    let mut surviving = 0u64;
+    let mut vmin = _mm256_set1_epi32(i32::MAX);
+    let mut vmax = _mm256_set1_epi32(0);
+    let mut lane = 0usize;
+    while lane < 64 {
+        let m8 = ((live_mask >> lane) & 0xFF) as u8;
+        if m8 != 0 {
+            let src_q = avx2_quantize_d24(_mm256_loadu_ps(sp.add(lane)));
+            let dst_w = _mm256_loadu_si256(dp.add(lane) as *const __m256i);
+            let dst_q = _mm256_and_si256(dst_w, d24_mask);
+            let mut cm = avx2_cmp_nonneg_i32(src_q, dst_q, cmp);
+            if m8 != 0xFF {
+                cm = _mm256_and_si256(cm, _mm256_castps_si256(avx2_expand_u8_to_f32_mask(m8)));
+            }
+            let bits = (_mm256_movemask_ps(_mm256_castsi256_ps(cm)) as u32 & 0xFF) as u64;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                let new_w = if PRESERVE_STENCIL {
+                    _mm256_or_si256(_mm256_and_si256(dst_w, s8_mask), src_q)
+                } else {
+                    src_q
+                };
+                _mm256_storeu_si256(dp.add(lane) as *mut __m256i, _mm256_blendv_epi8(dst_w, new_w, cm));
+                vmin = _mm256_blendv_epi8(vmin, _mm256_min_epi32(vmin, src_q), cm);
+                vmax = _mm256_blendv_epi8(vmax, _mm256_max_epi32(vmax, src_q), cm);
+            }
+        }
+        lane += 8;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        let (lo, hi) = hmin_hmax_256_i32(vmin, vmax);
+        ((lo as f32) * D24_INV, (hi as f32) * D24_INV)
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ds_tile_d16_avx2(
+    z_tile: *mut u16,
+    out_depth: &[f32; 64],
+    live_mask: u64,
+    early_z_passed: bool,
+    write_depth: bool,
+    cmp: sys::VkCompareOp,
+) -> (DepthTileSummary, bool) {
+    use core::arch::x86_64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    let sp = out_depth.as_ptr();
+    if early_z_passed || cmp == sys::VK_COMPARE_OP_ALWAYS {
+        if !write_depth {
+            return (
+                DepthTileSummary {
+                    surviving_mask: live_mask,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        let mut vmin = _mm256_set1_epi32(i32::MAX);
+        let mut vmax = _mm256_set1_epi32(0);
+        let mut lane = 0usize;
+        while lane < 64 {
+            let m8 = ((live_mask >> lane) & 0xFF) as u8;
+            if m8 != 0 {
+                let src_q = avx2_quantize_d16(_mm256_loadu_ps(sp.add(lane)));
+                let out_q = if m8 == 0xFF {
+                    vmin = _mm256_min_epi32(vmin, src_q);
+                    vmax = _mm256_max_epi32(vmax, src_q);
+                    src_q
+                } else {
+                    let dst_q = _mm256_cvtepu16_epi32(_mm_loadu_si128(z_tile.add(lane) as *const __m128i));
+                    let lm = _mm256_castps_si256(avx2_expand_u8_to_f32_mask(m8));
+                    vmin = _mm256_blendv_epi8(vmin, _mm256_min_epi32(vmin, src_q), lm);
+                    vmax = _mm256_blendv_epi8(vmax, _mm256_max_epi32(vmax, src_q), lm);
+                    _mm256_blendv_epi8(dst_q, src_q, lm)
+                };
+                let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(out_q, out_q));
+                _mm_storeu_si128(z_tile.add(lane) as *mut __m128i, _mm256_castsi256_si128(packed));
+            }
+            lane += 8;
+        }
+        let write_cnt = live_mask.count_ones();
+        let (lo, hi) = hmin_hmax_256_i32(vmin, vmax);
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: true,
+                written_z_min: (lo as f32) * D16_INV,
+                written_z_max: (hi as f32) * D16_INV,
+                written_depth_count: write_cnt,
+            },
+            true,
+        );
+    }
+
+    let mut surviving = 0u64;
+    let mut vmin = _mm256_set1_epi32(i32::MAX);
+    let mut vmax = _mm256_set1_epi32(0);
+    let mut lane = 0usize;
+    while lane < 64 {
+        let m8 = ((live_mask >> lane) & 0xFF) as u8;
+        if m8 != 0 {
+            let src_q = avx2_quantize_d16(_mm256_loadu_ps(sp.add(lane)));
+            let dst_q = _mm256_cvtepu16_epi32(_mm_loadu_si128(z_tile.add(lane) as *const __m128i));
+            let mut cm = avx2_cmp_nonneg_i32(src_q, dst_q, cmp);
+            if m8 != 0xFF {
+                cm = _mm256_and_si256(cm, _mm256_castps_si256(avx2_expand_u8_to_f32_mask(m8)));
+            }
+            let bits = (_mm256_movemask_ps(_mm256_castsi256_ps(cm)) as u32 & 0xFF) as u64;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                let merged = _mm256_blendv_epi8(dst_q, src_q, cm);
+                let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(merged, merged));
+                _mm_storeu_si128(z_tile.add(lane) as *mut __m128i, _mm256_castsi256_si128(packed));
+                vmin = _mm256_blendv_epi8(vmin, _mm256_min_epi32(vmin, src_q), cm);
+                vmax = _mm256_blendv_epi8(vmax, _mm256_max_epi32(vmax, src_q), cm);
+            }
+        }
+        lane += 8;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        let (lo, hi) = hmin_hmax_256_i32(vmin, vmax);
+        ((lo as f32) * D16_INV, (hi as f32) * D16_INV)
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn ds_tile_d24_neon<const PRESERVE_STENCIL: bool>(
+    z_tile: &mut [u32; 64],
+    out_depth: &[f32; 64],
+    live_mask: u64,
+    early_z_passed: bool,
+    write_depth: bool,
+    cmp: sys::VkCompareOp,
+) -> (DepthTileSummary, bool) {
+    use core::arch::aarch64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    const BIT_W: [u32; 4] = [1, 2, 4, 8];
+    let bit_weights = vld1q_u32(BIT_W.as_ptr());
+    let sp = out_depth.as_ptr();
+    let dp = z_tile.as_mut_ptr();
+    let d24_mask = vdupq_n_u32(0x00FF_FFFF);
+    let s8_mask = vdupq_n_u32(0xFF00_0000);
+
+    if early_z_passed || cmp == sys::VK_COMPARE_OP_ALWAYS {
+        if !write_depth {
+            return (
+                DepthTileSummary {
+                    surviving_mask: live_mask,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        let mut vmin = vdupq_n_u32(u32::MAX);
+        let mut vmax = vdupq_n_u32(0);
+        let mut lane = 0usize;
+        while lane < 64 {
+            let m4 = ((live_mask >> lane) & 0xF) as u32;
+            if m4 != 0 {
+                let src_q = neon_quantize_d24(vld1q_f32(sp.add(lane)));
+                let dst_w = vld1q_u32(dp.add(lane));
+                let new_w = if PRESERVE_STENCIL {
+                    vorrq_u32(vandq_u32(dst_w, s8_mask), src_q)
+                } else {
+                    src_q
+                };
+                if m4 == 0xF {
+                    vst1q_u32(dp.add(lane), new_w);
+                    vmin = vminq_u32(vmin, src_q);
+                    vmax = vmaxq_u32(vmax, src_q);
+                } else {
+                    let lm = neon_expand_u4_to_u32x4(m4, bit_weights);
+                    vst1q_u32(dp.add(lane), vbslq_u32(lm, new_w, dst_w));
+                    vmin = vbslq_u32(lm, vminq_u32(vmin, src_q), vmin);
+                    vmax = vbslq_u32(lm, vmaxq_u32(vmax, src_q), vmax);
+                }
+            }
+            lane += 4;
+        }
+        let write_cnt = live_mask.count_ones();
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: true,
+                written_z_min: (vminvq_u32(vmin) as f32) * D24_INV,
+                written_z_max: (vmaxvq_u32(vmax) as f32) * D24_INV,
+                written_depth_count: write_cnt,
+            },
+            true,
+        );
+    }
+
+    let mut surviving = 0u64;
+    let mut vmin = vdupq_n_u32(u32::MAX);
+    let mut vmax = vdupq_n_u32(0);
+    let mut lane = 0usize;
+    while lane < 64 {
+        let m4 = ((live_mask >> lane) & 0xF) as u32;
+        if m4 != 0 {
+            let src_q = neon_quantize_d24(vld1q_f32(sp.add(lane)));
+            let dst_w = vld1q_u32(dp.add(lane));
+            let dst_q = vandq_u32(dst_w, d24_mask);
+            let mut cm = neon_cmp_u32(src_q, dst_q, cmp);
+            if m4 != 0xF {
+                cm = vandq_u32(cm, neon_expand_u4_to_u32x4(m4, bit_weights));
+            }
+            let bits = vaddvq_u32(vandq_u32(cm, bit_weights)) as u64;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                let new_w = if PRESERVE_STENCIL {
+                    vorrq_u32(vandq_u32(dst_w, s8_mask), src_q)
+                } else {
+                    src_q
+                };
+                vst1q_u32(dp.add(lane), vbslq_u32(cm, new_w, dst_w));
+                vmin = vbslq_u32(cm, vminq_u32(vmin, src_q), vmin);
+                vmax = vbslq_u32(cm, vmaxq_u32(vmax, src_q), vmax);
+            }
+        }
+        lane += 4;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        ((vminvq_u32(vmin) as f32) * D24_INV, (vmaxvq_u32(vmax) as f32) * D24_INV)
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn ds_tile_d16_neon(
+    z_tile: *mut u16,
+    out_depth: &[f32; 64],
+    live_mask: u64,
+    early_z_passed: bool,
+    write_depth: bool,
+    cmp: sys::VkCompareOp,
+) -> (DepthTileSummary, bool) {
+    use core::arch::aarch64::*;
+    if live_mask == 0 {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    const BIT_W8: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+    let bit_w8 = vld1q_u16(BIT_W8.as_ptr());
+    let sp = out_depth.as_ptr();
+
+    if early_z_passed || cmp == sys::VK_COMPARE_OP_ALWAYS {
+        if !write_depth {
+            return (
+                DepthTileSummary {
+                    surviving_mask: live_mask,
+                    wrote_any_depth: false,
+                    written_z_min: f32::INFINITY,
+                    written_z_max: f32::NEG_INFINITY,
+                    written_depth_count: 0,
+                },
+                false,
+            );
+        }
+        let mut vmin = vdupq_n_u16(u16::MAX);
+        let mut vmax = vdupq_n_u16(0);
+        let mut lane = 0usize;
+        if live_mask == u64::MAX {
+            while lane < 64 {
+                let src_q = vcombine_u16(
+                    neon_quantize_d16_4(vld1q_f32(sp.add(lane))),
+                    neon_quantize_d16_4(vld1q_f32(sp.add(lane + 4))),
+                );
+                vmin = vminq_u16(vmin, src_q);
+                vmax = vmaxq_u16(vmax, src_q);
+                vst1q_u16(z_tile.add(lane), src_q);
+                lane += 8;
+            }
+        } else {
+            while lane < 64 {
+                let m8 = ((live_mask >> lane) & 0xFF) as u16;
+                if m8 != 0 {
+                    let src_q = vcombine_u16(
+                        neon_quantize_d16_4(vld1q_f32(sp.add(lane))),
+                        neon_quantize_d16_4(vld1q_f32(sp.add(lane + 4))),
+                    );
+                    if m8 == 0xFF {
+                        vmin = vminq_u16(vmin, src_q);
+                        vmax = vmaxq_u16(vmax, src_q);
+                        vst1q_u16(z_tile.add(lane), src_q);
+                    } else {
+                        let lm = vtstq_u16(vdupq_n_u16(m8), bit_w8);
+                        let dst_q = vld1q_u16(z_tile.add(lane));
+                        vst1q_u16(z_tile.add(lane), vbslq_u16(lm, src_q, dst_q));
+                        vmin = vbslq_u16(lm, vminq_u16(vmin, src_q), vmin);
+                        vmax = vbslq_u16(lm, vmaxq_u16(vmax, src_q), vmax);
+                    }
+                }
+                lane += 8;
+            }
+        }
+        let write_cnt = live_mask.count_ones();
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: true,
+                written_z_min: (vminvq_u16(vmin) as f32) * D16_INV,
+                written_z_max: (vmaxvq_u16(vmax) as f32) * D16_INV,
+                written_depth_count: write_cnt,
+            },
+            true,
+        );
+    }
+
+    let mut surviving = 0u64;
+    let mut vmin = vdupq_n_u16(u16::MAX);
+    let mut vmax = vdupq_n_u16(0);
+    let mut lane = 0usize;
+    while lane < 64 {
+        let m8 = ((live_mask >> lane) & 0xFF) as u16;
+        if m8 != 0 {
+            let src_q = vcombine_u16(
+                neon_quantize_d16_4(vld1q_f32(sp.add(lane))),
+                neon_quantize_d16_4(vld1q_f32(sp.add(lane + 4))),
+            );
+            let dst_q = vld1q_u16(z_tile.add(lane));
+            let mut cm = neon_cmp_u16(src_q, dst_q, cmp);
+            if m8 != 0xFF {
+                cm = vandq_u16(cm, vtstq_u16(vdupq_n_u16(m8), bit_w8));
+            }
+            let bits = vaddvq_u16(vandq_u16(cm, bit_w8)) as u64;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                vst1q_u16(z_tile.add(lane), vbslq_u16(cm, src_q, dst_q));
+                vmin = vbslq_u16(cm, vminq_u16(vmin, src_q), vmin);
+                vmax = vbslq_u16(cm, vmaxq_u16(vmax, src_q), vmax);
+            }
+        }
+        lane += 8;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        ((vminvq_u16(vmin) as f32) * D16_INV, (vmaxvq_u16(vmax) as f32) * D16_INV)
     } else {
         (f32::INFINITY, f32::NEG_INFINITY)
     };
@@ -2134,29 +3468,62 @@ pub unsafe fn ds_wave_tile_32(
             );
         }
         #[cfg(target_arch = "x86_64")]
-        if format == sys::VK_FORMAT_D32_SFLOAT
-            && interior
-            && quad_base == 0
-            && live_mask == u64::MAX
-            && crate::rop::has_avx2_fma()
-        {
-            return ds_tile_d32f_full_avx2(
-                tile.as_f32_slice_mut(),
+        if interior && quad_base == 0 && crate::rop::has_avx2_fma() {
+            if format == sys::VK_FORMAT_D32_SFLOAT {
+                return ds_tile_d32f_avx2(
+                    tile.as_f32_slice_mut(),
+                    out_depth,
+                    live_mask,
+                    early_z_passed,
+                    eff_write,
+                    eff_cmp,
+                );
+            }
+            if format == sys::VK_FORMAT_D24_UNORM_S8_UINT {
+                return ds_tile_d24_avx2::<true>(
+                    &mut tile.0,
+                    out_depth,
+                    live_mask,
+                    early_z_passed,
+                    eff_write,
+                    eff_cmp,
+                );
+            }
+            return ds_tile_d24_avx2::<false>(
+                &mut tile.0,
                 out_depth,
+                live_mask,
                 early_z_passed,
                 eff_write,
                 eff_cmp,
             );
         }
         #[cfg(target_arch = "aarch64")]
-        if format == sys::VK_FORMAT_D32_SFLOAT
-            && interior
-            && quad_base == 0
-            && live_mask == u64::MAX
-        {
-            return ds_tile_d32f_full_neon(
-                tile.as_f32_slice_mut(),
+        if interior && quad_base == 0 {
+            if format == sys::VK_FORMAT_D32_SFLOAT {
+                return ds_tile_d32f_neon(
+                    tile.as_f32_slice_mut(),
+                    out_depth,
+                    live_mask,
+                    early_z_passed,
+                    eff_write,
+                    eff_cmp,
+                );
+            }
+            if format == sys::VK_FORMAT_D24_UNORM_S8_UINT {
+                return ds_tile_d24_neon::<true>(
+                    &mut tile.0,
+                    out_depth,
+                    live_mask,
+                    early_z_passed,
+                    eff_write,
+                    eff_cmp,
+                );
+            }
+            return ds_tile_d24_neon::<false>(
+                &mut tile.0,
                 out_depth,
+                live_mask,
                 early_z_passed,
                 eff_write,
                 eff_cmp,
@@ -2233,6 +3600,41 @@ pub unsafe fn ds_wave_tile_32(
     }
 
     // Stencil-enabled D24_UNORM_S8_UINT directly in the quad-linear tile cache.
+    if !depth_test && interior && quad_base == 0 && out_stencil_ref.is_none() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let mut s_buf = [0u8; 64];
+            let p_u8 = tile.0.as_mut_ptr() as *mut u8;
+            for k in 0..4usize {
+                let lanes = vld4q_u8(p_u8.add(k * 64));
+                vst1q_u8(s_buf.as_mut_ptr().add(k * 16), lanes.3);
+            }
+            let (summary, dirty) = ds_tile_s8_neon(s_buf.as_mut_ptr(), live_mask, stencil_face);
+            if dirty {
+                for k in 0..4usize {
+                    let mut lanes = vld4q_u8(p_u8.add(k * 64));
+                    lanes.3 = vld1q_u8(s_buf.as_ptr().add(k * 16));
+                    vst4q_u8(p_u8.add(k * 64), lanes);
+                }
+            }
+            return (summary, dirty);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::rop::has_avx2_fma() {
+            let mut s_buf = [0u8; 64];
+            for i in 0..64 {
+                s_buf[i] = (tile.0[i] >> 24) as u8;
+            }
+            let (summary, dirty) = ds_tile_s8_avx2(s_buf.as_mut_ptr(), live_mask, stencil_face);
+            if dirty {
+                for i in 0..64 {
+                    tile.0[i] = (tile.0[i] & 0x00FF_FFFF) | ((s_buf[i] as u32) << 24);
+                }
+            }
+            return (summary, dirty);
+        }
+    }
     let base_ref_u8 = (stencil_face.reference & 0xFF) as u8;
     let cmp_mask = (stencil_face.compare_mask & 0xFF) as u8;
     let wr_mask = (stencil_face.write_mask & 0xFF) as u8;
@@ -2375,6 +3777,30 @@ pub unsafe fn early_z_tile_1x(
         return 0;
     }
     let is_d16 = format == sys::VK_FORMAT_D16_UNORM;
+    if is_d16 && interior && quad_base == 0 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            return early_z_tile_d16_neon(
+                tile_ptr as *const u16,
+                cmp,
+                tri,
+                tile_px_x,
+                tile_px_y,
+                live_mask,
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::rop::has_avx2_fma() {
+            return early_z_tile_d16_avx2(
+                tile_ptr as *const u16,
+                cmp,
+                tri,
+                tile_px_x,
+                tile_px_y,
+                live_mask,
+            );
+        }
+    }
     let base_lane = (quad_base as usize) * 4;
     let mut m = live_mask;
     let mut surviving = 0u64;
@@ -2471,6 +3897,16 @@ pub unsafe fn ds_wave_tile_1x(
                 false,
             );
         }
+        if interior && quad_base == 0 && out_stencil_ref.is_none() {
+            #[cfg(target_arch = "aarch64")]
+            {
+                return ds_tile_s8_neon(tile_ptr, live_mask, stencil_face);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if crate::rop::has_avx2_fma() {
+                return ds_tile_s8_avx2(tile_ptr, live_mask, stencil_face);
+            }
+        }
         let base_ref_u8 = (stencil_face.reference & 0xFF) as u8;
         let cmp_mask = (stencil_face.compare_mask & 0xFF) as u8;
         let wr_mask = (stencil_face.write_mask & 0xFF) as u8;
@@ -2557,6 +3993,30 @@ pub unsafe fn ds_wave_tile_1x(
                 false,
             );
         }
+        if is_d16 && interior && quad_base == 0 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                return ds_tile_d16_neon(
+                    tile_ptr as *mut u16,
+                    out_depth,
+                    live_mask,
+                    early_z_passed,
+                    eff_write,
+                    eff_cmp,
+                );
+            }
+            #[cfg(target_arch = "x86_64")]
+            if crate::rop::has_avx2_fma() {
+                return ds_tile_d16_avx2(
+                    tile_ptr as *mut u16,
+                    out_depth,
+                    live_mask,
+                    early_z_passed,
+                    eff_write,
+                    eff_cmp,
+                );
+            }
+        }
         let mut m = live_mask;
         while m != 0 {
             let lane = m.trailing_zeros() as usize;
@@ -2618,6 +4078,36 @@ pub unsafe fn ds_wave_tile_1x(
     }
 
     // Stencil-enabled D32_SFLOAT_S8_UINT directly in the 2-quarter (512B) quad-linear tile cache.
+    if !depth_test && interior && quad_base == 0 && out_stencil_ref.is_none() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut s_buf = [0u8; 64];
+            for i in 0..64 {
+                s_buf[i] = *tile_ptr.add(i * 8 + 4);
+            }
+            let (summary, dirty) = ds_tile_s8_neon(s_buf.as_mut_ptr(), live_mask, stencil_face);
+            if dirty {
+                for i in 0..64 {
+                    *tile_ptr.add(i * 8 + 4) = s_buf[i];
+                }
+            }
+            return (summary, dirty);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::rop::has_avx2_fma() {
+            let mut s_buf = [0u8; 64];
+            for i in 0..64 {
+                s_buf[i] = *tile_ptr.add(i * 8 + 4);
+            }
+            let (summary, dirty) = ds_tile_s8_avx2(s_buf.as_mut_ptr(), live_mask, stencil_face);
+            if dirty {
+                for i in 0..64 {
+                    *tile_ptr.add(i * 8 + 4) = s_buf[i];
+                }
+            }
+            return (summary, dirty);
+        }
+    }
     let base_ref_u8 = (stencil_face.reference & 0xFF) as u8;
     let cmp_mask = (stencil_face.compare_mask & 0xFF) as u8;
     let wr_mask = (stencil_face.write_mask & 0xFF) as u8;
@@ -4746,7 +6236,7 @@ mod tests {
         ] {
             let mut z_neon = dst_init;
             let (sum, modified) =
-                unsafe { ds_tile_d32f_full_neon(&mut z_neon, &src_z, false, true, cmp) };
+                unsafe { ds_tile_d32f_neon(&mut z_neon, &src_z, u64::MAX, false, true, cmp) };
             let mut exp_mask = 0u64;
             let mut z_ref = dst_init;
             let mut exp_min = f32::INFINITY;
@@ -4765,6 +6255,540 @@ mod tests {
             if exp_mask != 0 {
                 assert_eq!(sum.written_z_min, exp_min);
                 assert_eq!(sum.written_z_max, exp_max);
+            }
+        }
+    }
+
+    #[test]
+    fn simd_s8_d24s8_d32s8_and_d32f_partial_mask_match_scalar() {
+        let cmp_ops = [
+            sys::VK_COMPARE_OP_NEVER,
+            sys::VK_COMPARE_OP_LESS,
+            sys::VK_COMPARE_OP_EQUAL,
+            sys::VK_COMPARE_OP_LESS_OR_EQUAL,
+            sys::VK_COMPARE_OP_GREATER,
+            sys::VK_COMPARE_OP_NOT_EQUAL,
+            sys::VK_COMPARE_OP_GREATER_OR_EQUAL,
+            sys::VK_COMPARE_OP_ALWAYS,
+        ];
+        let stencil_ops = [
+            sys::VK_STENCIL_OP_KEEP,
+            sys::VK_STENCIL_OP_ZERO,
+            sys::VK_STENCIL_OP_REPLACE,
+            sys::VK_STENCIL_OP_INCREMENT_AND_CLAMP,
+            sys::VK_STENCIL_OP_DECREMENT_AND_CLAMP,
+            sys::VK_STENCIL_OP_INVERT,
+            sys::VK_STENCIL_OP_INCREMENT_AND_WRAP,
+            sys::VK_STENCIL_OP_DECREMENT_AND_WRAP,
+        ];
+        let live_masks = [
+            0u64,
+            u64::MAX,
+            1u64 << 63,
+            0x0000_FFFF_0000_FFFF,
+            0xA5A5_00FF_1234_5678,
+        ];
+        let init_s: [u8; 64] = core::array::from_fn(|i| match i {
+            0 => 0,
+            1 => 1,
+            2 => 127,
+            3 => 128,
+            4 => 254,
+            5 => 255,
+            _ => ((i * 37 + 13) & 0xFF) as u8,
+        });
+        let dummy_depth = [0.5f32; 64];
+
+        // 1. Exhaustive S8_UINT, D24_UNORM_S8_UINT (!depth_test), and D32_SFLOAT_S8_UINT (!depth_test)
+        for &cmp_op in &cmp_ops {
+            for &fail_op in &stencil_ops {
+                for &pass_op in &stencil_ops {
+                    for &(reference, cmp_mask, wr_mask) in &[
+                        (0x80u32, 0xFFu32, 0xFFu32),
+                        (0x01, 0xFF, 0x00), // read-only clip test
+                        (0x5A, 0x0F, 0xF0), // partial compare & write masks
+                    ] {
+                        let face = StencilFaceState {
+                            fail_op,
+                            pass_op,
+                            depth_fail_op: sys::VK_STENCIL_OP_KEEP,
+                            compare_op: cmp_op,
+                            compare_mask: cmp_mask,
+                            write_mask: wr_mask,
+                            reference,
+                        };
+                        for &live_mask in &live_masks {
+                            // Scalar oracle
+                            let mut ref_s = init_s;
+                            let mut exp_surv = 0u64;
+                            let mut exp_dirty = false;
+                            let r_u8 = (reference & 0xFF) as u8;
+                            let cm_u8 = (cmp_mask & 0xFF) as u8;
+                            let wm_u8 = (wr_mask & 0xFF) as u8;
+                            for lane in 0..64usize {
+                                if ((live_mask >> lane) & 1) == 0 {
+                                    continue;
+                                }
+                                let dst = ref_s[lane];
+                                let op = if stencil_compare(cmp_op, r_u8, dst, cm_u8) {
+                                    exp_surv |= 1u64 << lane;
+                                    pass_op
+                                } else {
+                                    fail_op
+                                };
+                                let next = mask_stencil_write(dst, apply_stencil_op(op, dst, r_u8), wm_u8);
+                                if next != dst {
+                                    ref_s[lane] = next;
+                                    exp_dirty = true;
+                                }
+                            }
+
+                            // S8_UINT via ds_wave_tile_1x
+                            let mut s8_tile = init_s;
+                            let (sum, dirty) = unsafe {
+                                ds_wave_tile_1x(
+                                    s8_tile.as_mut_ptr(),
+                                    sys::VK_FORMAT_S8_UINT,
+                                    0,
+                                    0,
+                                    64,
+                                    64,
+                                    true,
+                                    0,
+                                    live_mask,
+                                    &dummy_depth,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    sys::VK_COMPARE_OP_ALWAYS,
+                                    true,
+                                    &face,
+                                )
+                            };
+                            assert_eq!(sum.surviving_mask, exp_surv, "S8 surv mismatch cmp={cmp_op} f={fail_op} p={pass_op}");
+                            assert_eq!(dirty, exp_dirty, "S8 dirty mismatch cmp={cmp_op} f={fail_op} p={pass_op}");
+                            assert_eq!(s8_tile, ref_s, "S8 bytes mismatch cmp={cmp_op} f={fail_op} p={pass_op}");
+
+                            // D24_UNORM_S8_UINT stencil-only (depth bits must stay untouched)
+                            let mut d24s8 = TileU32(core::array::from_fn(|i| {
+                                ((init_s[i] as u32) << 24) | (0x0012_3400 + i as u32)
+                            }));
+                            let (sum24, dirty24) = unsafe {
+                                ds_wave_tile_32(
+                                    &mut d24s8,
+                                    sys::VK_FORMAT_D24_UNORM_S8_UINT,
+                                    0,
+                                    0,
+                                    64,
+                                    64,
+                                    true,
+                                    0,
+                                    live_mask,
+                                    &dummy_depth,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    sys::VK_COMPARE_OP_ALWAYS,
+                                    true,
+                                    &face,
+                                )
+                            };
+                            assert_eq!(sum24.surviving_mask, exp_surv);
+                            assert_eq!(dirty24, exp_dirty);
+                            for i in 0..64 {
+                                assert_eq!((d24s8.0[i] >> 24) as u8, ref_s[i]);
+                                assert_eq!(d24s8.0[i] & 0x00FF_FFFF, 0x0012_3400 + i as u32);
+                            }
+
+                            // D32_SFLOAT_S8_UINT stencil-only (depth bytes must stay untouched)
+                            let mut d32s8 = [0u8; 64 * 8];
+                            for i in 0..64 {
+                                let z_bits = (0.25f32 + i as f32 * 0.01).to_bits().to_le_bytes();
+                                d32s8[i * 8..i * 8 + 4].copy_from_slice(&z_bits);
+                                d32s8[i * 8 + 4] = init_s[i];
+                            }
+                            let (sum32, dirty32) = unsafe {
+                                ds_wave_tile_1x(
+                                    d32s8.as_mut_ptr(),
+                                    sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                    0,
+                                    0,
+                                    64,
+                                    64,
+                                    true,
+                                    0,
+                                    live_mask,
+                                    &dummy_depth,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    sys::VK_COMPARE_OP_ALWAYS,
+                                    true,
+                                    &face,
+                                )
+                            };
+                            assert_eq!(sum32.surviving_mask, exp_surv);
+                            assert_eq!(dirty32, exp_dirty);
+                            for i in 0..64 {
+                                assert_eq!(d32s8[i * 8 + 4], ref_s[i]);
+                                let z_bits = (0.25f32 + i as f32 * 0.01).to_bits().to_le_bytes();
+                                assert_eq!(&d32s8[i * 8..i * 8 + 4], &z_bits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. D32_SFLOAT partial live_mask across all 8 compare ops × write_depth × early_z
+        let mut dst_z = [0.0f32; 64];
+        let mut src_z = [0.0f32; 64];
+        for i in 0..64 {
+            dst_z[i] = (i as f32) * 0.015;
+            src_z[i] = ((63 - i) as f32) * 0.015;
+        }
+        src_z[10] = dst_z[10];
+        let default_face = StencilFaceState::default();
+        for &cmp in &cmp_ops {
+            for write_depth in [false, true] {
+                for early_z in [false, true] {
+                    for &live_mask in &live_masks {
+                        let mut tile = TileU32(core::array::from_fn(|i| dst_z[i].to_bits()));
+                        let (sum, dirty) = unsafe {
+                            ds_wave_tile_32(
+                                &mut tile,
+                                sys::VK_FORMAT_D32_SFLOAT,
+                                0,
+                                0,
+                                64,
+                                64,
+                                true,
+                                0,
+                                live_mask,
+                                &src_z,
+                                None,
+                                early_z,
+                                false,
+                                true,
+                                write_depth,
+                                cmp,
+                                false,
+                                &default_face,
+                            )
+                        };
+                        let mut exp_surv = 0u64;
+                        let mut exp_z = dst_z;
+                        let mut exp_min = f32::INFINITY;
+                        let mut exp_max = f32::NEG_INFINITY;
+                        let mut exp_cnt = 0u32;
+                        for i in 0..64 {
+                            if ((live_mask >> i) & 1) == 0 {
+                                continue;
+                            }
+                            let pass = if cmp == sys::VK_COMPARE_OP_NEVER {
+                                false
+                            } else if early_z || cmp == sys::VK_COMPARE_OP_ALWAYS {
+                                true
+                            } else {
+                                depth_compare(cmp, src_z[i], dst_z[i])
+                            };
+                            if pass {
+                                exp_surv |= 1u64 << i;
+                                if write_depth {
+                                    exp_z[i] = src_z[i];
+                                    exp_min = exp_min.min(src_z[i]);
+                                    exp_max = exp_max.max(src_z[i]);
+                                    exp_cnt += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(sum.surviving_mask, exp_surv, "D32F surv cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}");
+                        assert_eq!(dirty, exp_cnt > 0);
+                        assert_eq!(sum.written_depth_count, exp_cnt);
+                        for i in 0..64 {
+                            assert_eq!(tile.0[i], exp_z[i].to_bits());
+                        }
+                        if exp_cnt > 0 {
+                            assert_eq!(sum.written_z_min, exp_min);
+                            assert_eq!(sum.written_z_max, exp_max);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
+        let cmp_ops = [
+            sys::VK_COMPARE_OP_NEVER,
+            sys::VK_COMPARE_OP_LESS,
+            sys::VK_COMPARE_OP_EQUAL,
+            sys::VK_COMPARE_OP_LESS_OR_EQUAL,
+            sys::VK_COMPARE_OP_GREATER,
+            sys::VK_COMPARE_OP_NOT_EQUAL,
+            sys::VK_COMPARE_OP_GREATER_OR_EQUAL,
+            sys::VK_COMPARE_OP_ALWAYS,
+        ];
+        let live_masks = [
+            0u64,
+            u64::MAX,
+            1u64 << 63,
+            0x0000_FFFF_0000_FFFF,
+            0xA5A5_00FF_1234_5678,
+        ];
+        let default_face = StencilFaceState::default();
+
+        // Use exact representable D16/D24 fractions + boundary values (-0.1, 0.0, 1.0, 1.5, NaN)
+        // so round-to-nearest-even matches scalar quantize bit-for-bit.
+        let mut src_z = [0.0f32; 64];
+        let mut init_d16 = [0u16; 64];
+        let mut init_d24s8 = [0u32; 64];
+        for i in 0..64usize {
+            let k16 = ((i * 997) % 65536) as u16;
+            init_d16[i] = k16;
+            let k24 = ((i * 250_007) % 0x0100_0000) as u32;
+            let st = ((i * 17 + 5) & 0xFF) as u32;
+            init_d24s8[i] = (st << 24) | k24;
+            src_z[i] = match i {
+                0 => 0.0,
+                1 => 1.0,
+                2 => -0.25,
+                3 => 1.5,
+                4 => f32::NAN,
+                5 => (k16 as f32) * D16_INV, // exact tie for D16
+                6 => (k24 as f32) * D24_INV, // exact tie for D24
+                _ => (((63 - i) * 1000) as f32) * D16_INV,
+            };
+        }
+
+        // 1. D16_UNORM ds_wave_tile_1x
+        for &cmp in &cmp_ops {
+            for write_depth in [false, true] {
+                for early_z in [false, true] {
+                    for &live_mask in &live_masks {
+                        let mut tile = init_d16;
+                        let (sum, dirty) = unsafe {
+                            ds_wave_tile_1x(
+                                tile.as_mut_ptr() as *mut u8,
+                                sys::VK_FORMAT_D16_UNORM,
+                                0,
+                                0,
+                                64,
+                                64,
+                                true,
+                                0,
+                                live_mask,
+                                &src_z,
+                                None,
+                                early_z,
+                                false,
+                                true,
+                                write_depth,
+                                cmp,
+                                false,
+                                &default_face,
+                            )
+                        };
+                        let mut exp_surv = 0u64;
+                        let mut exp_tile = init_d16;
+                        let mut exp_min = u16::MAX;
+                        let mut exp_max = 0u16;
+                        let mut exp_cnt = 0u32;
+                        for i in 0..64 {
+                            if ((live_mask >> i) & 1) == 0 {
+                                continue;
+                            }
+                            let sq = if src_z[i].is_nan() { 0 } else { quantize_d16(src_z[i]) };
+                            let pass = if cmp == sys::VK_COMPARE_OP_NEVER {
+                                false
+                            } else if early_z || cmp == sys::VK_COMPARE_OP_ALWAYS {
+                                true
+                            } else {
+                                depth_compare(cmp, (sq as f32) * D16_INV, (init_d16[i] as f32) * D16_INV)
+                            };
+                            if pass {
+                                exp_surv |= 1u64 << i;
+                                if write_depth {
+                                    exp_tile[i] = sq;
+                                    exp_min = exp_min.min(sq);
+                                    exp_max = exp_max.max(sq);
+                                    exp_cnt += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(sum.surviving_mask, exp_surv, "D16 surv cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}");
+                        assert_eq!(dirty, exp_cnt > 0);
+                        assert_eq!(sum.written_depth_count, exp_cnt);
+                        assert_eq!(tile, exp_tile, "D16 tile cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}");
+                        if exp_cnt > 0 {
+                            assert_eq!(sum.written_z_min, (exp_min as f32) * D16_INV);
+                            assert_eq!(sum.written_z_max, (exp_max as f32) * D16_INV);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. D24_UNORM_S8_UINT & X8_D24_UNORM_PACK32 ds_wave_tile_32 (stencil byte preserved!)
+        for fmt in [sys::VK_FORMAT_D24_UNORM_S8_UINT, sys::VK_FORMAT_X8_D24_UNORM_PACK32] {
+            for &cmp in &cmp_ops {
+                for write_depth in [false, true] {
+                    for early_z in [false, true] {
+                        for &live_mask in &live_masks {
+                            let mut tile = TileU32(init_d24s8);
+                            let (sum, dirty) = unsafe {
+                                ds_wave_tile_32(
+                                    &mut tile,
+                                    fmt,
+                                    0,
+                                    0,
+                                    64,
+                                    64,
+                                    true,
+                                    0,
+                                    live_mask,
+                                    &src_z,
+                                    None,
+                                    early_z,
+                                    false,
+                                    true,
+                                    write_depth,
+                                    cmp,
+                                    false,
+                                    &default_face,
+                                )
+                            };
+                            let mut exp_surv = 0u64;
+                            let mut exp_tile = init_d24s8;
+                            let mut exp_min = u32::MAX;
+                            let mut exp_max = 0u32;
+                            let mut exp_cnt = 0u32;
+                            for i in 0..64 {
+                                if ((live_mask >> i) & 1) == 0 {
+                                    continue;
+                                }
+                                let sq = if src_z[i].is_nan() {
+                                    0
+                                } else {
+                                    ((src_z[i].clamp(0.0, 1.0) * D24_MAX).round_ties_even() as u32)
+                                        .min(0x00FF_FFFF)
+                                };
+                                let dq = init_d24s8[i] & 0x00FF_FFFF;
+                                let pass = if cmp == sys::VK_COMPARE_OP_NEVER {
+                                    false
+                                } else if early_z || cmp == sys::VK_COMPARE_OP_ALWAYS {
+                                    true
+                                } else {
+                                    depth_compare(cmp, (sq as f32) * D24_INV, (dq as f32) * D24_INV)
+                                };
+                                if pass {
+                                    exp_surv |= 1u64 << i;
+                                    if write_depth {
+                                        exp_tile[i] = if fmt == sys::VK_FORMAT_D24_UNORM_S8_UINT {
+                                            (init_d24s8[i] & 0xFF00_0000) | sq
+                                        } else {
+                                            sq
+                                        };
+                                        exp_min = exp_min.min(sq);
+                                        exp_max = exp_max.max(sq);
+                                        exp_cnt += 1;
+                                    }
+                                }
+                            }
+                            assert_eq!(sum.surviving_mask, exp_surv, "D24 surv fmt={fmt} cmp={cmp} wd={write_depth} ez={early_z}");
+                            assert_eq!(dirty, exp_cnt > 0);
+                            assert_eq!(sum.written_depth_count, exp_cnt);
+                            assert_eq!(tile.0, exp_tile, "D24 tile fmt={fmt} cmp={cmp} wd={write_depth} ez={early_z}");
+                            if exp_cnt > 0 {
+                                assert_eq!(sum.written_z_min, (exp_min as f32) * D24_INV);
+                                assert_eq!(sum.written_z_max, (exp_max as f32) * D24_INV);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. early_z_tile_1x (D16) & early_z_tile_32 (D24S8) vs scalar TriangleSetup::eval_depth_at
+        let mut v0 = vrooom_rast::ClipVertex::default();
+        v0.pos = [-1.0, -1.0, 0.2, 1.0];
+        let mut v1 = vrooom_rast::ClipVertex::default();
+        v1.pos = [1.0, -1.0, 0.8, 1.0];
+        let mut v2 = vrooom_rast::ClipVertex::default();
+        v2.pos = [-1.0, 1.0, 0.5, 1.0];
+        let vp = vrooom_rast::Viewport::new(64, 64);
+        let mut tri = TriangleSetup::default();
+        assert!(tri.build(
+            &v0,
+            &v1,
+            &v2,
+            &vp,
+            vp.pixel_rect(),
+            vrooom_rast::CullMode::None,
+            vrooom_rast::FrontFace::CounterClockwise,
+            0,
+        ));
+        let tile_d24 = TileU32(init_d24s8);
+        for &cmp in &cmp_ops {
+            for &live_mask in &live_masks {
+                let got_d16 = unsafe {
+                    early_z_tile_1x(
+                        init_d16.as_ptr() as *const u8,
+                        sys::VK_FORMAT_D16_UNORM,
+                        cmp,
+                        &tri,
+                        0,
+                        0,
+                        64,
+                        64,
+                        true,
+                        0,
+                        live_mask,
+                    )
+                };
+                let got_d24 = unsafe {
+                    early_z_tile_32(
+                        &tile_d24,
+                        sys::VK_FORMAT_D24_UNORM_S8_UINT,
+                        cmp,
+                        &tri,
+                        0,
+                        0,
+                        64,
+                        64,
+                        true,
+                        0,
+                        live_mask,
+                    )
+                };
+                let mut exp_d16 = 0u64;
+                let mut exp_d24 = 0u64;
+                for lane in 0..64usize {
+                    if ((live_mask >> lane) & 1) == 0 {
+                        continue;
+                    }
+                    let (qx, qy) = Z_ORDER_QUAD_OFFSETS[lane >> 2];
+                    let px = (qx as i32) + ((lane & 1) as i32);
+                    let py = (qy as i32) + (((lane >> 1) & 1) as i32);
+                    let z = tri.eval_depth_at(px as f32 + 0.5, py as f32 + 0.5).clamp(0.0, 1.0);
+                    let q16 = (z * D16_MAX).round_ties_even() as u16;
+                    if depth_compare(cmp, (q16 as f32) * D16_INV, (init_d16[lane] as f32) * D16_INV) {
+                        exp_d16 |= 1u64 << lane;
+                    }
+                    let q24 = ((z * D24_MAX).round_ties_even() as u32).min(0x00FF_FFFF);
+                    if depth_compare(cmp, (q24 as f32) * D24_INV, ((init_d24s8[lane] & 0x00FF_FFFF) as f32) * D24_INV) {
+                        exp_d24 |= 1u64 << lane;
+                    }
+                }
+                assert_eq!(got_d16, exp_d16, "early_z D16 cmp={cmp} mask={live_mask:#x}");
+                assert_eq!(got_d24, exp_d24, "early_z D24 cmp={cmp} mask={live_mask:#x}");
             }
         }
     }

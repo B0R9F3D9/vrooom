@@ -615,8 +615,8 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         return vrooom_sample_wave_fallback;
     }
 
-    // 64 KiB 2D RO texture tile cache wave path (portable ARM64 + x86_64) for uncached external
-    // RGBA8/BGRA8 textures (VM_IO AHB / /dev/dri/renderD128 / dma-buf).
+    // 64 KiB 2D RO texture tile cache wave path (SIMD NEON / AVX2 with scalar fallback) for
+    // uncached external RGBA8/BGRA8 textures (VM_IO AHB / /dev/dri/renderD128 / dma-buf).
     if key.is_uncached_ro {
         if single_mip_noop && key.dim_kind == 0 && key.view_type == 1 {
             let (bgra, srgb) = match key.format {
@@ -626,7 +626,23 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
                 VK_FORMAT_B8G8R8A8_SRGB => (true, true),
                 _ => return vrooom_sample_wave_fallback,
             };
-            return select_wave_cached_rgba8(bgra, srgb, key.mag_filter == VK_FILTER_LINEAR);
+            let addr_mode = if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
+                && key.address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
+            {
+                0u8
+            } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+                && key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+            {
+                1u8
+            } else {
+                2u8
+            };
+            return select_wave_cached_rgba8(
+                bgra,
+                srgb,
+                key.mag_filter == VK_FILTER_LINEAR,
+                addr_mode,
+            );
         }
         return vrooom_sample_wave_fallback;
     }

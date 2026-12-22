@@ -3674,16 +3674,81 @@ pub fn select_wave_cached_rgba8(
     bgra: bool,
     srgb: bool,
     linear: bool,
+    addr_mode: u8,
 ) -> crate::runtime::WaveSampleFn {
-    match (bgra, srgb, linear) {
-        (false, false, false) => vrooom_sample_wave_cached_rgba8::<false, false, false>,
-        (false, false, true) => vrooom_sample_wave_cached_rgba8::<false, false, true>,
-        (true, false, false) => vrooom_sample_wave_cached_rgba8::<true, false, false>,
-        (true, false, true) => vrooom_sample_wave_cached_rgba8::<true, false, true>,
-        (false, true, false) => vrooom_sample_wave_cached_rgba8::<false, true, false>,
-        (false, true, true) => vrooom_sample_wave_cached_rgba8::<false, true, true>,
-        (true, true, false) => vrooom_sample_wave_cached_rgba8::<true, true, false>,
-        (true, true, true) => vrooom_sample_wave_cached_rgba8::<true, true, true>,
+    #[cfg(target_arch = "aarch64")]
+    {
+        use wave_neon::{sample_wave_cached_rgba8, ADDR_CLAMP, ADDR_GENERAL, ADDR_REPEAT};
+        return match (bgra, srgb, linear, addr_mode) {
+            (false, false, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, false, false, ADDR_REPEAT>,
+            (false, false, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, false, false, ADDR_CLAMP>,
+            (false, false, false, _) => sample_wave_cached_rgba8::<false, false, false, ADDR_GENERAL>,
+            (false, false, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, false, true, ADDR_REPEAT>,
+            (false, false, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, false, true, ADDR_CLAMP>,
+            (false, false, true, _) => sample_wave_cached_rgba8::<false, false, true, ADDR_GENERAL>,
+            (true, false, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, false, false, ADDR_REPEAT>,
+            (true, false, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, false, false, ADDR_CLAMP>,
+            (true, false, false, _) => sample_wave_cached_rgba8::<true, false, false, ADDR_GENERAL>,
+            (true, false, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, false, true, ADDR_REPEAT>,
+            (true, false, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, false, true, ADDR_CLAMP>,
+            (true, false, true, _) => sample_wave_cached_rgba8::<true, false, true, ADDR_GENERAL>,
+            (false, true, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, true, false, ADDR_REPEAT>,
+            (false, true, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, true, false, ADDR_CLAMP>,
+            (false, true, false, _) => sample_wave_cached_rgba8::<false, true, false, ADDR_GENERAL>,
+            (false, true, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, true, true, ADDR_REPEAT>,
+            (false, true, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, true, true, ADDR_CLAMP>,
+            (false, true, true, _) => sample_wave_cached_rgba8::<false, true, true, ADDR_GENERAL>,
+            (true, true, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, true, false, ADDR_REPEAT>,
+            (true, true, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, true, false, ADDR_CLAMP>,
+            (true, true, false, _) => sample_wave_cached_rgba8::<true, true, false, ADDR_GENERAL>,
+            (true, true, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, true, true, ADDR_REPEAT>,
+            (true, true, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, true, true, ADDR_CLAMP>,
+            (true, true, true, _) => sample_wave_cached_rgba8::<true, true, true, ADDR_GENERAL>,
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        use wave_avx2::{sample_wave_cached_rgba8, ADDR_CLAMP, ADDR_GENERAL, ADDR_REPEAT};
+        return match (bgra, srgb, linear, addr_mode) {
+            (false, false, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, false, false, ADDR_REPEAT>,
+            (false, false, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, false, false, ADDR_CLAMP>,
+            (false, false, false, _) => sample_wave_cached_rgba8::<false, false, false, ADDR_GENERAL>,
+            (false, false, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, false, true, ADDR_REPEAT>,
+            (false, false, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, false, true, ADDR_CLAMP>,
+            (false, false, true, _) => sample_wave_cached_rgba8::<false, false, true, ADDR_GENERAL>,
+            (true, false, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, false, false, ADDR_REPEAT>,
+            (true, false, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, false, false, ADDR_CLAMP>,
+            (true, false, false, _) => sample_wave_cached_rgba8::<true, false, false, ADDR_GENERAL>,
+            (true, false, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, false, true, ADDR_REPEAT>,
+            (true, false, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, false, true, ADDR_CLAMP>,
+            (true, false, true, _) => sample_wave_cached_rgba8::<true, false, true, ADDR_GENERAL>,
+            (false, true, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, true, false, ADDR_REPEAT>,
+            (false, true, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, true, false, ADDR_CLAMP>,
+            (false, true, false, _) => sample_wave_cached_rgba8::<false, true, false, ADDR_GENERAL>,
+            (false, true, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<false, true, true, ADDR_REPEAT>,
+            (false, true, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<false, true, true, ADDR_CLAMP>,
+            (false, true, true, _) => sample_wave_cached_rgba8::<false, true, true, ADDR_GENERAL>,
+            (true, true, false, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, true, false, ADDR_REPEAT>,
+            (true, true, false, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, true, false, ADDR_CLAMP>,
+            (true, true, false, _) => sample_wave_cached_rgba8::<true, true, false, ADDR_GENERAL>,
+            (true, true, true, ADDR_REPEAT) => sample_wave_cached_rgba8::<true, true, true, ADDR_REPEAT>,
+            (true, true, true, ADDR_CLAMP) => sample_wave_cached_rgba8::<true, true, true, ADDR_CLAMP>,
+            (true, true, true, _) => sample_wave_cached_rgba8::<true, true, true, ADDR_GENERAL>,
+        };
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = addr_mode;
+        match (bgra, srgb, linear) {
+            (false, false, false) => vrooom_sample_wave_cached_rgba8::<false, false, false>,
+            (false, false, true) => vrooom_sample_wave_cached_rgba8::<false, false, true>,
+            (true, false, false) => vrooom_sample_wave_cached_rgba8::<true, false, false>,
+            (true, false, true) => vrooom_sample_wave_cached_rgba8::<true, false, true>,
+            (false, true, false) => vrooom_sample_wave_cached_rgba8::<false, true, false>,
+            (false, true, true) => vrooom_sample_wave_cached_rgba8::<false, true, true>,
+            (true, true, false) => vrooom_sample_wave_cached_rgba8::<true, true, false>,
+            (true, true, true) => vrooom_sample_wave_cached_rgba8::<true, true, true>,
+        }
     }
 }
 
@@ -6311,6 +6376,509 @@ mod wave_avx2 {
         sample_wave_2d_fmt_inner::<F>(req);
     }
 
+    #[inline(always)]
+    unsafe fn store_soa_pair(
+        pair_bits: u16,
+        base: usize,
+        out_r: *mut f32,
+        out_g: *mut f32,
+        out_b: *mut f32,
+        out_a: *mut f32,
+        rv: __m256,
+        gv: __m256,
+        bv: __m256,
+        av: __m256,
+    ) {
+        if pair_bits == 0b11 {
+            _mm256_storeu_ps(out_r.add(base), rv);
+            _mm256_storeu_ps(out_g.add(base), gv);
+            _mm256_storeu_ps(out_b.add(base), bv);
+            _mm256_storeu_ps(out_a.add(base), av);
+        } else if (pair_bits & 1) != 0 {
+            _mm_storeu_ps(out_r.add(base), _mm256_castps256_ps128(rv));
+            _mm_storeu_ps(out_g.add(base), _mm256_castps256_ps128(gv));
+            _mm_storeu_ps(out_b.add(base), _mm256_castps256_ps128(bv));
+            _mm_storeu_ps(out_a.add(base), _mm256_castps256_ps128(av));
+        } else {
+            _mm_storeu_ps(out_r.add(base + 4), _mm256_extractf128_ps::<1>(rv));
+            _mm_storeu_ps(out_g.add(base + 4), _mm256_extractf128_ps::<1>(gv));
+            _mm_storeu_ps(out_b.add(base + 4), _mm256_extractf128_ps::<1>(bv));
+            _mm_storeu_ps(out_a.add(base + 4), _mm256_extractf128_ps::<1>(av));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn decode_and_store_nearest_pair<const BGRA: bool, const SRGB: bool>(
+        pair_bits: u16,
+        base: usize,
+        pv: __m256i,
+        out_r: *mut f32,
+        out_g: *mut f32,
+        out_b: *mut f32,
+        out_a: *mut f32,
+    ) {
+        let inv255 = _mm256_set1_ps(1.0 / 255.0);
+        if SRGB {
+            let rv = srgb_r::<BGRA>(pv);
+            let gv = srgb_ch8::<8>(pv);
+            let bv = srgb_b::<BGRA>(pv);
+            let av = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(pv)), inv255);
+            store_soa_pair(pair_bits, base, out_r, out_g, out_b, out_a, rv, gv, bv, av);
+        } else if pair_bits == 0b11 {
+            store_u8_8_to_soa::<BGRA>(
+                pv,
+                out_r.add(base),
+                out_g.add(base),
+                out_b.add(base),
+                out_a.add(base),
+            );
+        } else {
+            let ff = _mm256_set1_epi32(0xFF);
+            let c0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(pv, ff)), inv255);
+            let c1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<8>(pv), ff)), inv255);
+            let c2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<16>(pv), ff)), inv255);
+            let c3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(pv)), inv255);
+            let (rv, bv) = if BGRA { (c2, c0) } else { (c0, c2) };
+            store_soa_pair(pair_bits, base, out_r, out_g, out_b, out_a, rv, c1, bv, c3);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn filter_and_store_bilinear_pair<const BGRA: bool, const SRGB: bool>(
+        pair_bits: u16,
+        base: usize,
+        p00: __m256i,
+        p10: __m256i,
+        p01: __m256i,
+        p11: __m256i,
+        fx: __m256,
+        fy: __m256,
+        out_r: *mut f32,
+        out_g: *mut f32,
+        out_b: *mut f32,
+        out_a: *mut f32,
+    ) {
+        if !SRGB {
+            let shuf = deinterleave_mask::<BGRA>();
+            let s00 = _mm256_shuffle_epi8(p00, shuf);
+            let s10 = _mm256_shuffle_epi8(p10, shuf);
+            let s01 = _mm256_shuffle_epi8(p01, shuf);
+            let s11 = _mm256_shuffle_epi8(p11, shuf);
+            let scale_65535 = _mm256_set1_ps(65535.0);
+            let all_ff = _mm256_set1_epi16(-1);
+            let (fxw, ifxw) = weights_f32x8_to_u16_dup(fx, scale_65535, all_ff);
+            let (fyw, ifyw) = weights_f32x8_to_u16_dup(fy, scale_65535, all_ff);
+            let rg_top = lerp_u16_fx16(_mm256_unpacklo_epi8(s00, s00), _mm256_unpacklo_epi8(s10, s10), fxw, ifxw);
+            let rg_bot = lerp_u16_fx16(_mm256_unpacklo_epi8(s01, s01), _mm256_unpacklo_epi8(s11, s11), fxw, ifxw);
+            let ba_top = lerp_u16_fx16(_mm256_unpackhi_epi8(s00, s00), _mm256_unpackhi_epi8(s10, s10), fxw, ifxw);
+            let ba_bot = lerp_u16_fx16(_mm256_unpackhi_epi8(s01, s01), _mm256_unpackhi_epi8(s11, s11), fxw, ifxw);
+            let rg = lerp_u16_fx16(rg_top, rg_bot, fyw, ifyw);
+            let ba = lerp_u16_fx16(ba_top, ba_bot, fyw, ifyw);
+            if pair_bits == 0b11 {
+                store_fx16_8_to_soa(
+                    rg,
+                    ba,
+                    out_r.add(base),
+                    out_g.add(base),
+                    out_b.add(base),
+                    out_a.add(base),
+                );
+            } else {
+                let rg_p = _mm256_permute4x64_epi64::<0b11_01_10_00>(rg);
+                let ba_p = _mm256_permute4x64_epi64::<0b11_01_10_00>(ba);
+                let inv = _mm256_set1_ps(1.0 / 65535.0);
+                let rv = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(rg_p))), inv);
+                let gv = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(rg_p))), inv);
+                let bv = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(ba_p))), inv);
+                let av = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(ba_p))), inv);
+                store_soa_pair(pair_bits, base, out_r, out_g, out_b, out_a, rv, gv, bv, av);
+            }
+        } else {
+            let one = _mm256_set1_ps(1.0);
+            let inv255 = _mm256_set1_ps(1.0 / 255.0);
+            let ifx = _mm256_sub_ps(one, fx);
+            let ify = _mm256_sub_ps(one, fy);
+            let w00 = _mm256_mul_ps(ifx, ify);
+            let w10 = _mm256_mul_ps(fx, ify);
+            let w01 = _mm256_mul_ps(ifx, fy);
+            let w11 = _mm256_mul_ps(fx, fy);
+            let rv = _mm256_fmadd_ps(
+                srgb_r::<BGRA>(p00),
+                w00,
+                _mm256_fmadd_ps(
+                    srgb_r::<BGRA>(p10),
+                    w10,
+                    _mm256_fmadd_ps(srgb_r::<BGRA>(p01), w01, _mm256_mul_ps(srgb_r::<BGRA>(p11), w11)),
+                ),
+            );
+            let gv = _mm256_fmadd_ps(
+                srgb_ch8::<8>(p00),
+                w00,
+                _mm256_fmadd_ps(
+                    srgb_ch8::<8>(p10),
+                    w10,
+                    _mm256_fmadd_ps(srgb_ch8::<8>(p01), w01, _mm256_mul_ps(srgb_ch8::<8>(p11), w11)),
+                ),
+            );
+            let bv = _mm256_fmadd_ps(
+                srgb_b::<BGRA>(p00),
+                w00,
+                _mm256_fmadd_ps(
+                    srgb_b::<BGRA>(p10),
+                    w10,
+                    _mm256_fmadd_ps(srgb_b::<BGRA>(p01), w01, _mm256_mul_ps(srgb_b::<BGRA>(p11), w11)),
+                ),
+            );
+            let av = _mm256_mul_ps(
+                _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(p00)),
+                    w00,
+                    _mm256_fmadd_ps(
+                        _mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(p10)),
+                        w10,
+                        _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(p01)),
+                            w01,
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<24>(p11)), w11),
+                        ),
+                    ),
+                ),
+                inv255,
+            );
+            store_soa_pair(pair_bits, base, out_r, out_g, out_b, out_a, rv, gv, bv, av);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn hmin_hmax_epu32(min_v: __m256i, max_v: __m256i) -> (u32, u32) {
+        let mut mn = [0u32; 8];
+        let mut mx = [0u32; 8];
+        _mm256_storeu_si256(mn.as_mut_ptr() as *mut __m256i, min_v);
+        _mm256_storeu_si256(mx.as_mut_ptr() as *mut __m256i, max_v);
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        for i in 0..8 {
+            lo = lo.min(mn[i]);
+            hi = hi.max(mx[i]);
+        }
+        (lo, hi)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn sample_wave_cached_rgba8_inner<
+        const BGRA: bool,
+        const SRGB: bool,
+        const LINEAR: bool,
+        const ADDR: u8,
+        const POW2: bool,
+    >(
+        r: &mut TexWaveRequest,
+        base_ptr: *const u8,
+        mw: i32,
+        mh: i32,
+        stride: usize,
+        au: u32,
+        av: u32,
+        n_lanes: usize,
+        qmask: u16,
+    ) {
+        let pool = SharedCachePool::global();
+        let zero_i = _mm256_setzero_si256();
+        let one_i = _mm256_set1_epi32(1);
+        let max_w_i = _mm256_set1_epi32(mw - 1);
+        let max_h_i = _mm256_set1_epi32(mh - 1);
+        let mw_v = _mm256_set1_ps(mw as f32);
+        let mh_v = _mm256_set1_ps(mh as f32);
+        let out_r = r.data[0].as_mut_ptr();
+        let out_g = r.data[1].as_mut_ptr();
+        let out_b = r.data[2].as_mut_ptr();
+        let out_a = r.data[3].as_mut_ptr();
+
+        if !LINEAR {
+            let mut xs = [0i32; 64];
+            let mut ys = [0i32; 64];
+            let mut min_tx_v = _mm256_set1_epi32(-1);
+            let mut max_tx_v = _mm256_setzero_si256();
+            let mut min_ty_v = _mm256_set1_epi32(-1);
+            let mut max_ty_v = _mm256_setzero_si256();
+            let mut base = 0usize;
+            let mut rem_mask = qmask;
+            while base < n_lanes {
+                let pair_bits = rem_mask & 0b11;
+                rem_mask >>= 2;
+                if pair_bits != 0 {
+                    let (uv, vv) = load_uv_pair(out_r, out_g, base, pair_bits);
+                    let ix = wrap_vec8::<ADDR, POW2>(
+                        _mm256_cvttps_epi32(_mm256_floor_ps(_mm256_mul_ps(uv, mw_v))),
+                        mw,
+                        au,
+                        zero_i,
+                        max_w_i,
+                    );
+                    let iy = wrap_vec8::<ADDR, POW2>(
+                        _mm256_cvttps_epi32(_mm256_floor_ps(_mm256_mul_ps(vv, mh_v))),
+                        mh,
+                        av,
+                        zero_i,
+                        max_h_i,
+                    );
+                    _mm256_storeu_si256(xs.as_mut_ptr().add(base) as *mut __m256i, ix);
+                    _mm256_storeu_si256(ys.as_mut_ptr().add(base) as *mut __m256i, iy);
+                    let tx = _mm256_srli_epi32::<7>(ix);
+                    let ty = _mm256_srli_epi32::<7>(iy);
+                    min_tx_v = _mm256_min_epu32(min_tx_v, tx);
+                    max_tx_v = _mm256_max_epu32(max_tx_v, tx);
+                    min_ty_v = _mm256_min_epu32(min_ty_v, ty);
+                    max_ty_v = _mm256_max_epu32(max_ty_v, ty);
+                }
+                base += 8;
+            }
+            let (min_tx, max_tx) = hmin_hmax_epu32(min_tx_v, max_tx_v);
+            let (min_ty, max_ty) = hmin_hmax_epu32(min_ty_v, max_ty_v);
+            if min_tx == max_tx && min_ty == max_ty {
+                if let Some(pin) =
+                    pool.lookup_or_fill_tile(base_ptr, mw as u32, mh as u32, stride, 4, min_tx, min_ty)
+                {
+                    let p = pin.ptr as *const i32;
+                    let m127 = _mm256_set1_epi32(127);
+                    let mut base = 0usize;
+                    let mut rem_mask = qmask;
+                    while base < n_lanes {
+                        let pair_bits = rem_mask & 0b11;
+                        rem_mask >>= 2;
+                        if pair_bits != 0 {
+                            let lx = _mm256_and_si256(
+                                _mm256_loadu_si256(xs.as_ptr().add(base) as *const __m256i),
+                                m127,
+                            );
+                            let ly = _mm256_and_si256(
+                                _mm256_loadu_si256(ys.as_ptr().add(base) as *const __m256i),
+                                m127,
+                            );
+                            let off = _mm256_or_si256(_mm256_slli_epi32::<7>(ly), lx);
+                            let pv = _mm256_i32gather_epi32::<4>(p, off);
+                            decode_and_store_nearest_pair::<BGRA, SRGB>(
+                                pair_bits, base, pv, out_r, out_g, out_b, out_a,
+                            );
+                        }
+                        base += 8;
+                    }
+                    return;
+                }
+            }
+            let mut cur_pin: Option<TexTilePin<'_>> = None;
+            let mut base = 0usize;
+            let mut rem_mask = qmask;
+            while base < n_lanes {
+                let pair_bits = rem_mask & 0b11;
+                rem_mask >>= 2;
+                if pair_bits != 0 {
+                    let mut raw = [0u32; 8];
+                    for l in 0..8 {
+                        if ((l < 4) && (pair_bits & 1) != 0) || ((l >= 4) && (pair_bits & 2) != 0) {
+                            raw[l] = fetch_u32_rolling_tile(
+                                pool,
+                                &mut cur_pin,
+                                base_ptr,
+                                mw as u32,
+                                mh as u32,
+                                stride,
+                                xs[base + l],
+                                ys[base + l],
+                            );
+                        }
+                    }
+                    let pv = _mm256_loadu_si256(raw.as_ptr() as *const __m256i);
+                    decode_and_store_nearest_pair::<BGRA, SRGB>(
+                        pair_bits, base, pv, out_r, out_g, out_b, out_a,
+                    );
+                }
+                base += 8;
+            }
+            return;
+        }
+
+        // LINEAR (bilinear) 8-wide AVX2+FMA 64 KiB tile-cached path.
+        let mut x0s = [0i32; 64];
+        let mut x1s = [0i32; 64];
+        let mut y0s = [0i32; 64];
+        let mut y1s = [0i32; 64];
+        let mut fxs = [0.0f32; 64];
+        let mut fys = [0.0f32; 64];
+        let half = _mm256_set1_ps(0.5);
+        let mut min_tx_v = _mm256_set1_epi32(-1);
+        let mut max_tx_v = _mm256_setzero_si256();
+        let mut min_ty_v = _mm256_set1_epi32(-1);
+        let mut max_ty_v = _mm256_setzero_si256();
+        let mut base = 0usize;
+        let mut rem_mask = qmask;
+        while base < n_lanes {
+            let pair_bits = rem_mask & 0b11;
+            rem_mask >>= 2;
+            if pair_bits != 0 {
+                let (uv, vv) = load_uv_pair(out_r, out_g, base, pair_bits);
+                let su = _mm256_sub_ps(_mm256_mul_ps(uv, mw_v), half);
+                let sv = _mm256_sub_ps(_mm256_mul_ps(vv, mh_v), half);
+                let flu = _mm256_floor_ps(su);
+                let flv = _mm256_floor_ps(sv);
+                _mm256_storeu_ps(fxs.as_mut_ptr().add(base), _mm256_sub_ps(su, flu));
+                _mm256_storeu_ps(fys.as_mut_ptr().add(base), _mm256_sub_ps(sv, flv));
+                let x0_raw = _mm256_cvttps_epi32(flu);
+                let y0_raw = _mm256_cvttps_epi32(flv);
+                let x0_v = wrap_vec8::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
+                let x1_v = wrap_vec8::<ADDR, POW2>(_mm256_add_epi32(x0_raw, one_i), mw, au, zero_i, max_w_i);
+                let y0_v = wrap_vec8::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
+                let y1_v = wrap_vec8::<ADDR, POW2>(_mm256_add_epi32(y0_raw, one_i), mh, av, zero_i, max_h_i);
+                _mm256_storeu_si256(x0s.as_mut_ptr().add(base) as *mut __m256i, x0_v);
+                _mm256_storeu_si256(x1s.as_mut_ptr().add(base) as *mut __m256i, x1_v);
+                _mm256_storeu_si256(y0s.as_mut_ptr().add(base) as *mut __m256i, y0_v);
+                _mm256_storeu_si256(y1s.as_mut_ptr().add(base) as *mut __m256i, y1_v);
+                let tx0 = _mm256_srli_epi32::<7>(x0_v);
+                let tx1 = _mm256_srli_epi32::<7>(x1_v);
+                let ty0 = _mm256_srli_epi32::<7>(y0_v);
+                let ty1 = _mm256_srli_epi32::<7>(y1_v);
+                min_tx_v = _mm256_min_epu32(min_tx_v, _mm256_min_epu32(tx0, tx1));
+                max_tx_v = _mm256_max_epu32(max_tx_v, _mm256_max_epu32(tx0, tx1));
+                min_ty_v = _mm256_min_epu32(min_ty_v, _mm256_min_epu32(ty0, ty1));
+                max_ty_v = _mm256_max_epu32(max_ty_v, _mm256_max_epu32(ty0, ty1));
+            }
+            base += 8;
+        }
+        let (min_tx, max_tx) = hmin_hmax_epu32(min_tx_v, max_tx_v);
+        let (min_ty, max_ty) = hmin_hmax_epu32(min_ty_v, max_ty_v);
+        if min_tx == max_tx && min_ty == max_ty {
+            if let Some(pin) =
+                pool.lookup_or_fill_tile(base_ptr, mw as u32, mh as u32, stride, 4, min_tx, min_ty)
+            {
+                let p = pin.ptr as *const i32;
+                let m127 = _mm256_set1_epi32(127);
+                let mut base = 0usize;
+                let mut rem_mask = qmask;
+                while base < n_lanes {
+                    let pair_bits = rem_mask & 0b11;
+                    rem_mask >>= 2;
+                    if pair_bits != 0 {
+                        let lx0 = _mm256_and_si256(_mm256_loadu_si256(x0s.as_ptr().add(base) as *const __m256i), m127);
+                        let lx1 = _mm256_and_si256(_mm256_loadu_si256(x1s.as_ptr().add(base) as *const __m256i), m127);
+                        let ly0 = _mm256_slli_epi32::<7>(_mm256_and_si256(
+                            _mm256_loadu_si256(y0s.as_ptr().add(base) as *const __m256i),
+                            m127,
+                        ));
+                        let ly1 = _mm256_slli_epi32::<7>(_mm256_and_si256(
+                            _mm256_loadu_si256(y1s.as_ptr().add(base) as *const __m256i),
+                            m127,
+                        ));
+                        let p00 = _mm256_i32gather_epi32::<4>(p, _mm256_or_si256(ly0, lx0));
+                        let p10 = _mm256_i32gather_epi32::<4>(p, _mm256_or_si256(ly0, lx1));
+                        let p01 = _mm256_i32gather_epi32::<4>(p, _mm256_or_si256(ly1, lx0));
+                        let p11 = _mm256_i32gather_epi32::<4>(p, _mm256_or_si256(ly1, lx1));
+                        let fx = _mm256_loadu_ps(fxs.as_ptr().add(base));
+                        let fy = _mm256_loadu_ps(fys.as_ptr().add(base));
+                        filter_and_store_bilinear_pair::<BGRA, SRGB>(
+                            pair_bits, base, p00, p10, p01, p11, fx, fy, out_r, out_g, out_b, out_a,
+                        );
+                    }
+                    base += 8;
+                }
+                return;
+            }
+        }
+
+        let mut cur_pin: Option<TexTilePin<'_>> = None;
+        let mut base = 0usize;
+        let mut rem_mask = qmask;
+        while base < n_lanes {
+            let pair_bits = rem_mask & 0b11;
+            rem_mask >>= 2;
+            if pair_bits != 0 {
+                let mut r00 = [0u32; 8];
+                let mut r10 = [0u32; 8];
+                let mut r01 = [0u32; 8];
+                let mut r11 = [0u32; 8];
+                for l in 0..8 {
+                    if ((l < 4) && (pair_bits & 1) != 0) || ((l >= 4) && (pair_bits & 2) != 0) {
+                        let i = base + l;
+                        r00[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x0s[i], y0s[i]);
+                        r10[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x1s[i], y0s[i]);
+                        r01[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x0s[i], y1s[i]);
+                        r11[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x1s[i], y1s[i]);
+                    }
+                }
+                let p00 = _mm256_loadu_si256(r00.as_ptr() as *const __m256i);
+                let p10 = _mm256_loadu_si256(r10.as_ptr() as *const __m256i);
+                let p01 = _mm256_loadu_si256(r01.as_ptr() as *const __m256i);
+                let p11 = _mm256_loadu_si256(r11.as_ptr() as *const __m256i);
+                let fx = _mm256_loadu_ps(fxs.as_ptr().add(base));
+                let fy = _mm256_loadu_ps(fys.as_ptr().add(base));
+                filter_and_store_bilinear_pair::<BGRA, SRGB>(
+                    pair_bits, base, p00, p10, p01, p11, fx, fy, out_r, out_g, out_b, out_a,
+                );
+            }
+            base += 8;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe extern "C" fn sample_wave_cached_rgba8<
+        const BGRA: bool,
+        const SRGB: bool,
+        const LINEAR: bool,
+        const ADDR: u8,
+    >(
+        req: *mut TexWaveRequest,
+    ) {
+        let r = &mut *req;
+        if r.img.is_null() || r.samp.is_null() {
+            fill_wave_default(req);
+            return;
+        }
+        let img = &*r.img;
+        let samp = &*r.samp;
+        let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
+        let mw = mip_dim(img.width, abs_mip) as i32;
+        let mh = mip_dim(img.height, abs_mip) as i32;
+        let stride = img.mip_strides[abs_mip as usize] as usize;
+        let base_off = (img.base_layer as u64)
+            .saturating_mul(img.layer_stride)
+            .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+        let min_bytes = ((mh as usize).saturating_sub(1))
+            .saturating_mul(stride)
+            .saturating_add((mw as usize).saturating_mul(4));
+        if img.ptr.is_null()
+            || mw <= 0
+            || mh <= 0
+            || stride < (mw as usize) * 4
+            || (base_off as u64).saturating_add(min_bytes as u64) > img.size
+        {
+            fill_wave_default(req);
+            return;
+        }
+        let n_lanes = ((r.lane_count as usize).min(64)) & !3;
+        let n_quads = n_lanes >> 2;
+        let valid_qmask = if n_quads >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << n_quads) - 1
+        };
+        let qmask = r.active_quad_mask & valid_qmask;
+        if qmask == 0 || n_lanes == 0 {
+            return;
+        }
+        let base_ptr = img.ptr.add(base_off) as *const u8;
+        let au = samp.address_u;
+        let av = samp.address_v;
+        if ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0 {
+            sample_wave_cached_rgba8_inner::<BGRA, SRGB, LINEAR, ADDR_REPEAT, true>(
+                r, base_ptr, mw, mh, stride, au, av, n_lanes, qmask,
+            );
+        } else {
+            sample_wave_cached_rgba8_inner::<BGRA, SRGB, LINEAR, ADDR, false>(
+                r, base_ptr, mw, mh, stride, au, av, n_lanes, qmask,
+            );
+        }
+        crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
+    }
+
     pub fn select_generic_fmt(fmt: u32, is_stencil: bool) -> Option<crate::runtime::WaveSampleFn> {
         match fmt {
             VK_FORMAT_R8G8_UNORM => Some(sample_wave_2d_fmt::<FmtR8G8Unorm>),
@@ -6660,23 +7228,20 @@ mod wave_neon {
         }
     }
 
-    /// Exact unsigned 0.16 fixed-point `round(d * w / 65535)` with zero downward bias
-    /// (`65535 * k / 65535 == k` for all `k in 0..=65535`).
-    #[inline(always)]
-    unsafe fn mul_u16_div65535(d: uint16x8_t, w: uint16x8_t) -> uint16x8_t {
-        let p_lo = vmull_u16(vget_low_u16(d), vget_low_u16(w));
-        let p_hi = vmull_high_u16(d, w);
-        let r_lo = vrshrn_n_u32::<16>(vsraq_n_u32::<16>(p_lo, p_lo));
-        vrshrn_high_n_u32::<16>(r_lo, vsraq_n_u32::<16>(p_hi, p_hi))
-    }
-
+    /// Exact unsigned 0.16 fixed-point `round((a * (65535 - w) + b * w) / 65535)` with zero
+    /// downward bias (`lerp(k, k, w) == k`, `lerp(a, b, 0) == a`, `lerp(a, b, 65535) == b` for
+    /// all `a, b, w in 0..=65535`). Max intermediate `65535 * 65535 + 65534 = 0xFFFE_FFFF < u32::MAX`.
     #[inline(always)]
     unsafe fn lerp_u16_fx16(a: uint16x8_t, b: uint16x8_t, w: uint16x8_t) -> uint16x8_t {
-        let diff_pos = vqsubq_u16(b, a);
-        let diff_neg = vqsubq_u16(a, b);
-        let step_pos = mul_u16_div65535(diff_pos, w);
-        let step_neg = mul_u16_div65535(diff_neg, w);
-        vqaddq_u16(vqsubq_u16(a, step_neg), step_pos)
+        let iw = vmvnq_u16(w);
+        let p_lo = vmlal_u16(
+            vmull_u16(vget_low_u16(a), vget_low_u16(iw)),
+            vget_low_u16(b),
+            vget_low_u16(w),
+        );
+        let p_hi = vmlal_high_u16(vmull_high_u16(a, iw), b, w);
+        let r_lo = vrshrn_n_u32::<16>(vsraq_n_u32::<16>(p_lo, p_lo));
+        vrshrn_high_n_u32::<16>(r_lo, vsraq_n_u32::<16>(p_hi, p_hi))
     }
 
     #[inline(always)]
@@ -6758,21 +7323,21 @@ mod wave_neon {
             <= i32::MAX as u64;
         let adj = vceqq_s32(vaddq_s32(x0_v, vdupq_n_s32(1)), x1_v);
         if vminvq_u32(adj) == u32::MAX {
-            let mut q0 = [0u64; 4];
-            let mut q1 = [0u64; 4];
-            if fits_i32 {
+            let (q00, q01, q02, q03, q10, q11, q12, q13) = if fits_i32 {
                 let stride_v = vdupq_n_s32(stride as i32);
                 let xo_v = vshlq_n_s32::<2>(x0_v);
-                let off0_v = vmlaq_s32(xo_v, y0_v, stride_v);
-                let off1_v = vmlaq_s32(xo_v, y1_v, stride_v);
-                let mut off0 = [0u32; 4];
-                let mut off1 = [0u32; 4];
-                vst1q_u32(off0.as_mut_ptr(), vreinterpretq_u32_s32(off0_v));
-                vst1q_u32(off1.as_mut_ptr(), vreinterpretq_u32_s32(off1_v));
-                for l in 0..4 {
-                    q0[l] = core::ptr::read_unaligned(base_ptr.add(off0[l] as usize) as *const u64);
-                    q1[l] = core::ptr::read_unaligned(base_ptr.add(off1[l] as usize) as *const u64);
-                }
+                let o0 = vreinterpretq_u32_s32(vmlaq_s32(xo_v, y0_v, stride_v));
+                let o1 = vreinterpretq_u32_s32(vmlaq_s32(xo_v, y1_v, stride_v));
+                (
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<0>(o0) as usize) as *const u64),
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<1>(o0) as usize) as *const u64),
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<2>(o0) as usize) as *const u64),
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<3>(o0) as usize) as *const u64),
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<0>(o1) as usize) as *const u64),
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<1>(o1) as usize) as *const u64),
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<2>(o1) as usize) as *const u64),
+                    core::ptr::read_unaligned(base_ptr.add(vgetq_lane_u32::<3>(o1) as usize) as *const u64),
+                )
             } else {
                 let mut x0 = [0i32; 4];
                 let mut y0 = [0i32; 4];
@@ -6780,6 +7345,8 @@ mod wave_neon {
                 vst1q_s32(x0.as_mut_ptr(), x0_v);
                 vst1q_s32(y0.as_mut_ptr(), y0_v);
                 vst1q_s32(y1.as_mut_ptr(), y1_v);
+                let mut q0 = [0u64; 4];
+                let mut q1 = [0u64; 4];
                 for l in 0..4 {
                     let xo = (x0[l] as usize) * 4;
                     q0[l] = core::ptr::read_unaligned(
@@ -6789,11 +7356,12 @@ mod wave_neon {
                         base_ptr.add((y1[l] as usize) * stride + xo) as *const u64,
                     );
                 }
-            }
-            let a0 = vreinterpretq_u32_u64(vld1q_u64(q0.as_ptr()));
-            let b0 = vreinterpretq_u32_u64(vld1q_u64(q0.as_ptr().add(2)));
-            let a1 = vreinterpretq_u32_u64(vld1q_u64(q1.as_ptr()));
-            let b1 = vreinterpretq_u32_u64(vld1q_u64(q1.as_ptr().add(2)));
+                (q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3])
+            };
+            let a0 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q00), vcreate_u64(q01)));
+            let b0 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q02), vcreate_u64(q03)));
+            let a1 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q10), vcreate_u64(q11)));
+            let b1 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q12), vcreate_u64(q13)));
             return (
                 vuzp1q_u32(a0, b0),
                 vuzp2q_u32(a0, b0),
@@ -8769,6 +9337,522 @@ mod wave_neon {
         }
 
         sample_wave_fallback_nonuniform(req);
+    }
+
+    #[inline(always)]
+    unsafe fn decode_and_store_nearest_4<const BGRA: bool, const SRGB: bool>(
+        pv: uint32x4_t,
+        out_r: *mut f32,
+        out_g: *mut f32,
+        out_b: *mut f32,
+        out_a: *mut f32,
+    ) {
+        if SRGB {
+            const INV255: f32 = 1.0 / 255.0;
+            vst1q_f32(out_r, srgb_r::<BGRA>(pv));
+            vst1q_f32(out_g, srgb_ch4::<1>(pv));
+            vst1q_f32(out_b, srgb_b::<BGRA>(pv));
+            vst1q_f32(
+                out_a,
+                vmulq_n_f32(vcvtq_f32_u32(vshrq_n_u32::<24>(pv)), INV255),
+            );
+        } else {
+            store_u8_4_to_soa::<BGRA>(pv, out_r, out_g, out_b, out_a);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn filter_and_store_bilinear_4<const BGRA: bool, const SRGB: bool>(
+        p00: uint32x4_t,
+        p10: uint32x4_t,
+        p01: uint32x4_t,
+        p11: uint32x4_t,
+        fx: float32x4_t,
+        fy: float32x4_t,
+        out_r: *mut f32,
+        out_g: *mut f32,
+        out_b: *mut f32,
+        out_a: *mut f32,
+    ) {
+        if !SRGB {
+            let shuf = deinterleave_mask::<BGRA>();
+            let s00 = vqtbl1q_u8(vreinterpretq_u8_u32(p00), shuf);
+            let s10 = vqtbl1q_u8(vreinterpretq_u8_u32(p10), shuf);
+            let s01 = vqtbl1q_u8(vreinterpretq_u8_u32(p01), shuf);
+            let s11 = vqtbl1q_u8(vreinterpretq_u8_u32(p11), shuf);
+            let fxw = weights_f32x4_to_u16_dup(fx);
+            let fyw = weights_f32x4_to_u16_dup(fy);
+            let rg_top = lerp_u16_fx16(
+                vreinterpretq_u16_u8(vzip1q_u8(s00, s00)),
+                vreinterpretq_u16_u8(vzip1q_u8(s10, s10)),
+                fxw,
+            );
+            let rg_bot = lerp_u16_fx16(
+                vreinterpretq_u16_u8(vzip1q_u8(s01, s01)),
+                vreinterpretq_u16_u8(vzip1q_u8(s11, s11)),
+                fxw,
+            );
+            let ba_top = lerp_u16_fx16(
+                vreinterpretq_u16_u8(vzip2q_u8(s00, s00)),
+                vreinterpretq_u16_u8(vzip2q_u8(s10, s10)),
+                fxw,
+            );
+            let ba_bot = lerp_u16_fx16(
+                vreinterpretq_u16_u8(vzip2q_u8(s01, s01)),
+                vreinterpretq_u16_u8(vzip2q_u8(s11, s11)),
+                fxw,
+            );
+            let rg = lerp_u16_fx16(rg_top, rg_bot, fyw);
+            let ba = lerp_u16_fx16(ba_top, ba_bot, fyw);
+            store_fx16_4_to_soa(rg, ba, out_r, out_g, out_b, out_a);
+        } else {
+            const INV255: f32 = 1.0 / 255.0;
+            let one = vdupq_n_f32(1.0);
+            let ifx = vsubq_f32(one, fx);
+            let ify = vsubq_f32(one, fy);
+            let w00 = vmulq_f32(ifx, ify);
+            let w10 = vmulq_f32(fx, ify);
+            let w01 = vmulq_f32(ifx, fy);
+            let w11 = vmulq_f32(fx, fy);
+            let r = vfmaq_f32(
+                vfmaq_f32(
+                    vfmaq_f32(vmulq_f32(srgb_r::<BGRA>(p11), w11), srgb_r::<BGRA>(p01), w01),
+                    srgb_r::<BGRA>(p10),
+                    w10,
+                ),
+                srgb_r::<BGRA>(p00),
+                w00,
+            );
+            let g = vfmaq_f32(
+                vfmaq_f32(
+                    vfmaq_f32(vmulq_f32(srgb_ch4::<1>(p11), w11), srgb_ch4::<1>(p01), w01),
+                    srgb_ch4::<1>(p10),
+                    w10,
+                ),
+                srgb_ch4::<1>(p00),
+                w00,
+            );
+            let b = vfmaq_f32(
+                vfmaq_f32(
+                    vfmaq_f32(vmulq_f32(srgb_b::<BGRA>(p11), w11), srgb_b::<BGRA>(p01), w01),
+                    srgb_b::<BGRA>(p10),
+                    w10,
+                ),
+                srgb_b::<BGRA>(p00),
+                w00,
+            );
+            let a = vmulq_n_f32(
+                vfmaq_f32(
+                    vfmaq_f32(
+                        vfmaq_f32(
+                            vmulq_f32(vcvtq_f32_u32(vshrq_n_u32::<24>(p11)), w11),
+                            vcvtq_f32_u32(vshrq_n_u32::<24>(p01)),
+                            w01,
+                        ),
+                        vcvtq_f32_u32(vshrq_n_u32::<24>(p10)),
+                        w10,
+                    ),
+                    vcvtq_f32_u32(vshrq_n_u32::<24>(p00)),
+                    w00,
+                ),
+                INV255,
+            );
+            vst1q_f32(out_r, r);
+            vst1q_f32(out_g, g);
+            vst1q_f32(out_b, b);
+            vst1q_f32(out_a, a);
+        }
+    }
+
+    /// Gather 4 bilinear texel quads from a pinned 128×128 RGBA8 `SharedCachePool` tile
+    /// (`stride = 512`, `off = (ly << 9) | (lx << 2)`). Uses unaligned `u64` pair loads whenever
+    /// all 4 lanes have `lx1 == lx0 + 1` (guaranteed in-bounds since `lx1 <= 127 => lx0 <= 126`).
+    #[inline(always)]
+    unsafe fn gather_bilinear_4_tile128(
+        tile_ptr: *const u8,
+        x0_v: int32x4_t,
+        x1_v: int32x4_t,
+        y0_v: int32x4_t,
+        y1_v: int32x4_t,
+    ) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
+        let m127 = vdupq_n_s32(127);
+        let lx0 = vandq_s32(x0_v, m127);
+        let lx1 = vandq_s32(x1_v, m127);
+        let ly0 = vandq_s32(y0_v, m127);
+        let ly1 = vandq_s32(y1_v, m127);
+        let adj = vceqq_s32(vaddq_s32(lx0, vdupq_n_s32(1)), lx1);
+        if vminvq_u32(adj) == u32::MAX {
+            let xo = vshlq_n_s32::<2>(lx0);
+            let o0 = vreinterpretq_u32_s32(vorrq_s32(vshlq_n_s32::<9>(ly0), xo));
+            let o1 = vreinterpretq_u32_s32(vorrq_s32(vshlq_n_s32::<9>(ly1), xo));
+            let q00 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<0>(o0) as usize) as *const u64);
+            let q01 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<1>(o0) as usize) as *const u64);
+            let q02 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<2>(o0) as usize) as *const u64);
+            let q03 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<3>(o0) as usize) as *const u64);
+            let q10 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<0>(o1) as usize) as *const u64);
+            let q11 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<1>(o1) as usize) as *const u64);
+            let q12 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<2>(o1) as usize) as *const u64);
+            let q13 = core::ptr::read_unaligned(tile_ptr.add(vgetq_lane_u32::<3>(o1) as usize) as *const u64);
+            let a0 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q00), vcreate_u64(q01)));
+            let b0 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q02), vcreate_u64(q03)));
+            let a1 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q10), vcreate_u64(q11)));
+            let b1 = vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q12), vcreate_u64(q13)));
+            return (
+                vuzp1q_u32(a0, b0),
+                vuzp2q_u32(a0, b0),
+                vuzp1q_u32(a1, b1),
+                vuzp2q_u32(a1, b1),
+            );
+        }
+        let p = tile_ptr as *const u32;
+        let ly0_sh = vshlq_n_s32::<7>(ly0);
+        let ly1_sh = vshlq_n_s32::<7>(ly1);
+        let mut o00 = [0u32; 4];
+        let mut o10 = [0u32; 4];
+        let mut o01 = [0u32; 4];
+        let mut o11 = [0u32; 4];
+        vst1q_u32(o00.as_mut_ptr(), vreinterpretq_u32_s32(vorrq_s32(ly0_sh, lx0)));
+        vst1q_u32(o10.as_mut_ptr(), vreinterpretq_u32_s32(vorrq_s32(ly0_sh, lx1)));
+        vst1q_u32(o01.as_mut_ptr(), vreinterpretq_u32_s32(vorrq_s32(ly1_sh, lx0)));
+        vst1q_u32(o11.as_mut_ptr(), vreinterpretq_u32_s32(vorrq_s32(ly1_sh, lx1)));
+        let mut p00 = [0u32; 4];
+        let mut p10 = [0u32; 4];
+        let mut p01 = [0u32; 4];
+        let mut p11 = [0u32; 4];
+        for l in 0..4 {
+            p00[l] = *p.add(o00[l] as usize);
+            p10[l] = *p.add(o10[l] as usize);
+            p01[l] = *p.add(o01[l] as usize);
+            p11[l] = *p.add(o11[l] as usize);
+        }
+        (
+            vld1q_u32(p00.as_ptr()),
+            vld1q_u32(p10.as_ptr()),
+            vld1q_u32(p01.as_ptr()),
+            vld1q_u32(p11.as_ptr()),
+        )
+    }
+
+    unsafe fn sample_wave_cached_rgba8_inner<
+        const BGRA: bool,
+        const SRGB: bool,
+        const LINEAR: bool,
+        const ADDR: u8,
+        const POW2: bool,
+    >(
+        r: &mut TexWaveRequest,
+        base_ptr: *const u8,
+        mw: i32,
+        mh: i32,
+        stride: usize,
+        au: u32,
+        av: u32,
+        n_quads: usize,
+        qmask: u16,
+    ) {
+        let pool = SharedCachePool::global();
+        let zero_i = vdupq_n_s32(0);
+        let one_i = vdupq_n_s32(1);
+        let max_w_i = vdupq_n_s32(mw - 1);
+        let max_h_i = vdupq_n_s32(mh - 1);
+        let mw_f = mw as f32;
+        let mh_f = mh as f32;
+        let out_r = r.data[0].as_mut_ptr();
+        let out_g = r.data[1].as_mut_ptr();
+        let out_b = r.data[2].as_mut_ptr();
+        let out_a = r.data[3].as_mut_ptr();
+
+        if !LINEAR {
+            let mut xs = [0i32; 64];
+            let mut ys = [0i32; 64];
+            let mut min_tx_v = vdupq_n_u32(u32::MAX);
+            let mut max_tx_v = vdupq_n_u32(0);
+            let mut min_ty_v = vdupq_n_u32(u32::MAX);
+            let mut max_ty_v = vdupq_n_u32(0);
+            let mut qm = qmask;
+            for q in 0..n_quads {
+                if (qm & 1) != 0 {
+                    let base = q * 4;
+                    let uv = vld1q_f32(out_r.add(base));
+                    let vv = vld1q_f32(out_g.add(base));
+                    let ix = wrap_vec4::<ADDR, POW2>(
+                        vcvtq_s32_f32(vrndmq_f32(vmulq_n_f32(uv, mw_f))),
+                        mw,
+                        au,
+                        zero_i,
+                        max_w_i,
+                    );
+                    let iy = wrap_vec4::<ADDR, POW2>(
+                        vcvtq_s32_f32(vrndmq_f32(vmulq_n_f32(vv, mh_f))),
+                        mh,
+                        av,
+                        zero_i,
+                        max_h_i,
+                    );
+                    vst1q_s32(xs.as_mut_ptr().add(base), ix);
+                    vst1q_s32(ys.as_mut_ptr().add(base), iy);
+                    let tx = vshrq_n_u32::<7>(vreinterpretq_u32_s32(ix));
+                    let ty = vshrq_n_u32::<7>(vreinterpretq_u32_s32(iy));
+                    min_tx_v = vminq_u32(min_tx_v, tx);
+                    max_tx_v = vmaxq_u32(max_tx_v, tx);
+                    min_ty_v = vminq_u32(min_ty_v, ty);
+                    max_ty_v = vmaxq_u32(max_ty_v, ty);
+                }
+                qm >>= 1;
+            }
+            let min_tx = vminvq_u32(min_tx_v);
+            let max_tx = vmaxvq_u32(max_tx_v);
+            let min_ty = vminvq_u32(min_ty_v);
+            let max_ty = vmaxvq_u32(max_ty_v);
+            if min_tx == max_tx && min_ty == max_ty {
+                if let Some(pin) =
+                    pool.lookup_or_fill_tile(base_ptr, mw as u32, mh as u32, stride, 4, min_tx, min_ty)
+                {
+                    let p = pin.ptr as *const u32;
+                    let m127 = vdupq_n_s32(127);
+                    let mut qm = qmask;
+                    for q in 0..n_quads {
+                        if (qm & 1) != 0 {
+                            let base = q * 4;
+                            let lx = vandq_s32(vld1q_s32(xs.as_ptr().add(base)), m127);
+                            let ly = vandq_s32(vld1q_s32(ys.as_ptr().add(base)), m127);
+                            let o = vreinterpretq_u32_s32(vorrq_s32(vshlq_n_s32::<7>(ly), lx));
+                            let o0 = vgetq_lane_u32::<0>(o) as usize;
+                            let o1 = vgetq_lane_u32::<1>(o) as usize;
+                            let o2 = vgetq_lane_u32::<2>(o) as usize;
+                            let o3 = vgetq_lane_u32::<3>(o) as usize;
+                            let pv = if o1 == o0 + 1 && o3 == o2 + 1 {
+                                let q0 = core::ptr::read_unaligned(p.add(o0) as *const u64);
+                                let q1 = core::ptr::read_unaligned(p.add(o2) as *const u64);
+                                vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(q0), vcreate_u64(q1)))
+                            } else {
+                                let lo = (*p.add(o0) as u64) | ((*p.add(o1) as u64) << 32);
+                                let hi = (*p.add(o2) as u64) | ((*p.add(o3) as u64) << 32);
+                                vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(lo), vcreate_u64(hi)))
+                            };
+                            decode_and_store_nearest_4::<BGRA, SRGB>(
+                                pv,
+                                out_r.add(base),
+                                out_g.add(base),
+                                out_b.add(base),
+                                out_a.add(base),
+                            );
+                        }
+                        qm >>= 1;
+                    }
+                    return;
+                }
+            }
+            let mut cur_pin: Option<TexTilePin<'_>> = None;
+            let mut qm = qmask;
+            for q in 0..n_quads {
+                if (qm & 1) != 0 {
+                    let base = q * 4;
+                    let mut raw = [0u32; 4];
+                    for l in 0..4 {
+                        raw[l] = fetch_u32_rolling_tile(
+                            pool,
+                            &mut cur_pin,
+                            base_ptr,
+                            mw as u32,
+                            mh as u32,
+                            stride,
+                            xs[base + l],
+                            ys[base + l],
+                        );
+                    }
+                    let pv = vld1q_u32(raw.as_ptr());
+                    decode_and_store_nearest_4::<BGRA, SRGB>(
+                        pv,
+                        out_r.add(base),
+                        out_g.add(base),
+                        out_b.add(base),
+                        out_a.add(base),
+                    );
+                }
+                qm >>= 1;
+            }
+            return;
+        }
+
+        // LINEAR (bilinear) 4-wide NEON 64 KiB tile-cached path.
+        let mut x0s = [0i32; 64];
+        let mut x1s = [0i32; 64];
+        let mut y0s = [0i32; 64];
+        let mut y1s = [0i32; 64];
+        let mut fxs = [0.0f32; 64];
+        let mut fys = [0.0f32; 64];
+        let half = vdupq_n_f32(0.5);
+        let mut min_tx_v = vdupq_n_u32(u32::MAX);
+        let mut max_tx_v = vdupq_n_u32(0);
+        let mut min_ty_v = vdupq_n_u32(u32::MAX);
+        let mut max_ty_v = vdupq_n_u32(0);
+        let mut qm = qmask;
+        for q in 0..n_quads {
+            if (qm & 1) != 0 {
+                let base = q * 4;
+                let uv = vld1q_f32(out_r.add(base));
+                let vv = vld1q_f32(out_g.add(base));
+                let su = vsubq_f32(vmulq_n_f32(uv, mw_f), half);
+                let sv = vsubq_f32(vmulq_n_f32(vv, mh_f), half);
+                let flu = vrndmq_f32(su);
+                let flv = vrndmq_f32(sv);
+                vst1q_f32(fxs.as_mut_ptr().add(base), vsubq_f32(su, flu));
+                vst1q_f32(fys.as_mut_ptr().add(base), vsubq_f32(sv, flv));
+                let x0_raw = vcvtq_s32_f32(flu);
+                let y0_raw = vcvtq_s32_f32(flv);
+                let x0_v = wrap_vec4::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
+                let x1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(x0_raw, one_i), mw, au, zero_i, max_w_i);
+                let y0_v = wrap_vec4::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
+                let y1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(y0_raw, one_i), mh, av, zero_i, max_h_i);
+                vst1q_s32(x0s.as_mut_ptr().add(base), x0_v);
+                vst1q_s32(x1s.as_mut_ptr().add(base), x1_v);
+                vst1q_s32(y0s.as_mut_ptr().add(base), y0_v);
+                vst1q_s32(y1s.as_mut_ptr().add(base), y1_v);
+                let tx0 = vshrq_n_u32::<7>(vreinterpretq_u32_s32(x0_v));
+                let tx1 = vshrq_n_u32::<7>(vreinterpretq_u32_s32(x1_v));
+                let ty0 = vshrq_n_u32::<7>(vreinterpretq_u32_s32(y0_v));
+                let ty1 = vshrq_n_u32::<7>(vreinterpretq_u32_s32(y1_v));
+                min_tx_v = vminq_u32(min_tx_v, vminq_u32(tx0, tx1));
+                max_tx_v = vmaxq_u32(max_tx_v, vmaxq_u32(tx0, tx1));
+                min_ty_v = vminq_u32(min_ty_v, vminq_u32(ty0, ty1));
+                max_ty_v = vmaxq_u32(max_ty_v, vmaxq_u32(ty0, ty1));
+            }
+            qm >>= 1;
+        }
+        let min_tx = vminvq_u32(min_tx_v);
+        let max_tx = vmaxvq_u32(max_tx_v);
+        let min_ty = vminvq_u32(min_ty_v);
+        let max_ty = vmaxvq_u32(max_ty_v);
+
+        if min_tx == max_tx && min_ty == max_ty {
+            if let Some(pin) =
+                pool.lookup_or_fill_tile(base_ptr, mw as u32, mh as u32, stride, 4, min_tx, min_ty)
+            {
+                let mut qm = qmask;
+                for q in 0..n_quads {
+                    if (qm & 1) != 0 {
+                        let base = q * 4;
+                        let (p00, p10, p01, p11) = gather_bilinear_4_tile128(
+                            pin.ptr,
+                            vld1q_s32(x0s.as_ptr().add(base)),
+                            vld1q_s32(x1s.as_ptr().add(base)),
+                            vld1q_s32(y0s.as_ptr().add(base)),
+                            vld1q_s32(y1s.as_ptr().add(base)),
+                        );
+                        let fx = vld1q_f32(fxs.as_ptr().add(base));
+                        let fy = vld1q_f32(fys.as_ptr().add(base));
+                        filter_and_store_bilinear_4::<BGRA, SRGB>(
+                            p00,
+                            p10,
+                            p01,
+                            p11,
+                            fx,
+                            fy,
+                            out_r.add(base),
+                            out_g.add(base),
+                            out_b.add(base),
+                            out_a.add(base),
+                        );
+                    }
+                    qm >>= 1;
+                }
+                return;
+            }
+        }
+
+        let mut cur_pin: Option<TexTilePin<'_>> = None;
+        let mut qm = qmask;
+        for q in 0..n_quads {
+            if (qm & 1) != 0 {
+                let base = q * 4;
+                let mut r00 = [0u32; 4];
+                let mut r10 = [0u32; 4];
+                let mut r01 = [0u32; 4];
+                let mut r11 = [0u32; 4];
+                for l in 0..4 {
+                    let i = base + l;
+                    r00[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x0s[i], y0s[i]);
+                    r10[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x1s[i], y0s[i]);
+                    r01[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x0s[i], y1s[i]);
+                    r11[l] = fetch_u32_rolling_tile(pool, &mut cur_pin, base_ptr, mw as u32, mh as u32, stride, x1s[i], y1s[i]);
+                }
+                let fx = vld1q_f32(fxs.as_ptr().add(base));
+                let fy = vld1q_f32(fys.as_ptr().add(base));
+                filter_and_store_bilinear_4::<BGRA, SRGB>(
+                    vld1q_u32(r00.as_ptr()),
+                    vld1q_u32(r10.as_ptr()),
+                    vld1q_u32(r01.as_ptr()),
+                    vld1q_u32(r11.as_ptr()),
+                    fx,
+                    fy,
+                    out_r.add(base),
+                    out_g.add(base),
+                    out_b.add(base),
+                    out_a.add(base),
+                );
+            }
+            qm >>= 1;
+        }
+    }
+
+    pub unsafe extern "C" fn sample_wave_cached_rgba8<
+        const BGRA: bool,
+        const SRGB: bool,
+        const LINEAR: bool,
+        const ADDR: u8,
+    >(
+        req: *mut TexWaveRequest,
+    ) {
+        let r = &mut *req;
+        if r.img.is_null() || r.samp.is_null() {
+            fill_wave_default(req);
+            return;
+        }
+        let img = &*r.img;
+        let samp = &*r.samp;
+        let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
+        let mw = mip_dim(img.width, abs_mip) as i32;
+        let mh = mip_dim(img.height, abs_mip) as i32;
+        let stride = img.mip_strides[abs_mip as usize] as usize;
+        let base_off = (img.base_layer as u64)
+            .saturating_mul(img.layer_stride)
+            .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+        let min_bytes = ((mh as usize).saturating_sub(1))
+            .saturating_mul(stride)
+            .saturating_add((mw as usize).saturating_mul(4));
+        if img.ptr.is_null()
+            || mw <= 0
+            || mh <= 0
+            || stride < (mw as usize) * 4
+            || (base_off as u64).saturating_add(min_bytes as u64) > img.size
+        {
+            fill_wave_default(req);
+            return;
+        }
+        let n_quads = ((r.lane_count as usize).min(64)) >> 2;
+        let valid_qmask = if n_quads >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << n_quads) - 1
+        };
+        let qmask = r.active_quad_mask & valid_qmask;
+        if qmask == 0 || n_quads == 0 {
+            return;
+        }
+        let base_ptr = img.ptr.add(base_off) as *const u8;
+        let au = samp.address_u;
+        let av = samp.address_v;
+        if ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0 {
+            sample_wave_cached_rgba8_inner::<BGRA, SRGB, LINEAR, ADDR_REPEAT, true>(
+                r, base_ptr, mw, mh, stride, au, av, n_quads, qmask,
+            );
+        } else {
+            sample_wave_cached_rgba8_inner::<BGRA, SRGB, LINEAR, ADDR, false>(
+                r, base_ptr, mw, mh, stride, au, av, n_quads, qmask,
+            );
+        }
+        crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
     }
 
     pub fn select_generic_fmt(fmt: u32, is_stencil: bool) -> Option<crate::runtime::WaveSampleFn> {
@@ -13665,5 +14749,136 @@ mod cube_seamless_tests {
         assert!((out_arr[0] - 10.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: r={}", out_arr[0]);
         assert!((out_arr[4] - 20.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: g={}", out_arr[4]);
         assert!((out_arr[8] - 30.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: b={}", out_arr[8]);
+    }
+
+    #[test]
+    fn wave_cached_rgba8_simd_matches_scalar_single_and_straddling_tiles() {
+        let w = 256u32;
+        let h = 256u32;
+        let stride = (w as usize) * 4;
+        let mut tex = vec![0u8; stride * (h as usize)];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                tex[off] = ((x * 7 + y * 3) & 0xFF) as u8;
+                tex[off + 1] = ((x * 5 + y * 11 + 40) & 0xFF) as u8;
+                tex[off + 2] = ((x * 13 + y * 17 + 90) & 0xFF) as u8;
+                tex[off + 3] = ((x * 3 + y * 19 + 128) & 0xFF) as u8;
+            }
+        }
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = tex.as_mut_ptr();
+        img.size = tex.len() as u64;
+        img.width = w;
+        img.height = h;
+        img.depth = 1;
+        img.bpp = 4;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.view_type = 1; // VK_IMAGE_VIEW_TYPE_2D
+        img.mip_strides[0] = stride as u32;
+        img.chroma_flags = IMG_CHROMA_UNCACHED_RO;
+
+        // 3 UV scenarios:
+        // 0: strictly inside tile (0,0) (adjacent + interior)
+        // 1: clamped at right/bottom edge (lx0 == lx1)
+        // 2: straddling 128x128 tile boundary around (128, 128)
+        let scenarios: [([f32; 64], [f32; 64], u16); 3] = [
+            (
+                core::array::from_fn(|i| (10.25 + (i % 8) as f32 * 1.37) / (w as f32)),
+                core::array::from_fn(|i| (14.60 + (i / 8) as f32 * 1.19) / (h as f32)),
+                0xFFFF,
+            ),
+            (
+                core::array::from_fn(|i| (254.2 + (i % 8) as f32 * 0.45) / (w as f32)),
+                core::array::from_fn(|i| (254.1 + (i / 8) as f32 * 0.45) / (h as f32)),
+                0b0101_0010_1001_0110,
+            ),
+            (
+                core::array::from_fn(|i| (124.3 + (i % 8) as f32 * 1.25) / (w as f32)),
+                core::array::from_fn(|i| (124.7 + (i / 8) as f32 * 1.25) / (h as f32)),
+                0b1011_1101_0110_1001,
+            ),
+        ];
+
+        for &(addr_u, addr_v, addr_mode) in &[
+            (VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, 0u8),
+            (VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1u8),
+            (VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 2u8),
+        ] {
+            for bgra in [false, true] {
+                for srgb in [false, true] {
+                    for linear in [false, true] {
+                        let mut samp = DescriptorSamplerBinding::default();
+                        samp.mag_filter = if linear { VK_FILTER_LINEAR } else { 0 };
+                        samp.min_filter = samp.mag_filter;
+                        samp.address_u = addr_u;
+                        samp.address_v = addr_v;
+                        let simd_fn = select_wave_cached_rgba8(bgra, srgb, linear, addr_mode);
+                        let scalar_fn: crate::runtime::WaveSampleFn = match (bgra, srgb, linear) {
+                            (false, false, false) => vrooom_sample_wave_cached_rgba8::<false, false, false>,
+                            (false, false, true) => vrooom_sample_wave_cached_rgba8::<false, false, true>,
+                            (true, false, false) => vrooom_sample_wave_cached_rgba8::<true, false, false>,
+                            (true, false, true) => vrooom_sample_wave_cached_rgba8::<true, false, true>,
+                            (false, true, false) => vrooom_sample_wave_cached_rgba8::<false, true, false>,
+                            (false, true, true) => vrooom_sample_wave_cached_rgba8::<false, true, true>,
+                            (true, true, false) => vrooom_sample_wave_cached_rgba8::<true, true, false>,
+                            (true, true, true) => vrooom_sample_wave_cached_rgba8::<true, true, true>,
+                        };
+                        let tol = if srgb { 4e-4 } else { 3.5e-5 };
+
+                        for (sc_idx, (us, vs, qmask)) in scenarios.iter().enumerate() {
+                            let mut req_simd = TexWaveRequest {
+                                img: &img,
+                                samp: &samp,
+                                flags: 0,
+                                lane_count: 64,
+                                active_quad_mask: *qmask,
+                                lod_offset: 0.0,
+                                _pad0: 0,
+                                _pad: [0; 8],
+                                data: [*us, *vs, [7.5; 64], [-3.25; 64]],
+                            };
+                            let mut req_ref = TexWaveRequest {
+                                img: req_simd.img,
+                                samp: req_simd.samp,
+                                flags: req_simd.flags,
+                                lane_count: req_simd.lane_count,
+                                active_quad_mask: req_simd.active_quad_mask,
+                                lod_offset: req_simd.lod_offset,
+                                _pad0: 0,
+                                _pad: [0; 8],
+                                data: req_simd.data,
+                            };
+
+                            unsafe {
+                                simd_fn(&mut req_simd);
+                                scalar_fn(&mut req_ref);
+                            }
+
+                            for q in 0..16usize {
+                                let active = ((*qmask >> q) & 1) != 0;
+                                for l in (q * 4)..(q * 4 + 4) {
+                                    if active {
+                                        for c in 0..4 {
+                                            let got = req_simd.data[c][l];
+                                            let exp = req_ref.data[c][l];
+                                            assert!(
+                                                (got - exp).abs() <= tol,
+                                                "cached rgba8 mismatch sc={sc_idx} addr={addr_mode} bgra={bgra} srgb={srgb} lin={linear} lane={l} ch={c}: got={got} exp={exp}"
+                                            );
+                                        }
+                                    } else {
+                                        // Inactive quads must never be clobbered.
+                                        assert_eq!(req_simd.data[2][l], 7.5, "inactive lane clobbered");
+                                        assert_eq!(req_simd.data[3][l], -3.25, "inactive lane clobbered");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

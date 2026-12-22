@@ -181,14 +181,16 @@ unsafe impl Sync for SharedCachePool {}
 static GLOBAL_SHARED_CACHE: OnceLock<SharedCachePool> = OnceLock::new();
 
 impl SharedCachePool {
-    /// Configured texture cache size in MiB (`VROOOM_SHARED_CACHE_MB`, default `32`; `0` disables
-    /// the texture cache while still allowing RT chunk leases).
+    /// Configured texture cache size in MiB (`VROOOM_SHARED_CACHE_MB`, default `64`; `0` disables
+    /// the texture cache while still allowing RT chunk leases). Anonymous `mmap` is demand-paged,
+    /// so untouched chunks consume 0 KiB RSS while high-DPI (e.g. 3504×2190) multi-layer frames
+    /// avoid mid-frame set thrashing.
     pub fn configured_tex_cache_mb() -> usize {
         static MB: OnceLock<usize> = OnceLock::new();
         *MB.get_or_init(|| {
             match std::env::var("VROOOM_SHARED_CACHE_MB").ok().as_deref() {
-                Some(s) => s.trim().parse::<usize>().unwrap_or(32).min(256),
-                None => 32,
+                Some(s) => s.trim().parse::<usize>().unwrap_or(64).min(256),
+                None => 64,
             }
         })
     }
