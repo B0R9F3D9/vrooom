@@ -22,6 +22,7 @@
 #
 # Options:
 #   --driver vrooom|lavapipe   Vulkan ICD to use (default: vrooom)
+#   --threads <N>              Set VROOOM_THREADS (VROOOM) or LP_NUM_THREADS (Lavapipe)
 #   --wave-width 4|16|64       Set VROOOM_WAVE_WIDTH (VROOOM only)
 #   --ozone wayland|x11|auto   Ozone platform selection (default: x11; Wayland is incompatible with Chrome Vulkan on Linux)
 #   --chrome <path>            Explicit Chrome/Chromium binary path
@@ -52,6 +53,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 DRIVER="vrooom"
+THREADS=""
 WAVE_WIDTH=""
 OZONE="x11"
 CHROME_BIN=""
@@ -69,7 +71,7 @@ EXTRA_ARGS=()
 HAS_URL=0
 
 usage() {
-    sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '16,51p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -95,6 +97,11 @@ while [[ $# -gt 0 ]]; do
             DRIVER="$2"; shift 2 ;;
         --driver=*)
             DRIVER="${1#*=}"; shift ;;
+        --threads)
+            [[ $# -ge 2 ]] || die "--threads requires an argument"
+            THREADS="$2"; shift 2 ;;
+        --threads=*)
+            THREADS="${1#*=}"; shift ;;
         --wave-width)
             [[ $# -ge 2 ]] || die "--wave-width requires an argument"
             WAVE_WIDTH="$2"; shift 2 ;;
@@ -159,6 +166,10 @@ case "$DRIVER" in
     vrooom|lavapipe) ;;
     *) die "Invalid --driver '$DRIVER' (expected vrooom|lavapipe)" ;;
 esac
+
+if [[ -n "$THREADS" ]]; then
+    [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "Invalid --threads '$THREADS' (expected positive integer)"
+fi
 
 if [[ -n "$WAVE_WIDTH" ]]; then
     case "$WAVE_WIDTH" in
@@ -270,14 +281,26 @@ else
     export VK_LOADER_DEBUG="${VK_LOADER_DEBUG:-warn,error}"
 fi
 
-if [[ "$DRIVER" == "vrooom" && -n "$WAVE_WIDTH" ]]; then
-    export VROOOM_WAVE_WIDTH="$WAVE_WIDTH"
+if [[ "$DRIVER" == "vrooom" ]]; then
+    if [[ -n "$THREADS" ]]; then
+        export VROOOM_THREADS="$THREADS"
+    fi
+    if [[ -n "$WAVE_WIDTH" ]]; then
+        export VROOOM_WAVE_WIDTH="$WAVE_WIDTH"
+    fi
+elif [[ -n "$THREADS" ]]; then
+    export LP_NUM_THREADS="$THREADS"
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "VK_DRIVER_FILES=$VK_DRIVER_FILES"
     echo "VK_ICD_FILENAMES=$VK_ICD_FILENAMES"
     echo "VK_LOADER_DEBUG=$VK_LOADER_DEBUG"
+    if [[ "$DRIVER" == "vrooom" && -n "${VROOOM_THREADS:-}" ]]; then
+        echo "VROOOM_THREADS=$VROOOM_THREADS"
+    elif [[ "$DRIVER" == "lavapipe" && -n "${LP_NUM_THREADS:-}" ]]; then
+        echo "LP_NUM_THREADS=$LP_NUM_THREADS"
+    fi
     if [[ -n "${VROOOM_WAVE_WIDTH:-}" ]]; then
         echo "VROOOM_WAVE_WIDTH=$VROOOM_WAVE_WIDTH"
     fi
@@ -289,6 +312,11 @@ fi
 echo "[run_chrome_vk] Binary  : $CHROME_BIN" >&2
 echo "[run_chrome_vk] Driver  : $DRIVER ($ICD_JSON)" >&2
 echo "[run_chrome_vk] Profile : $PROFILE_DIR" >&2
+if [[ "$DRIVER" == "vrooom" && -n "${VROOOM_THREADS:-}" ]]; then
+    echo "[run_chrome_vk] Threads : VROOOM_THREADS=$VROOOM_THREADS" >&2
+elif [[ "$DRIVER" == "lavapipe" && -n "${LP_NUM_THREADS:-}" ]]; then
+    echo "[run_chrome_vk] Threads : LP_NUM_THREADS=$LP_NUM_THREADS" >&2
+fi
 if [[ "$DRIVER" == "vrooom" && -n "${VROOOM_WAVE_WIDTH:-}" ]]; then
     echo "[run_chrome_vk] Wave    : VROOOM_WAVE_WIDTH=$VROOOM_WAVE_WIDTH" >&2
 fi
