@@ -359,9 +359,9 @@ static int test_physical_device_queries(const Ctx* c) {
     CHECK_NEAR_F(p2.properties.limits.maxSamplerAnisotropy, 16.0f, 1e-6f, "maxSamplerAnisotropy");
     CHECK_NEAR_F(p2.properties.limits.timestampPeriod, 1.0f, 1e-6f, "timestampPeriod");
     CHECK_TRUE(m3p.maxPerSetDescriptors >= 16, "maintenance3 maxPerSetDescriptors");
-    CHECK_TRUE(p12.driverID == VK_DRIVER_ID_GGP_PROPRIETARY ||
+    CHECK_TRUE(strcmp(p12.driverName, "VROOOM") == 0 ||
                    p12.driverID == VK_DRIVER_ID_MESA_LLVMPIPE,
-               "v12 driverID set");
+               "v12 driver properties populated");
     CHECK_EQ(sfmp.filterMinmaxSingleComponentFormats, VK_FALSE, "sentinel-zeroed SamplerFilterMinmaxProperties");
     CHECK_EQ(m5p.nonStrictWideLinesUseParallelogram, p14.nonStrictWideLinesUseParallelogram,
              "Maintenance5 matches Vulkan14Properties");

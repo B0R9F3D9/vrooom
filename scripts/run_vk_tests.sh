@@ -239,10 +239,14 @@ run_local_suite() {
     )
 
     echo "[setup] Compiling ${#tests[@]} local C E2E tests ..."
+    local cc_inc=()
+    if [[ -f "$ROOT/third_party/Vulkan-Headers/include/vulkan/vulkan.h" ]]; then
+        cc_inc+=("-I$ROOT/third_party/Vulkan-Headers/include")
+    fi
     declare -A BUILD_OK
     local t
     for t in "${tests[@]}"; do
-        if cc -O2 "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
+        if cc -O2 "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
             BUILD_OK["$t"]=1
         else
             BUILD_OK["$t"]=0
