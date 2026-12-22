@@ -11945,21 +11945,40 @@ impl<'a> WaveLowerer<'a> {
                                 let next = self.fb.ins().iadd(cur, off_v);
                                 self.fb.def_var(*byte_offset, next);
                             }
-                            if let Some(&ms) =
-                                self.spv.member_matrix_strides.get(&(cur_ty, m as u32))
-                            {
-                                *matrix_stride = ms;
-                            }
-                            if let Some(&rm) = self.spv.member_row_major.get(&(cur_ty, m as u32)) {
-                                *row_major = rm;
-                            }
+                            *matrix_stride = self
+                                .spv
+                                .member_matrix_strides
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(0);
+                            *row_major = self
+                                .spv
+                                .member_row_major
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(false);
                             *pointee_ty = member_tys[m];
                         }
-                        Some(SpirvType::Matrix { col_ty, .. }) => {
-                            let actual_stride = if *matrix_stride != 0 {
-                                *matrix_stride
+                        Some(SpirvType::Matrix { col_ty, col_count }) => {
+                            let elem_sz = match self.spv.types.get(&col_ty) {
+                                Some(SpirvType::Vector { elem_ty, .. }) => {
+                                    self.spv.type_byte_size(*elem_ty).max(1)
+                                }
+                                _ => self.spv.type_byte_size(col_ty).max(1),
+                            };
+                            let actual_stride = if *row_major {
+                                if *matrix_stride == 0 {
+                                    *matrix_stride = col_count * elem_sz;
+                                }
+                                elem_sz
                             } else {
-                                self.spv.type_byte_size(col_ty)
+                                let s = if *matrix_stride != 0 {
+                                    *matrix_stride
+                                } else {
+                                    self.spv.type_byte_size(col_ty)
+                                };
+                                *matrix_stride = 0;
+                                s
                             };
                             if let Some(c) = self.const_u32(idx_id) {
                                 *const_offset = const_offset.and_then(|base| {
@@ -12001,7 +12020,11 @@ impl<'a> WaveLowerer<'a> {
                             *pointee_ty = elem_ty;
                         }
                         Some(SpirvType::Vector { elem_ty, .. }) => {
-                            let elem_sz = self.spv.type_byte_size(elem_ty).max(1);
+                            let elem_sz = if *row_major && *matrix_stride != 0 {
+                                *matrix_stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty).max(1)
+                            };
                             if let Some(c) = self.const_u32(idx_id) {
                                 *const_offset = const_offset.and_then(|base| {
                                     c.checked_mul(elem_sz).and_then(|d| base.checked_add(d))
@@ -12016,6 +12039,8 @@ impl<'a> WaveLowerer<'a> {
                             let next = self.fb.ins().iadd(cur, delta);
                             self.fb.def_var(*byte_offset, next);
                             *pointee_ty = elem_ty;
+                            *row_major = false;
+                            *matrix_stride = 0;
                         }
                         other => {
                             return Err(CompileError::Unsupported(format!(
@@ -12047,21 +12072,40 @@ impl<'a> WaveLowerer<'a> {
                                 let next = self.fb.ins().iadd(cur, off_v);
                                 self.fb.def_var(*byte_offset, next);
                             }
-                            if let Some(&ms) =
-                                self.spv.member_matrix_strides.get(&(cur_ty, m as u32))
-                            {
-                                *matrix_stride = ms;
-                            }
-                            if let Some(&rm) = self.spv.member_row_major.get(&(cur_ty, m as u32)) {
-                                *row_major = rm;
-                            }
+                            *matrix_stride = self
+                                .spv
+                                .member_matrix_strides
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(0);
+                            *row_major = self
+                                .spv
+                                .member_row_major
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(false);
                             *pointee_ty = member_tys[m];
                         }
-                        Some(SpirvType::Matrix { col_ty, .. }) => {
-                            let actual_stride = if *matrix_stride != 0 {
-                                *matrix_stride
+                        Some(SpirvType::Matrix { col_ty, col_count }) => {
+                            let elem_sz = match self.spv.types.get(&col_ty) {
+                                Some(SpirvType::Vector { elem_ty, .. }) => {
+                                    self.spv.type_byte_size(*elem_ty).max(1)
+                                }
+                                _ => self.spv.type_byte_size(col_ty).max(1),
+                            };
+                            let actual_stride = if *row_major {
+                                if *matrix_stride == 0 {
+                                    *matrix_stride = col_count * elem_sz;
+                                }
+                                elem_sz
                             } else {
-                                self.spv.type_byte_size(col_ty)
+                                let s = if *matrix_stride != 0 {
+                                    *matrix_stride
+                                } else {
+                                    self.spv.type_byte_size(col_ty)
+                                };
+                                *matrix_stride = 0;
+                                s
                             };
                             let idx_v = self.eval_index_i32x4(idx_id)?;
                             let stride_v = self.splat_i32(actual_stride as i32);
@@ -12089,7 +12133,11 @@ impl<'a> WaveLowerer<'a> {
                             *pointee_ty = elem_ty;
                         }
                         Some(SpirvType::Vector { elem_ty, .. }) => {
-                            let elem_sz = self.spv.type_byte_size(elem_ty).max(1);
+                            let elem_sz = if *row_major && *matrix_stride != 0 {
+                                *matrix_stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty).max(1)
+                            };
                             let idx_v = self.eval_index_i32x4(idx_id)?;
                             let stride_v = self.splat_i32(elem_sz as i32);
                             let delta = self.fb.ins().imul(idx_v, stride_v);
@@ -12097,6 +12145,8 @@ impl<'a> WaveLowerer<'a> {
                             let next = self.fb.ins().iadd(cur, delta);
                             self.fb.def_var(*byte_offset, next);
                             *pointee_ty = elem_ty;
+                            *row_major = false;
+                            *matrix_stride = 0;
                         }
                         other => {
                             return Err(CompileError::Unsupported(format!(
@@ -12129,21 +12179,40 @@ impl<'a> WaveLowerer<'a> {
                                     self.fb.def_var(addrs[lane], next);
                                 }
                             }
-                            if let Some(&ms) =
-                                self.spv.member_matrix_strides.get(&(cur_ty, m as u32))
-                            {
-                                *matrix_stride = ms;
-                            }
-                            if let Some(&rm) = self.spv.member_row_major.get(&(cur_ty, m as u32)) {
-                                *row_major = rm;
-                            }
+                            *matrix_stride = self
+                                .spv
+                                .member_matrix_strides
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(0);
+                            *row_major = self
+                                .spv
+                                .member_row_major
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(false);
                             *pointee_ty = member_tys[m];
                         }
-                        Some(SpirvType::Matrix { col_ty, .. }) => {
-                            let actual_stride = if *matrix_stride != 0 {
-                                *matrix_stride
+                        Some(SpirvType::Matrix { col_ty, col_count }) => {
+                            let elem_sz = match self.spv.types.get(&col_ty) {
+                                Some(SpirvType::Vector { elem_ty, .. }) => {
+                                    self.spv.type_byte_size(*elem_ty).max(1)
+                                }
+                                _ => self.spv.type_byte_size(col_ty).max(1),
+                            };
+                            let actual_stride = if *row_major {
+                                if *matrix_stride == 0 {
+                                    *matrix_stride = col_count * elem_sz;
+                                }
+                                elem_sz
                             } else {
-                                self.spv.type_byte_size(col_ty)
+                                let s = if *matrix_stride != 0 {
+                                    *matrix_stride
+                                } else {
+                                    self.spv.type_byte_size(col_ty)
+                                };
+                                *matrix_stride = 0;
+                                s
                             };
                             let idx64 = self.eval_index_i64x4(idx_id)?;
                             for lane in 0..4 {
@@ -12175,7 +12244,11 @@ impl<'a> WaveLowerer<'a> {
                             *pointee_ty = elem_ty;
                         }
                         Some(SpirvType::Vector { elem_ty, .. }) => {
-                            let elem_sz = self.spv.type_byte_size(elem_ty).max(1);
+                            let elem_sz = if *row_major && *matrix_stride != 0 {
+                                *matrix_stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty).max(1)
+                            };
                             let idx64 = self.eval_index_i64x4(idx_id)?;
                             for lane in 0..4 {
                                 let cur = self.fb.use_var(addrs[lane]);
@@ -12184,6 +12257,8 @@ impl<'a> WaveLowerer<'a> {
                                 self.fb.def_var(addrs[lane], next);
                             }
                             *pointee_ty = elem_ty;
+                            *row_major = false;
+                            *matrix_stride = 0;
                         }
                         other => {
                             return Err(CompileError::Unsupported(format!(
@@ -14225,6 +14300,8 @@ impl<'a> WaveLowerer<'a> {
                 let cols = *col_count;
                 let stride = if matrix_stride != 0 {
                     matrix_stride
+                } else if row_major {
+                    cols.checked_mul(esz)?
                 } else {
                     rows.checked_mul(esz)?
                 };
@@ -14262,7 +14339,15 @@ impl<'a> WaveLowerer<'a> {
             Some(SpirvType::RuntimeArray { .. }) => None,
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (_, esz) = self.mem_elem_kind(*elem_ty);
-                count.checked_mul(esz)
+                if *count == 0 {
+                    return Some(0);
+                }
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
+                (*count - 1).checked_mul(step)?.checked_add(esz)
             }
             _ => {
                 let (_, esz) = self.mem_elem_kind(ty_id);
@@ -14368,6 +14453,8 @@ impl<'a> WaveLowerer<'a> {
                 let cols = col_count as usize;
                 let stride = if matrix_stride != 0 {
                     matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
                 } else {
                     rows * (esz as usize)
                 };
@@ -14411,8 +14498,13 @@ impl<'a> WaveLowerer<'a> {
             }
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
                 for i in 0..count {
-                    self.emit_uniform_ro_load_elem(safe_ptr, delta + i * esz, kind, out);
+                    self.emit_uniform_ro_load_elem(safe_ptr, delta + i * step, kind, out);
                 }
             }
             _ => {
@@ -14513,6 +14605,8 @@ impl<'a> WaveLowerer<'a> {
                 let cols = col_count as usize;
                 let stride = if matrix_stride != 0 {
                     matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
                 } else {
                     rows * (esz as usize)
                 };
@@ -14564,11 +14658,16 @@ impl<'a> WaveLowerer<'a> {
             }
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let elem_step = if row_major && matrix_stride != 0 {
+                    matrix_stride as usize
+                } else {
+                    esz as usize
+                };
                 for i in 0..(count as usize) {
                     let off = if i == 0 {
                         byte_offset
                     } else {
-                        let d = self.splat_i32((i * esz as usize) as i32);
+                        let d = self.splat_i32((i * elem_step) as i32);
                         self.fb.ins().iadd(byte_offset, d)
                     };
                     self.emit_masked_load_elem(base_ptr, size_u64, off, kind, esz, out);
@@ -14657,6 +14756,8 @@ impl<'a> WaveLowerer<'a> {
                 let cols = col_count as usize;
                 let stride = if matrix_stride != 0 {
                     matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
                 } else {
                     rows * (esz as usize)
                 };
@@ -14718,11 +14819,16 @@ impl<'a> WaveLowerer<'a> {
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
                 let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                let elem_step = if row_major && matrix_stride != 0 {
+                    matrix_stride as usize
+                } else {
+                    esz as usize
+                };
                 for i in 0..(count as usize) {
                     let off = if i == 0 {
                         byte_offset
                     } else {
-                        let d = self.splat_i32((i * esz as usize) as i32);
+                        let d = self.splat_i32((i * elem_step) as i32);
                         self.fb.ins().iadd(byte_offset, d)
                     };
                     self.emit_masked_store_elem(
@@ -14793,6 +14899,8 @@ impl<'a> WaveLowerer<'a> {
                 let cols = col_count as usize;
                 let stride = if matrix_stride != 0 {
                     matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
                 } else {
                     rows * (esz as usize)
                 };
@@ -14831,8 +14939,13 @@ impl<'a> WaveLowerer<'a> {
             }
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
                 for i in 0..count {
-                    self.emit_raw_load_elem(addrs, base_delta + i * esz, kind, out);
+                    self.emit_raw_load_elem(addrs, base_delta + i * step, kind, out);
                 }
             }
             _ => {
@@ -14893,6 +15006,8 @@ impl<'a> WaveLowerer<'a> {
                 let cols = col_count as usize;
                 let stride = if matrix_stride != 0 {
                     matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
                 } else {
                     rows * (esz as usize)
                 };
@@ -14939,10 +15054,15 @@ impl<'a> WaveLowerer<'a> {
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
                 let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                let elem_step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
                 for i in 0..count {
                     self.emit_raw_store_elem(
                         addrs,
-                        base_delta + i * esz,
+                        base_delta + i * elem_step,
                         kind,
                         &comps[*cursor..*cursor + step],
                     );
@@ -25744,5 +25864,119 @@ void main() {
             assert_eq!(out.swap_a[i], (i as i32) + 100);
             assert_eq!(out.swap_b[i], (i as i32) + 1);
         }
+    }
+
+    #[test]
+    fn jit_ssbo_and_ubo_row_major_matrix_column_and_scalar_access() {
+        // Exercises RowMajor matrix column vector loads/stores (m[c]) and scalar
+        // component loads/stores (m[c][r]) in both std430 SSBO (MatrixStride=16
+        // for mat3x2 / mat2x3 -> 3 columns * 4B = 12B, row stride 16B) and
+        // std140 UBO (uniform read-only fast path).
+        let glsl = r#"
+#version 450
+layout(local_size_x = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform UboBlock {
+    layout(row_major) mat2x3 u_mat;
+};
+
+layout(std430, set = 0, binding = 1) buffer SsboBlock {
+    layout(row_major) mat2 s_mat;
+    vec4 out_col_loads;
+    vec4 out_elem_loads;
+};
+
+void main() {
+    // Column vector loads from RowMajor std140 UBO (2 cols of vec3, MatrixStride=16)
+    vec3 uc0 = u_mat[0];
+    vec3 uc1 = u_mat[1];
+    // Scalar component loads from RowMajor std430 SSBO (2 cols of vec2, MatrixStride=8)
+    float s00 = s_mat[0][0];
+    float s01 = s_mat[0][1];
+    float s10 = s_mat[1][0];
+    float s11 = s_mat[1][1];
+    vec2 sc0 = s_mat[0];
+    vec2 sc1 = s_mat[1];
+    out_col_loads = vec4(uc0.x + uc0.y + uc0.z, uc1.x + uc1.y + uc1.z, sc0.y, sc1.x);
+    out_elem_loads = vec4(s00, s01, s10, s11);
+
+    // Column vector stores into RowMajor std430 SSBO:
+    // col 0 = (-2, -9), col 1 = (5, 8) -> row 0 = (-2, 5), row 1 = (-9, 8)
+    s_mat[0] = vec2(-2.0, -9.0);
+    s_mat[1] = vec2(5.0, 8.0);
+    // Scalar component overwrite of s_mat[1][0] (row 0, col 1 -> float index 1)
+    s_mat[1][0] = 42.0;
+}
+"#;
+        let spv = compile_glsl("comp", glsl);
+        let cs = compile_compute_shader(&spv, "main").expect("compile row_major shader");
+
+        // UBO: row_major mat2x3 in std140 -> 3 rows, each padded to 16 bytes (MatrixStride=16).
+        // Row 0: [1.0, 10.0, pad, pad]  (col0.x=1, col1.x=10)
+        // Row 1: [2.0, 20.0, pad, pad]  (col0.y=2, col1.y=20)
+        // Row 2: [4.0, 40.0, pad, pad]  (col0.z=4, col1.z=40)
+        #[repr(C, align(16))]
+        struct UboData {
+            rows: [[f32; 4]; 3],
+        }
+        let ubo = UboData {
+            rows: [
+                [1.0, 10.0, 999.0, 999.0],
+                [2.0, 20.0, 999.0, 999.0],
+                [4.0, 40.0, 999.0, 999.0],
+            ],
+        };
+
+        // SSBO: row_major mat2 in std430 -> MatrixStride=8 (2 rows of 2 floats):
+        // Row 0: [0.0, 2.0]  (s_mat[0][0]=0, s_mat[1][0]=2)
+        // Row 1: [8.0, 3.0]  (s_mat[0][1]=8, s_mat[1][1]=3)
+        // Followed by vec4 out_col_loads (offset 16), vec4 out_elem_loads (offset 32).
+        #[repr(C, align(16))]
+        struct SsboData {
+            s_mat_rows: [[f32; 2]; 2],
+            out_col_loads: [f32; 4],
+            out_elem_loads: [f32; 4],
+        }
+        let mut ssbo = SsboData {
+            s_mat_rows: [[0.0, 2.0], [8.0, 3.0]],
+            out_col_loads: [0.0; 4],
+            out_elem_loads: [0.0; 4],
+        };
+
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: (&ubo as *const UboData) as *mut u8,
+            size: core::mem::size_of::<UboData>() as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: (&mut ssbo as *mut SsboData) as *mut u8,
+            size: core::mem::size_of::<SsboData>() as u64,
+        };
+
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0x1,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [1, 1, 1],
+            _pad2: 0,
+            descriptors: &desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+        };
+        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(yielded, 0);
+
+        assert_eq!(ssbo.out_col_loads, [7.0, 70.0, 8.0, 2.0]);
+        assert_eq!(ssbo.out_elem_loads, [0.0, 8.0, 2.0, 3.0]);
+        assert_eq!(ssbo.s_mat_rows, [[-2.0, 42.0], [-9.0, 8.0]]);
     }
 }
