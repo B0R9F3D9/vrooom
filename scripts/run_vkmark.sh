@@ -21,8 +21,9 @@
 #   ./scripts/run_vkmark.sh [options] [-- <extra vkmark args...>]
 #
 # Options:
-#   --driver vrooom|lavapipe|both   Vulkan ICD(s) to run (default: both)
-#   --threads <N>                   Set VROOOM_THREADS and LP_NUM_THREADS (default: min(nproc, 16))
+#   --driver vrooom|lavapipe|swiftshader|both|all
+#                                   Vulkan ICD(s) to run (default: both)
+#   --threads <N>                   Set VROOOM_THREADS, LP_NUM_THREADS, SwiftShader ThreadCount
 #   --wave-width 4|16|64            Set VROOOM_WAVE_WIDTH (VROOOM only)
 #   --winsys <name>                 Window system: headless|xcb|wayland|kms|display (default: headless)
 #   --size <WxH>                    Render resolution (default: 800x600)
@@ -34,6 +35,7 @@
 #   --debug-icd                     Use vrooom_icd.json instead of vrooom_icd_release.json
 #   --vrooom-icd <path>             Override VROOOM ICD manifest path
 #   --lavapipe-icd <path>           Override Lavapipe ICD manifest path
+#   --swiftshader-icd <path>        Override SwiftShader ICD manifest path
 #   --stats                         Enable VROOOM_STATS=1 (VROOOM only)
 #   --profile                       Enable VROOOM_PROFILE=1 (VROOOM only)
 #   -h, --help                      Show this help message
@@ -63,6 +65,7 @@ VKMARK_BIN="${VKMARK_BIN:-}"
 DEBUG_ICD=0
 VROOOM_ICD="${VROOOM_ICD:-}"
 LAVAPIPE_ICD="${LAVAPIPE_ICD:-$(default_lavapipe_icd "$ROOT")}"
+SWIFTSHADER_ICD="${SWIFTSHADER_ICD:-$(default_swiftshader_icd "$ROOT")}"
 STATS=0
 PROFILE=0
 EXTRA_ARGS=()
@@ -102,6 +105,8 @@ while [[ $# -gt 0 ]]; do
         --vrooom-icd=*) VROOOM_ICD="${1#*=}"; shift ;;
         --lavapipe-icd) LAVAPIPE_ICD="$2"; shift 2 ;;
         --lavapipe-icd=*) LAVAPIPE_ICD="${1#*=}"; shift ;;
+        --swiftshader-icd) SWIFTSHADER_ICD="$2"; shift 2 ;;
+        --swiftshader-icd=*) SWIFTSHADER_ICD="${1#*=}"; shift ;;
         --stats)        STATS=1; shift ;;
         --profile)      PROFILE=1; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -111,8 +116,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$DRIVER" in
-    vrooom|lavapipe|both) ;;
-    *) die "--driver must be vrooom, lavapipe, or both" ;;
+    vrooom|lavapipe|swiftshader|both|all) ;;
+    *) die "--driver must be vrooom, lavapipe, swiftshader, both, or all" ;;
 esac
 
 if [[ -z "$VKMARK_BIN" ]]; then
@@ -151,11 +156,14 @@ ensure_vrooom_icd() {
     fi
 }
 
-if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     ensure_vrooom_icd
 fi
-if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     require_lavapipe_icd "$LAVAPIPE_ICD" "$ROOT"
+fi
+if [[ "$DRIVER" == "swiftshader" || "$DRIVER" == "all" ]]; then
+    require_swiftshader_icd "$SWIFTSHADER_ICD" "$ROOT"
 fi
 
 VKMARK_ARGS=(
@@ -174,6 +182,9 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     VKMARK_ARGS+=("${EXTRA_ARGS[@]}")
 fi
 
+TMPDIR_RUN="$(mktemp -d -t vrooom_vkmark_XXXXXX)"
+trap 'rm -rf "$TMPDIR_RUN"' EXIT
+
 run_one() {
     local drv="$1"
     local out_file="$2"
@@ -184,40 +195,58 @@ run_one() {
         [[ -n "$WAVE_WIDTH" ]] && env_args+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH")
         [[ "$STATS" -eq 1 ]] && env_args+=("VROOOM_STATS=1")
         [[ "$PROFILE" -eq 1 ]] && env_args+=("VROOOM_PROFILE=1")
+    elif [[ "$drv" == "swiftshader" ]]; then
+        env_args+=("VK_ICD_FILENAMES=$SWIFTSHADER_ICD" "VK_DRIVER_FILES=$SWIFTSHADER_ICD")
     else
         env_args+=("VK_ICD_FILENAMES=$LAVAPIPE_ICD" "VK_DRIVER_FILES=$LAVAPIPE_ICD")
         env_args+=("LP_NUM_THREADS=$THREADS")
     fi
 
     echo "=== Running vkmark on $drv (winsys=$WINSYS, size=$SIZE, threads=$THREADS) ==="
-    if [[ -n "$out_file" ]]; then
-        env "${env_args[@]}" "$VKMARK_BIN" "${VKMARK_ARGS[@]}" | tee "$out_file"
+    if [[ "$drv" == "swiftshader" ]]; then
+        local sw_dir="$TMPDIR_RUN/sw_run"
+        mkdir -p "$sw_dir"
+        write_swiftshader_ini "$sw_dir" "$THREADS"
+        if [[ -n "$out_file" ]]; then
+            (cd "$sw_dir" && env "${env_args[@]}" "$VKMARK_BIN" "${VKMARK_ARGS[@]}") | tee "$out_file"
+        else
+            (cd "$sw_dir" && env "${env_args[@]}" "$VKMARK_BIN" "${VKMARK_ARGS[@]}")
+        fi
     else
-        env "${env_args[@]}" "$VKMARK_BIN" "${VKMARK_ARGS[@]}"
+        if [[ -n "$out_file" ]]; then
+            env "${env_args[@]}" "$VKMARK_BIN" "${VKMARK_ARGS[@]}" | tee "$out_file"
+        else
+            env "${env_args[@]}" "$VKMARK_BIN" "${VKMARK_ARGS[@]}"
+        fi
     fi
 }
 
-if [[ "$DRIVER" != "both" ]]; then
+if [[ "$DRIVER" != "both" && "$DRIVER" != "all" ]]; then
     run_one "$DRIVER" ""
     exit 0
 fi
 
-TMPDIR_RUN="$(mktemp -d -t vrooom_vkmark_XXXXXX)"
-trap 'rm -rf "$TMPDIR_RUN"' EXIT
-
 VRM_LOG="$TMPDIR_RUN/vrooom.log"
 LVP_LOG="$TMPDIR_RUN/lavapipe.log"
+SWS_LOG=""
 
 run_one "vrooom" "$VRM_LOG"
 echo ""
 run_one "lavapipe" "$LVP_LOG"
+if [[ "$DRIVER" == "all" ]]; then
+    SWS_LOG="$TMPDIR_RUN/swiftshader.log"
+    echo ""
+    run_one "swiftshader" "$SWS_LOG"
+fi
 
-python3 - "$VRM_LOG" "$LVP_LOG" "$SIZE" "$THREADS" <<'PY'
+python3 - "$VRM_LOG" "$LVP_LOG" "$SWS_LOG" "$SIZE" "$THREADS" <<'PY'
 import re, sys
 
-vrm_log, lvp_log, size, threads = sys.argv[1:5]
+vrm_log, lvp_log, sws_log, size, threads = sys.argv[1:6]
 
 def parse(path):
+    if not path:
+        return [], {}, None
     scenes = []
     scores = {}
     total = None
@@ -237,25 +266,49 @@ def parse(path):
 
 v_scenes, v_map, v_tot = parse(vrm_log)
 l_scenes, l_map, l_tot = parse(lvp_log)
-all_scenes = list(dict.fromkeys(v_scenes + l_scenes))
+s_scenes, s_map, s_tot = parse(sws_log)
+all_scenes = list(dict.fromkeys(v_scenes + l_scenes + s_scenes))
 
 print("")
-print("=" * 84)
-print(f"vkmark Comparison ({size}, threads={threads})")
-print("=" * 84)
-print(f"{'Scene':<42} | {'VROOOM FPS':>11} | {'Lavapipe FPS':>12} | {'V/L':>7}")
-print("-" * 84)
-for s in all_scenes:
-    vf = v_map.get(s)
-    lf = l_map.get(s)
-    vs = f"{vf:,}" if vf is not None else "N/A"
-    ls = f"{lf:,}" if lf is not None else "N/A"
-    ratio = f"{vf / lf:.2f}x" if (vf is not None and lf) else "-"
-    print(f"{s:<42} | {vs:>11} | {ls:>12} | {ratio:>7}")
-print("-" * 84)
-vs = f"{v_tot:,}" if v_tot is not None else "N/A"
-ls = f"{l_tot:,}" if l_tot is not None else "N/A"
-ratio = f"{v_tot / l_tot:.2f}x" if (v_tot is not None and l_tot) else "-"
-print(f"{'vkmark Score':<42} | {vs:>11} | {ls:>12} | {ratio:>7}")
-print("=" * 84)
+if sws_log:
+    print("=" * 112)
+    print(f"vkmark Comparison ({size}, threads={threads})")
+    print("=" * 112)
+    print(f"{'Scene':<42} | {'VROOOM':>9} | {'Lavapipe':>9} | {'SwiftShdr':>9} | {'V/L':>7} | {'V/S':>7}")
+    print("-" * 112)
+    for s in all_scenes:
+        vf, lf, sf = v_map.get(s), l_map.get(s), s_map.get(s)
+        vs = f"{vf:,}" if vf is not None else "N/A"
+        ls = f"{lf:,}" if lf is not None else "N/A"
+        ss = f"{sf:,}" if sf is not None else "N/A"
+        rl = f"{vf / lf:.2f}x" if (vf is not None and lf) else "-"
+        rs = f"{vf / sf:.2f}x" if (vf is not None and sf) else "-"
+        print(f"{s:<42} | {vs:>9} | {ls:>9} | {ss:>9} | {rl:>7} | {rs:>7}")
+    print("-" * 112)
+    vs = f"{v_tot:,}" if v_tot is not None else "N/A"
+    ls = f"{l_tot:,}" if l_tot is not None else "N/A"
+    ss = f"{s_tot:,}" if s_tot is not None else "N/A"
+    rl = f"{v_tot / l_tot:.2f}x" if (v_tot is not None and l_tot) else "-"
+    rs = f"{v_tot / s_tot:.2f}x" if (v_tot is not None and s_tot) else "-"
+    print(f"{'vkmark Score':<42} | {vs:>9} | {ls:>9} | {ss:>9} | {rl:>7} | {rs:>7}")
+    print("=" * 112)
+else:
+    print("=" * 84)
+    print(f"vkmark Comparison ({size}, threads={threads})")
+    print("=" * 84)
+    print(f"{'Scene':<42} | {'VROOOM FPS':>11} | {'Lavapipe FPS':>12} | {'V/L':>7}")
+    print("-" * 84)
+    for s in all_scenes:
+        vf = v_map.get(s)
+        lf = l_map.get(s)
+        vs = f"{vf:,}" if vf is not None else "N/A"
+        ls = f"{lf:,}" if lf is not None else "N/A"
+        ratio = f"{vf / lf:.2f}x" if (vf is not None and lf) else "-"
+        print(f"{s:<42} | {vs:>11} | {ls:>12} | {ratio:>7}")
+    print("-" * 84)
+    vs = f"{v_tot:,}" if v_tot is not None else "N/A"
+    ls = f"{l_tot:,}" if l_tot is not None else "N/A"
+    ratio = f"{v_tot / l_tot:.2f}x" if (v_tot is not None and l_tot) else "-"
+    print(f"{'vkmark Score':<42} | {vs:>11} | {ls:>12} | {ratio:>7}")
+    print("=" * 84)
 PY

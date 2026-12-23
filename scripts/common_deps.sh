@@ -53,6 +53,58 @@ EOF
     exit 1
 }
 
+default_swiftshader_icd() {
+    local root="$1"
+    local rel="$root/../SwiftShader/build-release/Linux/vk_swiftshader_icd.json"
+    local def="$root/../SwiftShader/build/Linux/vk_swiftshader_icd.json"
+    if [[ -f "$rel" ]]; then
+        echo "$rel"
+    elif [[ -f "$def" ]]; then
+        echo "$def"
+    elif [[ -f "/usr/share/vulkan/icd.d/vk_swiftshader_icd.json" ]]; then
+        echo "/usr/share/vulkan/icd.d/vk_swiftshader_icd.json"
+    else
+        echo "$rel"
+    fi
+}
+
+require_swiftshader_icd() {
+    local icd="$1"
+    local root="$2"
+    if [[ -f "$icd" ]]; then
+        return 0
+    fi
+    cat >&2 <<EOF
+ERROR: SwiftShader ICD manifest not found: $icd
+
+To compare against SwiftShader, set SWIFTSHADER_ICD (or pass --swiftshader-icd)
+or clone and build SwiftShader as a sibling repository:
+
+  git clone --depth=1 https://swiftshader.googlesource.com/SwiftShader "$root/../SwiftShader"
+  cmake -G Ninja -S "$root/../SwiftShader" -B "$root/../SwiftShader/build-release" \\
+      -DCMAKE_BUILD_TYPE=Release \\
+      -DSWIFTSHADER_BUILD_TESTS=OFF \\
+      -DSWIFTSHADER_BUILD_BENCHMARKS=OFF \\
+      -DSWIFTSHADER_BUILD_PVR=OFF \\
+      -DSWIFTSHADER_WARNINGS_AS_ERRORS=OFF
+  ninja -C "$root/../SwiftShader/build-release" -j"\$(nproc)" vk_swiftshader
+EOF
+    exit 1
+}
+
+# SwiftShader reads SwiftShader.ini from the current working directory.
+# Write a minimal Processor/ThreadCount config into <dir>/SwiftShader.ini.
+write_swiftshader_ini() {
+    local dir="$1"
+    local threads="$2"
+    if [[ -n "$threads" ]]; then
+        cat > "$dir/SwiftShader.ini" <<EOF
+[Processor]
+ThreadCount=$threads
+EOF
+    fi
+}
+
 require_gfxrecon() {
     local build_dir="$1"
     local target_path="$2"
@@ -221,4 +273,27 @@ Install openarena-data (providing /usr/share/games/openarena/baseoa) or pass
 EOF
         exit 1
     fi
+}
+
+require_vk_gl_cts() {
+    local cts_dir="$1"
+    local bin="$2"
+    local root="$3"
+    if [[ -x "$bin" ]]; then
+        return 0
+    fi
+    cat >&2 <<EOF
+ERROR: Vulkan CTS deqp-vk binary not found or not executable: $bin
+
+Set VK_GL_CTS_DIR / DEQP_BIN (or pass --dir / --bin), or clone and build
+KhronosGroup/VK-GL-CTS as a sibling repository (or re-run with --build):
+
+  git clone https://github.com/KhronosGroup/VK-GL-CTS.git "$root/../VK-GL-CTS"
+  cd "$root/../VK-GL-CTS"
+  git checkout vulkan-cts-1.4.7.2
+  python3 external/fetch_sources.py
+  cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DDEQP_TARGET=default
+  ninja -C build -j"\$(nproc)" deqp-vk
+EOF
+    exit 1
 }

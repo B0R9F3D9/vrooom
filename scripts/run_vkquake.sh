@@ -21,8 +21,9 @@
 #   ./scripts/run_vkquake.sh [options] [-- <extra vkQuake args...>]
 #
 # Options:
-#   --driver vrooom|lavapipe|both   Vulkan ICD(s) to run (default: vrooom)
-#   --threads <N>                   Pin VROOOM_THREADS and LP_NUM_THREADS (default: min(nproc, 32))
+#   --driver vrooom|lavapipe|swiftshader|both|all
+#                                   Vulkan ICD(s) to run (default: vrooom)
+#   --threads <N>                   Pin VROOOM_THREADS, LP_NUM_THREADS, SwiftShader ThreadCount (default: min(nproc, 32))
 #   --wave-width 4|16|64            Set VROOOM_WAVE_WIDTH (VROOOM only)
 #   --timedemo <demo1|demo2|demo3>  Run automated timedemo benchmark and exit cleanly on completion
 #   --matrix                        Run 4 apples-to-apples points (1x/4x MSAA x ssao=0/1) with --timedemo
@@ -44,6 +45,7 @@
 #   --debug-icd                     Use vrooom_icd.json (debug) instead of vrooom_icd_release.json
 #   --vrooom-icd <path>             Override VROOOM ICD manifest path
 #   --lavapipe-icd <path>           Override Lavapipe ICD manifest path
+#   --swiftshader-icd <path>        Override SwiftShader ICD manifest path
 #   --vkquake <path>                Override vkquake binary path
 #   --basedir <path>                Override Quake basedir (must contain id1/pak0.pak)
 #   --userdir <path>                Override vkQuake -userdir (default: isolated temp dir)
@@ -103,6 +105,7 @@ VROOOM_ICD="${VROOOM_ICD:-}"
 # shellcheck source=scripts/common_deps.sh
 source "$ROOT/scripts/common_deps.sh"
 LAVAPIPE_ICD="${LAVAPIPE_ICD:-$(default_lavapipe_icd "$ROOT")}"
+SWIFTSHADER_ICD="${SWIFTSHADER_ICD:-$(default_swiftshader_icd "$ROOT")}"
 VKQUAKE_BIN="${VKQUAKE_BIN:-$ROOT/../vkQuake/build/vkquake}"
 BASEDIR="${QUAKE_BASEDIR:-$ROOT/../origin-quake}"
 USERDIR_OVERRIDE=""
@@ -215,6 +218,11 @@ while [[ $# -gt 0 ]]; do
             LAVAPIPE_ICD="$2"; shift 2 ;;
         --lavapipe-icd=*)
             LAVAPIPE_ICD="${1#*=}"; shift ;;
+        --swiftshader-icd)
+            [[ $# -ge 2 ]] || die "--swiftshader-icd requires an argument"
+            SWIFTSHADER_ICD="$2"; shift 2 ;;
+        --swiftshader-icd=*)
+            SWIFTSHADER_ICD="${1#*=}"; shift ;;
         --vkquake)
             [[ $# -ge 2 ]] || die "--vkquake requires an argument"
             VKQUAKE_BIN="$2"; shift 2 ;;
@@ -251,8 +259,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$DRIVER" in
-    vrooom|lavapipe|both) ;;
-    *) die "Invalid --driver '$DRIVER' (expected vrooom|lavapipe|both)" ;;
+    vrooom|lavapipe|swiftshader|both|all) ;;
+    *) die "Invalid --driver '$DRIVER' (expected vrooom|lavapipe|swiftshader|both|all)" ;;
 esac
 
 case "$DISPLAY_MODE" in
@@ -293,14 +301,17 @@ if [[ -z "$VROOOM_ICD" ]]; then
 fi
 
 require_vkquake "$VKQUAKE_BIN" "$BASEDIR" "$ROOT"
-if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     require_lavapipe_icd "$LAVAPIPE_ICD" "$ROOT"
 fi
+if [[ "$DRIVER" == "swiftshader" || "$DRIVER" == "all" ]]; then
+    require_swiftshader_icd "$SWIFTSHADER_ICD" "$ROOT"
+fi
 
-if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     [[ -f "$VROOOM_ICD" ]] || die "VROOOM ICD manifest not found: $VROOOM_ICD"
 fi
-if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     [[ -f "$LAVAPIPE_ICD" ]] || die "Lavapipe ICD manifest not found: $LAVAPIPE_ICD"
 fi
 if [[ "$HEADLESS" -eq 1 ]]; then
@@ -525,6 +536,8 @@ build_driver_env() {
         if [[ -n "$WAVE_WIDTH" ]]; then ENV_ARGS+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH"); fi
         if [[ "$STATS" -eq 1 ]]; then ENV_ARGS+=("VROOOM_STATS=1"); fi
         if [[ "$PROFILE" -eq 1 ]]; then ENV_ARGS+=("VROOOM_PROFILE=1"); fi
+    elif [[ "$drv" == "swiftshader" ]]; then
+        icd="$SWIFTSHADER_ICD"
     else
         icd="$LAVAPIPE_ICD"
         ENV_ARGS+=("LP_NUM_THREADS=$THREADS")
@@ -602,13 +615,20 @@ run_for_driver() {
         echo "[run_vkquake] Timedemo : $TIMEDEMO" >&2
     fi
 
+    local run_cwd="$PWD"
+    if [[ "$drv" == "swiftshader" ]]; then
+        run_cwd="$WORKDIR/sw_${RUN_SEQ}"
+        mkdir -p "$run_cwd"
+        write_swiftshader_ini "$run_cwd" "$THREADS"
+    fi
+
     if [[ -z "$TIMEDEMO" ]]; then
         if [[ "$HAS_USR_TIME" -eq 1 ]]; then
-            /usr/bin/time -f "[run_vkquake] CPU ($drv): wall=%es user=%Us sys=%Ss total_cpu=%P (btop ~= user+sys / wall / ${NPROC})" \
-                env "${ENV_ARGS[@]}" "$VKQUAKE_BIN" "${VKQ_ARGS[@]}"
+            (cd "$run_cwd" && /usr/bin/time -f "[run_vkquake] CPU ($drv): wall=%es user=%Us sys=%Ss total_cpu=%P (btop ~= user+sys / wall / ${NPROC})" \
+                env "${ENV_ARGS[@]}" "$VKQUAKE_BIN" "${VKQ_ARGS[@]}")
             return $?
         else
-            env "${ENV_ARGS[@]}" "$VKQUAKE_BIN" "${VKQ_ARGS[@]}"
+            (cd "$run_cwd" && env "${ENV_ARGS[@]}" "$VKQUAKE_BIN" "${VKQ_ARGS[@]}")
             return $?
         fi
     fi
@@ -628,7 +648,7 @@ run_for_driver() {
         cmd_prefix+=(stdbuf -oL)
     fi
 
-    "${cmd_prefix[@]}" env "${ENV_ARGS[@]}" "$VKQUAKE_BIN" "${VKQ_ARGS[@]}" > "$fifo" 2>&1 &
+    (cd "$run_cwd" && exec "${cmd_prefix[@]}" env "${ENV_ARGS[@]}" "$VKQUAKE_BIN" "${VKQ_ARGS[@]}") > "$fifo" 2>&1 &
     local outer_pid=$!
     ACTIVE_VKQ_PID="$outer_pid"
 
@@ -792,8 +812,25 @@ print("=" * 98)
 print(f"vkQuake Apples-to-Apples Summary ({' | '.join(cfg_parts)})")
 print("=" * 98)
 
+has_all = any("lavapipe" in by_label[l] and "vrooom" in by_label[l] and "swiftshader" in by_label[l] for l in order)
 has_both = any("lavapipe" in by_label[l] and "vrooom" in by_label[l] for l in order)
-if has_both:
+if has_all:
+    print(f"{'Mode':<15} {'VROOOM FPS':>13} {'Lavapipe FPS':>13} {'SwiftShdr FPS':>14} {'V/L':>7} {'V/S':>7}  {'VRM CPU':>10} {'LVP CPU':>10} {'SWS CPU':>10}")
+    print("-" * 108)
+    for label in order:
+        vrm = by_label[label].get("vrooom")
+        lvp = by_label[label].get("lavapipe")
+        sws = by_label[label].get("swiftshader")
+        vfps = f"{vrm[0][2]:.1f} ({vrm[0][1]:.1f}s)" if (vrm and vrm[0]) else "FAILED"
+        lfps = f"{lvp[0][2]:.1f} ({lvp[0][1]:.1f}s)" if (lvp and lvp[0]) else "FAILED"
+        sfps = f"{sws[0][2]:.1f} ({sws[0][1]:.1f}s)" if (sws and sws[0]) else "FAILED"
+        vl = f"{vrm[0][2]/lvp[0][2]:.2f}x" if (vrm and lvp and vrm[0] and lvp[0] and lvp[0][2] > 0) else "-"
+        vs = f"{vrm[0][2]/sws[0][2]:.2f}x" if (vrm and sws and vrm[0] and sws[0] and sws[0][2] > 0) else "-"
+        vc = f"{vrm[1][4]:.1f}c" if (vrm and vrm[1]) else "-"
+        lc = f"{lvp[1][4]:.1f}c" if (lvp and lvp[1]) else "-"
+        sc = f"{sws[1][4]:.1f}c" if (sws and sws[1]) else "-"
+        print(f"{label:<15} {vfps:>13} {lfps:>13} {sfps:>14} {vl:>7} {vs:>7}  {vc:>10} {lc:>10} {sc:>10}")
+elif has_both:
     print(f"{'Mode':<15} {'Lavapipe FPS':>13} {'VROOOM FPS':>12} {'Speedup':>9}  {'LVP CPU(btop)':>14} {'VRM CPU(btop)':>14} {'User-s V/L':>11}")
     print("-" * 98)
     for label in order:
@@ -858,10 +895,17 @@ run_point() {
     local p_fsaa="$2"
     local p_ssao="$3"
 
-    if [[ "$DRIVER" == "both" ]]; then
+    if [[ "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
         run_for_driver lavapipe "$p_fsaa" "$p_ssao"
         if [[ "$DRY_RUN" -eq 0 && -n "$TIMEDEMO" ]]; then
             record_result "$label" lavapipe "$LAST_TIMEDEMO_LINE" "$LAST_TIME_FILE" "$LAST_LOG_FILE"
+        fi
+        if [[ "$DRIVER" == "all" ]]; then
+            echo ""
+            run_for_driver swiftshader "$p_fsaa" "$p_ssao"
+            if [[ "$DRY_RUN" -eq 0 && -n "$TIMEDEMO" ]]; then
+                record_result "$label" swiftshader "$LAST_TIMEDEMO_LINE" "$LAST_TIME_FILE" "$LAST_LOG_FILE"
+            fi
         fi
         echo ""
         run_for_driver vrooom "$p_fsaa" "$p_ssao"

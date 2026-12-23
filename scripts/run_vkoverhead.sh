@@ -14,21 +14,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build and run vkoverhead (CPU Vulkan driver overhead benchmark) on VROOOM
-# and/or Mesa Lavapipe, with optional side-by-side comparison.
+# Build and run vkoverhead (CPU Vulkan driver overhead benchmark) on VROOOM,
+# Mesa Lavapipe, and/or SwiftShader, with optional side-by-side comparison.
 #
 # Usage:
 #   ./scripts/run_vkoverhead.sh [options] [-- <extra vkoverhead args...>]
 #
 # Options:
-#   --driver vrooom|lavapipe|both   Vulkan ICD(s) to run (default: both)
+#   --driver vrooom|lavapipe|swiftshader|both|all
+#                                   Vulkan ICD(s) to run (default: both)
 #   --suite all|draw|submit|descriptor|misc|hic
 #                                   Subset of vkoverhead tests (default: all)
 #   --test <N>                      Run a single vkoverhead test ID
 #   --start <N>                     Start running from vkoverhead test ID
 #   --duration <secs>               Minimum seconds per test (default: 1)
 #   --fixed <iters>                 Fixed iteration count per test
-#   --threads <N>                   Set VROOOM_THREADS (VROOOM) and LP_NUM_THREADS (Lavapipe)
+#   --threads <N>                   Set VROOOM_THREADS, LP_NUM_THREADS, SwiftShader ThreadCount
 #   --wave-width 4|16|64            Set VROOOM_WAVE_WIDTH (VROOOM only)
 #   --build                         Configure (if needed) and build ../vkoverhead before running
 #   --dir <path>                    Override vkoverhead repo directory (default: ../vkoverhead)
@@ -36,6 +37,7 @@
 #   --debug-icd                     Use vrooom_icd.json instead of vrooom_icd_release.json
 #   --vrooom-icd <path>             Override VROOOM ICD manifest path
 #   --lavapipe-icd <path>           Override Lavapipe ICD manifest path
+#   --swiftshader-icd <path>        Override SwiftShader ICD manifest path
 #   --timeout <secs>                Optional per-driver timeout in seconds (0 = no timeout)
 #   --csv                           Emit raw CSV (single driver) or CSV comparison (--driver both)
 #   --list                          List vkoverhead test IDs and exit
@@ -66,6 +68,7 @@ VKOVERHEAD_BIN="${VKOVERHEAD_BIN:-}"
 DEBUG_ICD=0
 VROOOM_ICD="${VROOOM_ICD:-}"
 LAVAPIPE_ICD="${LAVAPIPE_ICD:-$(default_lavapipe_icd "$ROOT")}"
+SWIFTSHADER_ICD="${SWIFTSHADER_ICD:-$(default_swiftshader_icd "$ROOT")}"
 TIMEOUT_SEC=0
 CSV_MODE=0
 LIST_ONLY=0
@@ -156,6 +159,11 @@ while [[ $# -gt 0 ]]; do
             LAVAPIPE_ICD="$2"; shift 2 ;;
         --lavapipe-icd=*)
             LAVAPIPE_ICD="${1#*=}"; shift ;;
+        --swiftshader-icd)
+            [[ $# -ge 2 ]] || die "--swiftshader-icd requires an argument"
+            SWIFTSHADER_ICD="$2"; shift 2 ;;
+        --swiftshader-icd=*)
+            SWIFTSHADER_ICD="${1#*=}"; shift ;;
         --timeout)
             [[ $# -ge 2 ]] || die "--timeout requires an argument"
             TIMEOUT_SEC="$2"; shift 2 ;;
@@ -175,8 +183,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$DRIVER" in
-    vrooom|lavapipe|both) ;;
-    *) die "Invalid --driver '$DRIVER' (expected vrooom|lavapipe|both)" ;;
+    vrooom|lavapipe|swiftshader|both|all) ;;
+    *) die "Invalid --driver '$DRIVER' (expected vrooom|lavapipe|swiftshader|both|all)" ;;
 esac
 
 case "$SUITE" in
@@ -244,11 +252,14 @@ if [[ -z "$VROOOM_ICD" ]]; then
     fi
 fi
 
-if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     [[ -f "$VROOOM_ICD" ]] || die "VROOOM ICD manifest not found: $VROOOM_ICD (run 'cargo build --workspace --release' first)"
 fi
-if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     require_lavapipe_icd "$LAVAPIPE_ICD" "$ROOT"
+fi
+if [[ "$DRIVER" == "swiftshader" || "$DRIVER" == "all" ]]; then
+    require_swiftshader_icd "$SWIFTSHADER_ICD" "$ROOT"
 fi
 
 VK_ARGS=(-nocolor -duration "$DURATION")
@@ -267,6 +278,9 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     VK_ARGS+=("${EXTRA_ARGS[@]}")
 fi
 
+WORKDIR="$(mktemp -d /tmp/vrooom_vkoverhead_XXXXXX)"
+trap 'rm -rf "$WORKDIR"' EXIT
+
 run_driver() {
     local drv="$1"
     local extra_csv="$2"
@@ -275,6 +289,8 @@ run_driver() {
         env_args+=("VK_DRIVER_FILES=$VROOOM_ICD" "VK_ICD_FILENAMES=$VROOOM_ICD")
         [[ -z "$THREADS" ]] || env_args+=("VROOOM_THREADS=$THREADS")
         [[ -z "$WAVE_WIDTH" ]] || env_args+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH")
+    elif [[ "$drv" == "swiftshader" ]]; then
+        env_args+=("VK_DRIVER_FILES=$SWIFTSHADER_ICD" "VK_ICD_FILENAMES=$SWIFTSHADER_ICD")
     else
         env_args+=("VK_DRIVER_FILES=$LAVAPIPE_ICD" "VK_ICD_FILENAMES=$LAVAPIPE_ICD")
         [[ -z "$THREADS" ]] || env_args+=("LP_NUM_THREADS=$THREADS")
@@ -283,20 +299,28 @@ run_driver() {
     if [[ "$extra_csv" == "1" ]]; then
         cmd+=(-csv)
     fi
-    if [[ "$TIMEOUT_SEC" -gt 0 ]]; then
-        timeout "$TIMEOUT_SEC" env "${env_args[@]}" "${cmd[@]}"
+    if [[ "$drv" == "swiftshader" ]]; then
+        local sw_dir="$WORKDIR/sw_run"
+        mkdir -p "$sw_dir"
+        write_swiftshader_ini "$sw_dir" "$THREADS"
+        if [[ "$TIMEOUT_SEC" -gt 0 ]]; then
+            (cd "$sw_dir" && timeout "$TIMEOUT_SEC" env "${env_args[@]}" "${cmd[@]}")
+        else
+            (cd "$sw_dir" && env "${env_args[@]}" "${cmd[@]}")
+        fi
     else
-        env "${env_args[@]}" "${cmd[@]}"
+        if [[ "$TIMEOUT_SEC" -gt 0 ]]; then
+            timeout "$TIMEOUT_SEC" env "${env_args[@]}" "${cmd[@]}"
+        else
+            env "${env_args[@]}" "${cmd[@]}"
+        fi
     fi
 }
 
-if [[ "$DRIVER" != "both" ]]; then
+if [[ "$DRIVER" != "both" && "$DRIVER" != "all" ]]; then
     run_driver "$DRIVER" "$CSV_MODE"
     exit $?
 fi
-
-WORKDIR="$(mktemp -d /tmp/vrooom_vkoverhead_XXXXXX)"
-trap 'rm -rf "$WORKDIR"' EXIT
 
 echo "=== Running vkoverhead on VROOOM (suite=$SUITE, duration=${DURATION}s) ===" >&2
 v_rc=0
@@ -310,15 +334,27 @@ run_driver lavapipe 1 >"$WORKDIR/lavapipe.csv" || l_rc=$?
 if [[ "$l_rc" -ne 0 ]]; then
     echo "WARNING: Lavapipe vkoverhead exited with status $l_rc (partial results kept)" >&2
 fi
+SWS_CSV=""
+if [[ "$DRIVER" == "all" ]]; then
+    echo "=== Running vkoverhead on SwiftShader (suite=$SUITE, duration=${DURATION}s) ===" >&2
+    s_rc=0
+    run_driver swiftshader 1 >"$WORKDIR/swiftshader.csv" || s_rc=$?
+    if [[ "$s_rc" -ne 0 ]]; then
+        echo "WARNING: SwiftShader vkoverhead exited with status $s_rc (partial results kept)" >&2
+    fi
+    SWS_CSV="$WORKDIR/swiftshader.csv"
+fi
 
-python3 - "$WORKDIR/vrooom.csv" "$WORKDIR/lavapipe.csv" "$CSV_MODE" <<'PYEOF'
+python3 - "$WORKDIR/vrooom.csv" "$WORKDIR/lavapipe.csv" "$SWS_CSV" "$CSV_MODE" <<'PYEOF'
 import math
 import re
 import sys
 
-vrooom_path, lvp_path, csv_mode = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+vrooom_path, lvp_path, sws_path, csv_mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 
 def parse_csv(path):
+    if not path:
+        return [], {}
     rows = {}
     order = []
     unit = "op/s"
@@ -351,8 +387,54 @@ def parse_csv(path):
 
 v_order, v_rows = parse_csv(vrooom_path)
 l_order, l_rows = parse_csv(lvp_path)
+s_order, s_rows = parse_csv(sws_path)
 
-all_ids = list(dict.fromkeys(v_order + l_order))
+all_ids = list(dict.fromkeys(v_order + l_order + s_order))
+
+if sws_path:
+    if csv_mode:
+        print("#,test,unit,vrooom,lavapipe,swiftshader,ratio_v_over_l,ratio_v_over_s")
+        for tid in all_ids:
+            v, l, s = v_rows.get(tid), l_rows.get(tid), s_rows.get(tid)
+            name = (v or l or s)[0]
+            unit = (v or l or s)[3]
+            vs = v[2] if v else "N/A"
+            ls = l[2] if l else "N/A"
+            ss = s[2] if s else "N/A"
+            rl = f"{v[1] / l[1]:.2f}" if (v and l and v[1] is not None and l[1] is not None and l[1] > 0) else ""
+            rs = f"{v[1] / s[1]:.2f}" if (v and s and v[1] is not None and s[1] is not None and s[1] > 0) else ""
+            print(f"{tid},{name},{unit},{vs},{ls},{ss},{rl},{rs}")
+        sys.exit(0)
+
+    print()
+    print(f"{'#':>4}  {'Test':<42} {'Unit':>6}  {'VROOOM':>11}  {'Lavapipe':>11}  {'SwiftShdr':>11}  {'V/L':>7}  {'V/S':>7}")
+    print("-" * 114)
+    rl_list, rs_list = [], []
+    v_sup = l_sup = s_sup = 0
+    for tid in all_ids:
+        v, l, s = v_rows.get(tid), l_rows.get(tid), s_rows.get(tid)
+        name = (v or l or s)[0]
+        unit = (v or l or s)[3]
+        vs = f"{v[1]:,.0f}" if (v and v[1] is not None) else (v[2] if v else "N/A")
+        ls = f"{l[1]:,.0f}" if (l and l[1] is not None) else (l[2] if l else "N/A")
+        ss = f"{s[1]:,.0f}" if (s and s[1] is not None) else (s[2] if s else "N/A")
+        if v and v[1] is not None: v_sup += 1
+        if l and l[1] is not None: l_sup += 1
+        if s and s[1] is not None: s_sup += 1
+        rl_s = "-"
+        if v and l and v[1] is not None and l[1] is not None and l[1] > 0:
+            r = v[1] / l[1]; rl_list.append(r); rl_s = f"{r:.2f}x"
+        rs_s = "-"
+        if v and s and v[1] is not None and s[1] is not None and s[1] > 0:
+            r = v[1] / s[1]; rs_list.append(r); rs_s = f"{r:.2f}x"
+        print(f"{tid:>4}  {name:<42} {unit:>6}  {vs:>11}  {ls:>11}  {ss:>11}  {rl_s:>7}  {rs_s:>7}")
+    print("-" * 114)
+    print(f"Supported: VROOOM {v_sup}/{len(all_ids)}, Lavapipe {l_sup}/{len(all_ids)}, SwiftShader {s_sup}/{len(all_ids)}")
+    if rl_list:
+        print(f"Geometric mean (VROOOM / Lavapipe)   : {math.exp(sum(math.log(r) for r in rl_list) / len(rl_list)):.2f}x ({len(rl_list)} tests)")
+    if rs_list:
+        print(f"Geometric mean (VROOOM / SwiftShader): {math.exp(sum(math.log(r) for r in rs_list) / len(rs_list)):.2f}x ({len(rs_list)} tests)")
+    sys.exit(0)
 
 if csv_mode:
     print("#,test,unit,vrooom,lavapipe,ratio_vrooom_over_lavapipe")

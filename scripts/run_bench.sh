@@ -14,15 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Vulkan 1.3 Microbenchmark Suite Runner: VROOOM vs. ToT Mesa Lavapipe.
+# Vulkan 1.3 Microbenchmark Suite Runner: VROOOM vs. ToT Mesa Lavapipe / SwiftShader.
 #
 # Usage:
 #   ./scripts/run_bench.sh [options]
 #
 # Options:
-#   --driver vrooom|lavapipe|both   Driver(s) to benchmark (default: both)
+#   --driver vrooom|lavapipe|swiftshader|both|all
+#                                   Driver(s) to benchmark (default: both)
 #   --wave-width 4|16|64            Set VROOOM_WAVE_WIDTH (VROOOM only)
-#   --threads <N>                   Set VROOOM_THREADS (VROOOM) and LP_NUM_THREADS (Lavapipe)
+#   --threads <N>                   Set VROOOM_THREADS, LP_NUM_THREADS, SwiftShader ThreadCount
 #   --rast-threads <N>              Set VROOOM_RAST_THREADS (VROOOM only)
 #   --filter <pat>                  Run only benchmarks matching substring <pat>
 #   --iters <N>                     Timed iterations per benchmark (default: 5)
@@ -31,6 +32,7 @@
 #   --debug-icd                     Use vrooom_icd.json instead of vrooom_icd_release.json
 #   --vrooom-icd <path>             Override VROOOM ICD manifest path
 #   --lavapipe-icd <path>           Override Lavapipe ICD manifest path
+#   --swiftshader-icd <path>        Override SwiftShader ICD manifest path
 #   --json                          Emit JSON output
 #   --list                          List available benchmarks and exit
 #   -h, --help                      Show this help message
@@ -51,6 +53,7 @@ VROOOM_ICD="${VROOOM_ICD:-}"
 # shellcheck source=scripts/common_deps.sh
 source "$ROOT/scripts/common_deps.sh"
 LAVAPIPE_ICD="${LAVAPIPE_ICD:-$(default_lavapipe_icd "$ROOT")}"
+SWIFTSHADER_ICD="${SWIFTSHADER_ICD:-$(default_swiftshader_icd "$ROOT")}"
 JSON_MODE=0
 LIST_ONLY=0
 
@@ -122,6 +125,11 @@ while [[ $# -gt 0 ]]; do
             LAVAPIPE_ICD="$2"; shift 2 ;;
         --lavapipe-icd=*)
             LAVAPIPE_ICD="${1#*=}"; shift ;;
+        --swiftshader-icd)
+            [[ $# -ge 2 ]] || die "--swiftshader-icd requires an argument"
+            SWIFTSHADER_ICD="$2"; shift 2 ;;
+        --swiftshader-icd=*)
+            SWIFTSHADER_ICD="${1#*=}"; shift ;;
         --json)
             JSON_MODE=1; shift ;;
         --list)
@@ -134,8 +142,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$DRIVER" in
-    vrooom|lavapipe|both) ;;
-    *) die "Invalid --driver '$DRIVER' (expected vrooom|lavapipe|both)" ;;
+    vrooom|lavapipe|swiftshader|both|all) ;;
+    *) die "Invalid --driver '$DRIVER' (expected vrooom|lavapipe|swiftshader|both|all)" ;;
 esac
 
 if [[ -n "$WAVE_WIDTH" ]]; then
@@ -176,11 +184,14 @@ if [[ "$LIST_ONLY" -eq 1 ]]; then
     exec "$BIN" --list
 fi
 
-if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     [[ -f "$VROOOM_ICD" ]] || die "VROOOM ICD manifest not found: $VROOOM_ICD"
 fi
-if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     require_lavapipe_icd "$LAVAPIPE_ICD" "$ROOT"
+fi
+if [[ "$DRIVER" == "swiftshader" || "$DRIVER" == "all" ]]; then
+    require_swiftshader_icd "$SWIFTSHADER_ICD" "$ROOT"
 fi
 
 WORKDIR="$(mktemp -d /tmp/vrooom_bench_XXXXXX)"
@@ -208,6 +219,8 @@ run_for_driver() {
         [[ -n "$WAVE_WIDTH" ]] && env_args+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH")
         [[ -n "$THREADS" ]] && env_args+=("VROOOM_THREADS=$THREADS")
         [[ -n "$RAST_THREADS" ]] && env_args+=("VROOOM_RAST_THREADS=$RAST_THREADS")
+    elif [[ "$drv" == "swiftshader" ]]; then
+        icd="$SWIFTSHADER_ICD"
     else
         icd="$LAVAPIPE_ICD"
         [[ -n "$THREADS" ]] && env_args+=("LP_NUM_THREADS=$THREADS")
@@ -217,10 +230,17 @@ run_for_driver() {
         "VK_ICD_FILENAMES=$icd"
         "VK_LOADER_DEBUG=${VK_LOADER_DEBUG:-warn,error}"
     )
-    env "${env_args[@]}" "$BIN" "${COMMON_ARGS[@]}" "$@"
+    if [[ "$drv" == "swiftshader" ]]; then
+        local sw_dir="$WORKDIR/sw_run"
+        mkdir -p "$sw_dir"
+        write_swiftshader_ini "$sw_dir" "$THREADS"
+        (cd "$sw_dir" && env "${env_args[@]}" "$BIN" "${COMMON_ARGS[@]}" "$@")
+    else
+        env "${env_args[@]}" "$BIN" "${COMMON_ARGS[@]}" "$@"
+    fi
 }
 
-if [[ "$DRIVER" != "both" ]]; then
+if [[ "$DRIVER" != "both" && "$DRIVER" != "all" ]]; then
     if [[ "$JSON_MODE" -eq 1 ]]; then
         run_for_driver "$DRIVER" --json
     else
@@ -229,19 +249,112 @@ if [[ "$DRIVER" != "both" ]]; then
     exit 0
 fi
 
-# --driver both: run Lavapipe and VROOOM and render side-by-side comparison.
-echo "[run_bench] Running Lavapipe (ICD: $LAVAPIPE_ICD${THREADS:+, LP_NUM_THREADS=$THREADS}) ..." >&2
+# --driver both|all: run comparison drivers and render side-by-side table.
+echo "[run_bench] Running Lavapipe    (ICD: $LAVAPIPE_ICD${THREADS:+, LP_NUM_THREADS=$THREADS}) ..." >&2
 run_for_driver lavapipe --json > "$WORKDIR/lavapipe.json"
 
-echo "[run_bench] Running VROOOM   (ICD: $VROOOM_ICD${WAVE_WIDTH:+, wave=$WAVE_WIDTH}${THREADS:+, threads=$THREADS}${RAST_THREADS:+, rast=$RAST_THREADS}) ..." >&2
+SW_JSON=""
+if [[ "$DRIVER" == "all" ]]; then
+    echo "[run_bench] Running SwiftShader (ICD: $SWIFTSHADER_ICD${THREADS:+, ThreadCount=$THREADS}) ..." >&2
+    run_for_driver swiftshader --json > "$WORKDIR/swiftshader.json"
+    SW_JSON="$WORKDIR/swiftshader.json"
+fi
+
+echo "[run_bench] Running VROOOM      (ICD: $VROOOM_ICD${WAVE_WIDTH:+, wave=$WAVE_WIDTH}${THREADS:+, threads=$THREADS}${RAST_THREADS:+, rast=$RAST_THREADS}) ..." >&2
 run_for_driver vrooom --json > "$WORKDIR/vrooom.json"
 
 if [[ "$JSON_MODE" -eq 1 ]]; then
-    python3 - "$WORKDIR/lavapipe.json" "$WORKDIR/vrooom.json" <<'PYEOF'
+    python3 - "$WORKDIR/lavapipe.json" "$WORKDIR/vrooom.json" "$SW_JSON" <<'PYEOF'
 import json, sys
+out = {"lavapipe": json.load(open(sys.argv[1])), "vrooom": json.load(open(sys.argv[2]))}
+if sys.argv[3]:
+    out["swiftshader"] = json.load(open(sys.argv[3]))
+print(json.dumps(out, indent=2))
+PYEOF
+    exit 0
+fi
+
+if [[ -n "$SW_JSON" ]]; then
+    python3 - "$WORKDIR/lavapipe.json" "$SW_JSON" "$WORKDIR/vrooom.json" "$WAVE_WIDTH" "$THREADS" "$RAST_THREADS" <<'PYEOF'
+import json, math, sys
+
 lvp = json.load(open(sys.argv[1]))
-vrm = json.load(open(sys.argv[2]))
-print(json.dumps({"lavapipe": lvp, "vrooom": vrm}, indent=2))
+sws = json.load(open(sys.argv[2]))
+vrm = json.load(open(sys.argv[3]))
+wave_width, threads, rast_threads = sys.argv[4:7]
+
+lvp_map = {b["name"]: b for b in lvp["benchmarks"]}
+sws_map = {b["name"]: b for b in sws["benchmarks"]}
+vrm_map = {b["name"]: b for b in vrm["benchmarks"]}
+names = [b["name"] for b in lvp["benchmarks"]]
+
+cfg_parts = [f"{lvp['size']}x{lvp['size']} RGBA8+D32F", f"warmup={lvp['warmup']}", f"iters={lvp['iters']}"]
+if wave_width:
+    cfg_parts.append(f"VROOOM_WAVE_WIDTH={wave_width}")
+if threads:
+    cfg_parts.append(f"threads={threads}")
+if rast_threads:
+    cfg_parts.append(f"VROOOM_RAST_THREADS={rast_threads}")
+
+print("=" * 114)
+print("VROOOM vs. Lavapipe vs. SwiftShader Microbenchmark Comparison")
+print("=" * 114)
+print(f"Lavapipe    : {lvp['device']}")
+print(f"SwiftShader : {sws['device']}")
+print(f"VROOOM      : {vrm['device']}")
+print(f"Config      : {' | '.join(cfg_parts)}")
+print()
+hdr = (
+    f"{'Benchmark':<30} | {'VRM ms':>8} | {'LVP ms':>8} | {'SWS ms':>8} | "
+    f"{'L/V Spd':>8} | {'S/V Spd':>8} | {'Pixel (L/S)'}"
+)
+sep = (
+    "-" * 31 + "+" + "-" * 10 + "+" + "-" * 10 + "+" + "-" * 10 + "+" +
+    "-" * 10 + "+" + "-" * 10 + "+" + "-" * 17
+)
+print(hdr)
+print(sep)
+
+lv_by_fam, sv_by_fam = {}, {}
+lv_all, sv_all = [], []
+prev_fam = None
+
+def pix_status(ref, v):
+    if ref["checksum"] == v["checksum"]:
+        return "EXACT"
+    max_d = max(abs(a - b) for a, b in zip(ref["avg_rgba"], v["avg_rgba"]))
+    if max_d <= 1.5 and ref["nonzero_pixels"] > 0 and v["nonzero_pixels"] > 0:
+        return "~OK"
+    return f"DIFF({max_d:.0f})"
+
+for name in names:
+    lb, sb, vb = lvp_map.get(name), sws_map.get(name), vrm_map.get(name)
+    if not (lb and sb and vb):
+        continue
+    fam = lb["family"]
+    if prev_fam is not None and fam != prev_fam:
+        print(sep)
+    prev_fam = fam
+    lms, sms, vms = max(lb["median_ms"], 1e-6), max(sb["median_ms"], 1e-6), max(vb["median_ms"], 1e-6)
+    lv_spd = lms / vms
+    sv_spd = sms / vms
+    lv_by_fam.setdefault(fam, []).append(lv_spd)
+    sv_by_fam.setdefault(fam, []).append(sv_spd)
+    lv_all.append(lv_spd)
+    sv_all.append(sv_spd)
+    pm = f"{pix_status(lb, vb)}/{pix_status(sb, vb)}"
+    print(f"{name:<30} | {vb['median_ms']:8.3f} | {lb['median_ms']:8.3f} | {sb['median_ms']:8.3f} | {lv_spd:7.2f}x | {sv_spd:7.2f}x | {pm}")
+
+def geomean(vals):
+    return math.exp(sum(math.log(v) for v in vals) / len(vals)) if vals else 0.0
+
+print(sep)
+for fam in lv_by_fam:
+    print(f"{'GEOMEAN (' + fam + ')':<30} | {'':>8} | {'':>8} | {'':>8} | {geomean(lv_by_fam[fam]):7.2f}x | {geomean(sv_by_fam[fam]):7.2f}x |")
+if len(lv_by_fam) > 1:
+    print(f"{'GEOMEAN (overall)':<30} | {'':>8} | {'':>8} | {'':>8} | {geomean(lv_all):7.2f}x | {geomean(sv_all):7.2f}x |")
+print()
+print("Speedup = Ref_ms / VROOOM_ms (>1.00x means VROOOM is faster).")
 PYEOF
     exit 0
 fi

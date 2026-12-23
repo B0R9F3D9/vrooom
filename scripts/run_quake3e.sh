@@ -21,8 +21,9 @@
 #   ./scripts/run_quake3e.sh [options] [-- <extra quake3e args...>]
 #
 # Options:
-#   --driver vrooom|lavapipe|both   Vulkan ICD(s) to run (default: vrooom)
-#   --threads <N>                   Set VROOOM_THREADS and LP_NUM_THREADS (default: min(nproc, 16))
+#   --driver vrooom|lavapipe|swiftshader|both|all
+#                                   Vulkan ICD(s) to run (default: vrooom)
+#   --threads <N>                   Set VROOOM_THREADS, LP_NUM_THREADS, SwiftShader ThreadCount
 #   --wave-width 4|16|64            Set VROOOM_WAVE_WIDTH (VROOOM only)
 #   --width <W>                     Window width in pixels (default: 1024)
 #   --height <H>                    Window height in pixels (default: 768)
@@ -33,12 +34,13 @@
 #   --map <name>                    Start directly on a map (e.g. aggressor)
 #   --timedemo <demo|auto>          Replay timedemo and exit; 'auto' records a reproducible
 #                                   aggressor botmatch demo once and replays it on all drivers
-#   --headless                      Run under a private Xvfb display (default when --driver both)
+#   --headless                      Run under a private Xvfb display (default when --driver both|all)
 #   --build                         Build ../Quake3e (Vulkan) and ../openarena-gamecode (.so)
 #   --dir <path>                    Override Quake3e repo directory (default: ../Quake3e)
 #   --debug-icd                     Use vrooom_icd.json instead of vrooom_icd_release.json
 #   --vrooom-icd <path>             Override VROOOM ICD manifest path
 #   --lavapipe-icd <path>           Override Lavapipe ICD manifest path
+#   --swiftshader-icd <path>        Override SwiftShader ICD manifest path
 #   --stats                         Enable VROOOM_STATS=1 (VROOOM only)
 #   --profile                       Enable VROOOM_PROFILE=1 (VROOOM only)
 #   -h, --help                      Show this help message
@@ -72,6 +74,7 @@ Q3_DIR="${QUAKE3E_DIR:-$ROOT/../Quake3e}"
 DEBUG_ICD=0
 VROOOM_ICD="${VROOOM_ICD:-}"
 LAVAPIPE_ICD="${LAVAPIPE_ICD:-$(default_lavapipe_icd "$ROOT")}"
+SWIFTSHADER_ICD="${SWIFTSHADER_ICD:-$(default_swiftshader_icd "$ROOT")}"
 STATS=0
 PROFILE=0
 EXTRA_ARGS=()
@@ -118,6 +121,8 @@ while [[ $# -gt 0 ]]; do
         --vrooom-icd=*) VROOOM_ICD="${1#*=}"; shift ;;
         --lavapipe-icd) LAVAPIPE_ICD="$2"; shift 2 ;;
         --lavapipe-icd=*) LAVAPIPE_ICD="${1#*=}"; shift ;;
+        --swiftshader-icd) SWIFTSHADER_ICD="$2"; shift 2 ;;
+        --swiftshader-icd=*) SWIFTSHADER_ICD="${1#*=}"; shift ;;
         --stats)        STATS=1; shift ;;
         --profile)      PROFILE=1; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -127,11 +132,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$DRIVER" in
-    vrooom|lavapipe|both) ;;
-    *) die "--driver must be vrooom, lavapipe, or both" ;;
+    vrooom|lavapipe|swiftshader|both|all) ;;
+    *) die "--driver must be vrooom, lavapipe, swiftshader, both, or all" ;;
 esac
 
-if [[ "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     HEADLESS=1
 fi
 
@@ -178,11 +183,14 @@ ensure_vrooom_icd() {
     fi
 }
 
-if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "vrooom" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     ensure_vrooom_icd
 fi
-if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" ]]; then
+if [[ "$DRIVER" == "lavapipe" || "$DRIVER" == "both" || "$DRIVER" == "all" ]]; then
     require_lavapipe_icd "$LAVAPIPE_ICD" "$ROOT"
+fi
+if [[ "$DRIVER" == "swiftshader" || "$DRIVER" == "all" ]]; then
+    require_swiftshader_icd "$SWIFTSHADER_ICD" "$ROOT"
 fi
 
 TMPDIR_RUN="$(mktemp -d -t vrooom_quake3e_XXXXXX)"
@@ -261,6 +269,7 @@ quit
 EOF
     REC_ICD="$VROOOM_ICD"
     [[ -z "$REC_ICD" ]] && REC_ICD="$LAVAPIPE_ICD"
+    [[ ! -f "$REC_ICD" && -f "$SWIFTSHADER_ICD" ]] && REC_ICD="$SWIFTSHADER_ICD"
     echo "=== Recording reproducible aggressor botmatch demo (oa_bench.dm_68) ==="
     mapfile -t BASE_ARGS < <(common_q3_args)
     (cd "$Q3_BUILD" && env DISPLAY="$DISPLAY_TO_USE" SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy \
@@ -283,6 +292,8 @@ run_one() {
         [[ -n "$WAVE_WIDTH" ]] && env_args+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH")
         [[ "$STATS" -eq 1 ]] && env_args+=("VROOOM_STATS=1")
         [[ "$PROFILE" -eq 1 ]] && env_args+=("VROOOM_PROFILE=1")
+    elif [[ "$drv" == "swiftshader" ]]; then
+        env_args+=("VK_ICD_FILENAMES=$SWIFTSHADER_ICD" "VK_DRIVER_FILES=$SWIFTSHADER_ICD")
     else
         env_args+=("VK_ICD_FILENAMES=$LAVAPIPE_ICD" "VK_DRIVER_FILES=$LAVAPIPE_ICD")
         env_args+=("LP_NUM_THREADS=$THREADS")
@@ -299,30 +310,44 @@ run_one() {
     fi
 
     echo "=== Running Quake3e Vulkan on $drv (${WIDTH}x${HEIGHT}, threads=$THREADS, game=$BASEGAME) ==="
+    local run_dir="$Q3_BUILD"
+    if [[ "$drv" == "swiftshader" ]]; then
+        run_dir="$TMPDIR_RUN/sw_q3"
+        mkdir -p "$run_dir"
+        write_swiftshader_ini "$run_dir" "$THREADS"
+    fi
     if [[ -n "$out_file" ]]; then
-        (cd "$Q3_BUILD" && env "${env_args[@]}" "$Q3_BIN" "${Q3_ARGS[@]}") 2>&1 | tee "$out_file"
+        (cd "$run_dir" && env "${env_args[@]}" "$Q3_BIN" "${Q3_ARGS[@]}") 2>&1 | tee "$out_file"
     else
-        (cd "$Q3_BUILD" && env "${env_args[@]}" "$Q3_BIN" "${Q3_ARGS[@]}")
+        (cd "$run_dir" && env "${env_args[@]}" "$Q3_BIN" "${Q3_ARGS[@]}")
     fi
 }
 
-if [[ "$DRIVER" != "both" ]]; then
+if [[ "$DRIVER" != "both" && "$DRIVER" != "all" ]]; then
     run_one "$DRIVER" ""
     exit 0
 fi
 
 VRM_LOG="$TMPDIR_RUN/vrooom.log"
 LVP_LOG="$TMPDIR_RUN/lavapipe.log"
+SWS_LOG=""
 run_one "vrooom" "$VRM_LOG"
 echo ""
 run_one "lavapipe" "$LVP_LOG"
+if [[ "$DRIVER" == "all" ]]; then
+    SWS_LOG="$TMPDIR_RUN/swiftshader.log"
+    echo ""
+    run_one "swiftshader" "$SWS_LOG"
+fi
 
-python3 - "$VRM_LOG" "$LVP_LOG" "$WIDTH" "$HEIGHT" "$THREADS" "$DEMO_TO_RUN" <<'PY'
+python3 - "$VRM_LOG" "$LVP_LOG" "$SWS_LOG" "$WIDTH" "$HEIGHT" "$THREADS" "$DEMO_TO_RUN" <<'PY'
 import re, sys
 
-vrm_log, lvp_log, w, h, threads, demo = sys.argv[1:7]
+vrm_log, lvp_log, sws_log, w, h, threads, demo = sys.argv[1:8]
 
 def parse(path):
+    if not path:
+        return None, None, None, None
     fps = frames = secs = cgame = None
     for line in open(path, encoding="latin-1", errors="replace"):
         m = re.search(r"(\d+)\s+frames,\s+([0-9.]+)\s+seconds:\s+([0-9.]+)\s+fps", line)
@@ -335,14 +360,19 @@ def parse(path):
 
 vf, vs, vfps, vc = parse(vrm_log)
 lf, ls, lfps, lc = parse(lvp_log)
+sf, ss, sfps, sc = parse(sws_log)
 
 print("")
-print("=" * 76)
+print("=" * 78)
 print(f"Quake3e Vulkan Summary ({demo} @ {w}x{h} | threads={threads})")
-print("=" * 76)
-print(f"VROOOM   : {vfps:.1f} fps ({vf} frames, {vs:.2f}s) | CL_InitCGame={vc}s" if vfps else "VROOOM   : N/A")
-print(f"Lavapipe : {lfps:.1f} fps ({lf} frames, {ls:.2f}s) | CL_InitCGame={lc}s" if lfps else "Lavapipe : N/A")
+print("=" * 78)
+print(f"VROOOM      : {vfps:.1f} fps ({vf} frames, {vs:.2f}s) | CL_InitCGame={vc}s" if vfps else "VROOOM      : N/A")
+print(f"Lavapipe    : {lfps:.1f} fps ({lf} frames, {ls:.2f}s) | CL_InitCGame={lc}s" if lfps else "Lavapipe    : N/A")
+if sws_log:
+    print(f"SwiftShader : {sfps:.1f} fps ({sf} frames, {ss:.2f}s) | CL_InitCGame={sc}s" if sfps else "SwiftShader : N/A")
 if vfps and lfps:
-    print(f"Ratio    : {vfps / lfps:.2f}x (VROOOM / Lavapipe)")
-print("=" * 76)
+    print(f"VROOOM / Lavapipe    : {vfps / lfps:.2f}x")
+if vfps and sfps:
+    print(f"VROOOM / SwiftShader : {vfps / sfps:.2f}x")
+print("=" * 78)
 PY
