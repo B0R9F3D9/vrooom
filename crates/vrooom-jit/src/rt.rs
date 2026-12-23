@@ -1202,8 +1202,9 @@ pub unsafe fn query_compacted_size(as_ptr: *const u8) -> u64 {
     }
 }
 
-/// Collect distinct non-zero BLAS pointers referenced by a TLAS in first-appearance order.
-unsafe fn collect_unique_tlas_blas_handles(as_ptr: *const u8, hdr: &AsHeader) -> Vec<u64> {
+/// Collect all active (non-zero) BLAS pointers referenced by a TLAS in instance order
+/// (preserving duplicates so serialized header handleCount matches per-instance BLAS addresses).
+unsafe fn collect_tlas_blas_handles(as_ptr: *const u8, hdr: &AsHeader) -> Vec<u64> {
     let mut handles: Vec<u64> = Vec::new();
     if hdr.magic != AS_MAGIC_TLAS || hdr.prim_count == 0 {
         return handles;
@@ -1211,31 +1212,31 @@ unsafe fn collect_unique_tlas_blas_handles(as_ptr: *const u8, hdr: &AsHeader) ->
     let insts = as_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
     for i in 0..hdr.prim_count as usize {
         let inst = core::ptr::read_unaligned(insts.add(i));
-        if inst.blas_ptr != 0 && !handles.contains(&inst.blas_ptr) {
+        if inst.blas_ptr != 0 {
             handles.push(inst.blas_ptr);
         }
     }
     handles
 }
 
-/// Read serialized byte size of a built AS (including 56-byte Vulkan header + unique TLAS handle list).
+/// Read serialized byte size of a built AS (including 56-byte Vulkan header + TLAS handle list).
 pub unsafe fn query_serialization_size(as_ptr: *const u8) -> u64 {
     if as_ptr.is_null() {
         return AS_SERIALIZED_HEADER_BYTES as u64;
     }
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
     let body = hdr.used_bytes.max(size_of::<AsHeader>() as u64);
-    let blas_handles = collect_unique_tlas_blas_handles(as_ptr, &hdr).len() as u64;
+    let blas_handles = collect_tlas_blas_handles(as_ptr, &hdr).len() as u64;
     (AS_SERIALIZED_HEADER_BYTES as u64) + blas_handles * 8 + body
 }
 
-/// Number of unique bottom-level AS pointers referenced by a TLAS (`0` for a BLAS).
+/// Number of bottom-level AS pointers referenced by a TLAS (`0` for a BLAS).
 pub unsafe fn query_serialization_blas_pointers(as_ptr: *const u8) -> u64 {
     if as_ptr.is_null() {
         return 0;
     }
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
-    collect_unique_tlas_blas_handles(as_ptr, &hdr).len() as u64
+    collect_tlas_blas_handles(as_ptr, &hdr).len() as u64
 }
 
 /// Copy (`CLONE` or `COMPACT`) an acceleration structure.
@@ -1256,8 +1257,8 @@ pub unsafe fn serialize_as(src_ptr: *const u8, dst_ptr: *mut u8) {
     }
     let hdr = core::ptr::read_unaligned(src_ptr as *const AsHeader);
     let body_size = hdr.used_bytes.max(size_of::<AsHeader>() as u64);
-    let unique_handles = collect_unique_tlas_blas_handles(src_ptr, &hdr);
-    let blas_count = unique_handles.len() as u64;
+    let blas_handles = collect_tlas_blas_handles(src_ptr, &hdr);
+    let blas_count = blas_handles.len() as u64;
     let total_size = (AS_SERIALIZED_HEADER_BYTES as u64) + blas_count * 8 + body_size;
 
     core::ptr::copy_nonoverlapping(VROOOM_AS_DRIVER_UUID.as_ptr(), dst_ptr, 16);
@@ -1267,23 +1268,22 @@ pub unsafe fn serialize_as(src_ptr: *const u8, dst_ptr: *mut u8) {
     core::ptr::write_unaligned(dst_ptr.add(48) as *mut u64, blas_count);
 
     let mut cur = dst_ptr.add(AS_SERIALIZED_HEADER_BYTES);
-    for &h in &unique_handles {
+    for &h in &blas_handles {
         core::ptr::write_unaligned(cur as *mut u64, h);
         cur = cur.add(8);
     }
     core::ptr::copy_nonoverlapping(src_ptr, cur, body_size as usize);
     if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
         let dst_insts = cur.add(hdr.prims_offset as usize) as *mut TlasInst;
+        let mut slot = 0u64;
         for i in 0..hdr.prim_count as usize {
             let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
             inst.blas_ptr = if inst.blas_ptr == 0 {
                 u64::MAX
             } else {
-                unique_handles
-                    .iter()
-                    .position(|&h| h == inst.blas_ptr)
-                    .map(|idx| idx as u64)
-                    .unwrap_or(u64::MAX)
+                let idx = slot;
+                slot += 1;
+                idx
             };
             core::ptr::write_unaligned(dst_insts.add(i), inst);
         }

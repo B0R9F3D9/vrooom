@@ -598,6 +598,19 @@ fn border_color_for_image(
 }
 
 #[inline]
+fn clamp_dref_for_format(format: u32, ref_z: f32) -> f32 {
+    // Vulkan §16.7.2: for fixed-point normalized depth formats, Dref is clamped to [0, 1]
+    // before performing the depth compare operation.
+    match format {
+        VK_FORMAT_D16_UNORM
+        | VK_FORMAT_X8_D24_UNORM_PACK32
+        | VK_FORMAT_D16_UNORM_S8_UINT
+        | VK_FORMAT_D24_UNORM_S8_UINT => ref_z.clamp(0.0, 1.0),
+        _ => ref_z,
+    }
+}
+
+#[inline]
 fn compare_f32(op: u32, reference: f32, texel: f32) -> f32 {
     let pass = match op {
         0 => false,              // NEVER
@@ -11471,10 +11484,11 @@ unsafe fn sample_level_2d(
             _ => border_color_for_image(img, samp),
         };
         if let Some(ref_z) = dref {
+            let ref_c = clamp_dref_for_format(img.format, ref_z);
             let cmp = if samp.compare_enable != 0 {
-                compare_f32(samp.compare_op, ref_z, c[0])
+                compare_f32(samp.compare_op, ref_c, c[0])
             } else {
-                compare_f32(3, ref_z, c[0])
+                compare_f32(3, ref_c, c[0])
             };
             [cmp, cmp, cmp, cmp]
         } else {
@@ -11536,10 +11550,11 @@ unsafe fn sample_level_cube_seamless(
         let lyr = (cube_base_layer + f_idx).min(max_layer);
         let c = read_texel_with_fn(img, read_fn, is_int, mip, lyr, x, y, 0);
         if let Some(ref_z) = dref {
+            let ref_c = clamp_dref_for_format(img.format, ref_z);
             let cmp = if samp.compare_enable != 0 {
-                compare_f32(samp.compare_op, ref_z, c[0])
+                compare_f32(samp.compare_op, ref_c, c[0])
             } else {
-                compare_f32(3, ref_z, c[0])
+                compare_f32(3, ref_c, c[0])
             };
             [cmp, cmp, cmp, cmp]
         } else {
@@ -12992,10 +13007,11 @@ pub extern "C" fn vrooom_image_gather_quad(
 
         let eval_texel = |c: [f32; 4]| -> f32 {
             if is_dref {
+                let ref_c = clamp_dref_for_format(img.format, extra[lane]);
                 if samp.compare_enable != 0 {
-                    compare_f32(samp.compare_op, extra[lane], c[0])
+                    compare_f32(samp.compare_op, ref_c, c[0])
                 } else {
-                    compare_f32(3, extra[lane], c[0])
+                    compare_f32(3, ref_c, c[0])
                 }
             } else {
                 c[comp]

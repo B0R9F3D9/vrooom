@@ -25,11 +25,17 @@ pub const TILE_SIZE: i32 = 8;
 pub const TILE_SHIFT: u32 = 3;
 pub const QUADS_PER_TILE: usize = 16;
 
-/// Maximum varying `vec4` locations supported between VS and FS (16 × 4 = 64 scalars).
+/// Maximum user varying `vec4` locations supported between VS and FS (32 × 4 = 128 scalars).
 pub const MAX_VARYING_LOCATIONS: usize = 32;
-pub const MAX_VARYING_SCALARS: usize = MAX_VARYING_LOCATIONS * 4;
+pub const MAX_USER_VARYING_SCALARS: usize = MAX_VARYING_LOCATIONS * 4;
 pub const MAX_CLIP_DISTANCES: usize = 8;
 pub const MAX_CULL_DISTANCES: usize = 8;
+/// Varying scalar base slots reserved for perspective-correct fragment reads of
+/// `gl_ClipDistance[0..8]` and `gl_CullDistance[0..8]`.
+pub const CLIP_DIST_VARYING_BASE: usize = MAX_USER_VARYING_SCALARS;
+pub const CULL_DIST_VARYING_BASE: usize = CLIP_DIST_VARYING_BASE + MAX_CLIP_DISTANCES;
+pub const MAX_VARYING_SCALARS: usize =
+    MAX_USER_VARYING_SCALARS + MAX_CLIP_DISTANCES + MAX_CULL_DISTANCES;
 
 /// 2D Morton (Z-order) offsets `(px, py)` for the 16 2×2 quads inside an 8×8 tile.
 /// Each entry gives the top-left pixel offset `(0|2|4|6, 0|2|4|6)` of the quad.
@@ -1606,6 +1612,41 @@ impl Default for RasterOptions {
     }
 }
 
+/// Compute Vulkan §26.9.2 depth bias offset `o` for a triangle with screen-space vertex depths
+/// `(z0, z1, z2)` and screen-space depth slopes `(dz_dx, dz_dy)`.
+///
+/// `opts.depth_res_r == 0.0` signals a floating-point depth format (`D32_SFLOAT`), where
+/// `r = 2^(exponent(max(|z0|, |z1|, |z2|)) - 23)` (clamped to `2^-126`).
+#[inline]
+pub fn compute_depth_bias_offset(
+    opts: &RasterOptions,
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    dz_dx: f32,
+    dz_dy: f32,
+) -> f32 {
+    let m = dz_dx.abs().max(dz_dy.abs());
+    let r = if opts.depth_res_r == 0.0 {
+        let zmax = z0.abs().max(z1.abs()).max(z2.abs());
+        let exp_bits = (zmax.to_bits() >> 23) & 0xFF;
+        if exp_bits == 0 {
+            f32::from_bits(1 << 23)
+        } else {
+            f32::from_bits(exp_bits.saturating_sub(23).max(1) << 23)
+        }
+    } else {
+        opts.depth_res_r
+    };
+    let mut o = opts.depth_bias_slope * m + opts.depth_bias_constant * r;
+    if opts.depth_bias_clamp > 0.0 {
+        o = o.min(opts.depth_bias_clamp);
+    } else if opts.depth_bias_clamp < 0.0 {
+        o = o.max(opts.depth_bias_clamp);
+    }
+    o
+}
+
 /// Read-only triangle setup & pre-differenced attribute block (`P0, P10, P20`)
 /// read directly by Cranelift-JIT pull-model Fragment Shaders.
 ///
@@ -2415,14 +2456,7 @@ impl TriangleSetup {
         if opts.depth_bias_enable {
             let dz_dx = db1_dx * dz10 + db2_dx * dz20;
             let dz_dy = db1_dy * dz10 + db2_dy * dz20;
-            let m = dz_dx.abs().max(dz_dy.abs());
-            let mut o = opts.depth_bias_slope * m + opts.depth_bias_constant * opts.depth_res_r;
-            if opts.depth_bias_clamp > 0.0 {
-                o = o.min(opts.depth_bias_clamp);
-            } else if opts.depth_bias_clamp < 0.0 {
-                o = o.max(opts.depth_bias_clamp);
-            }
-            z0_final += o;
+            z0_final += compute_depth_bias_offset(opts, pre.z0, pre.z1, pre.z2, dz_dx, dz_dy);
         }
 
         self.x0 = pre.x0;
@@ -2503,14 +2537,7 @@ impl TriangleSetup {
         if opts.depth_bias_enable {
             let dz_dx = db1_dx * dz10 + db2_dx * dz20;
             let dz_dy = db1_dy * dz10 + db2_dy * dz20;
-            let m = dz_dx.abs().max(dz_dy.abs());
-            let mut o = opts.depth_bias_slope * m + opts.depth_bias_constant * opts.depth_res_r;
-            if opts.depth_bias_clamp > 0.0 {
-                o = o.min(opts.depth_bias_clamp);
-            } else if opts.depth_bias_clamp < 0.0 {
-                o = o.max(opts.depth_bias_clamp);
-            }
-            z0_final += o;
+            z0_final += compute_depth_bias_offset(opts, pre.z0, pre.z1, pre.z2, dz_dx, dz_dy);
         }
 
         self.x0 = pre.x0;
@@ -2726,14 +2753,7 @@ impl TriangleSetup {
         if opts.depth_bias_enable {
             let dz_dx = db1_dx * dz10 + db2_dx * dz20;
             let dz_dy = db1_dy * dz10 + db2_dy * dz20;
-            let m = dz_dx.abs().max(dz_dy.abs());
-            let mut o = opts.depth_bias_slope * m + opts.depth_bias_constant * opts.depth_res_r;
-            if opts.depth_bias_clamp > 0.0 {
-                o = o.min(opts.depth_bias_clamp);
-            } else if opts.depth_bias_clamp < 0.0 {
-                o = o.max(opts.depth_bias_clamp);
-            }
-            z0_final += o;
+            z0_final += compute_depth_bias_offset(opts, z0, z1, z2, dz_dx, dz_dy);
         }
 
         self.x0 = x0;
@@ -3093,6 +3113,31 @@ pub fn clip_triangle_vulkan_full(
     )
 }
 
+#[inline(always)]
+fn sync_clip_cull_varyings(
+    v: &mut ClipVertex,
+    active_varyings: usize,
+    n_clip: usize,
+    n_cull: usize,
+) {
+    if active_varyings > CLIP_DIST_VARYING_BASE {
+        for k in 0..n_clip {
+            let s = CLIP_DIST_VARYING_BASE + k;
+            if s < active_varyings {
+                v.varyings[s] = v.clip_dist[k];
+            }
+        }
+        if active_varyings > CULL_DIST_VARYING_BASE {
+            for k in 0..n_cull {
+                let s = CULL_DIST_VARYING_BASE + k;
+                if s < active_varyings {
+                    v.varyings[s] = v.cull_dist[k];
+                }
+            }
+        }
+    }
+}
+
 /// Guard-band triangle clipper: passes triangles strictly inside Z/W clip planes and user
 /// clip/cull distances through unsplit whenever all 3 vertices lie within an 8× XY guard band
 /// (`|x| <= 8*w`, `|y| <= 8*w`). Because the rasterizer always intersects `clip_rect` with
@@ -3146,6 +3191,11 @@ pub fn clip_triangle_vulkan_guard_band(
                 out_poly[0] = *v0;
                 out_poly[1] = *v1;
                 out_poly[2] = *v2;
+                if active_varyings > CLIP_DIST_VARYING_BASE {
+                    for v in &mut out_poly[..3] {
+                        sync_clip_cull_varyings(v, active_varyings, n_clip, n_cull);
+                    }
+                }
                 return 3;
             }
         }
@@ -3224,6 +3274,11 @@ pub fn clip_triangle_vulkan_with_interp(
             out_poly[0] = *v0;
             out_poly[1] = *v1;
             out_poly[2] = *v2;
+            if active_varyings > CLIP_DIST_VARYING_BASE {
+                for v in &mut out_poly[..3] {
+                    sync_clip_cull_varyings(v, active_varyings, n_clip, n_cull);
+                }
+            }
             return 3;
         }
     }
@@ -3250,6 +3305,12 @@ pub fn clip_triangle_vulkan_with_interp(
     copy_compact(&mut buf_a[0], v0, n_var, n_clip);
     copy_compact(&mut buf_a[1], v1, n_var, n_clip);
     copy_compact(&mut buf_a[2], v2, n_var, n_clip);
+    if n_var > CLIP_DIST_VARYING_BASE {
+        for (dst, src) in buf_a[..3].iter_mut().zip([v0, v1, v2]) {
+            dst.cull_dist[..n_cull].copy_from_slice(&src.cull_dist[..n_cull]);
+            sync_clip_cull_varyings(dst, n_var, n_clip, n_cull);
+        }
+    }
     let mut count = 3usize;
 
     // 0..4: x/y frustum; 4..6: z frustum (if !depth_clamp) or w>=1e-6 (if depth_clamp); 6..: user clip planes
@@ -3309,7 +3370,7 @@ pub fn clip_triangle_vulkan_with_interp(
                         t
                     };
                     for c in 0..n_var {
-                        let bit = 1u64 << c;
+                        let bit = if c < 64 { 1u64 << c } else { 0 };
                         if (flat_mask & bit) != 0 {
                             // Preserve provoking vertex bit pattern verbatim (safe for integer/NaN flat varyings).
                             dst.varyings[c] = v0.varyings[c];
@@ -3420,6 +3481,13 @@ pub fn expand_point_vulkan(
     let max_x = cx + half;
     let min_y = cy - half;
     let max_y = cy + half;
+    let mut pt_vars = v.varyings;
+    for k in 0..clip_dist_count.min(MAX_CLIP_DISTANCES) {
+        pt_vars[CLIP_DIST_VARYING_BASE + k] = v.clip_dist[k];
+    }
+    for k in 0..cull_dist_count.min(MAX_CULL_DISTANCES) {
+        pt_vars[CULL_DIST_VARYING_BASE + k] = v.cull_dist[k];
+    }
     Some(ExpandedQuadVerts {
         corners: [
             [min_x, min_y, cz, q],
@@ -3428,7 +3496,7 @@ pub fn expand_point_vulkan(
             [max_x, min_y, cz, q],
         ],
         var_idx: [0, 0, 0, 0],
-        endpoint_varyings: [v.varyings, v.varyings],
+        endpoint_varyings: [pt_vars, pt_vars],
         is_point: true,
         point_min_x: min_x,
         point_min_y: min_y,
@@ -3512,8 +3580,23 @@ pub fn clip_and_expand_line_vulkan_mode(
             pos[k] = v0.pos[k] + t * (v1.pos[k] - v0.pos[k]);
         }
         let mut vars = [0.0f32; MAX_VARYING_SCALARS];
-        for c in 0..n_var {
+        let n_user = n_var.min(CLIP_DIST_VARYING_BASE);
+        for c in 0..n_user {
             vars[c] = v0.varyings[c] + t * (v1.varyings[c] - v0.varyings[c]);
+        }
+        if n_var > CLIP_DIST_VARYING_BASE {
+            for k in 0..n_clip {
+                let s = CLIP_DIST_VARYING_BASE + k;
+                if s < n_var {
+                    vars[s] = v0.clip_dist[k] + t * (v1.clip_dist[k] - v0.clip_dist[k]);
+                }
+            }
+            for k in 0..n_cull {
+                let s = CULL_DIST_VARYING_BASE + k;
+                if s < n_var {
+                    vars[s] = v0.cull_dist[k] + t * (v1.cull_dist[k] - v0.cull_dist[k]);
+                }
+            }
         }
         (pos, vars)
     };

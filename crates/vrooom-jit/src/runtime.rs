@@ -696,7 +696,13 @@ pub extern "C" fn vrooom_pow_f32(x: f32, y: f32) -> f32 {
     x.powf(y)
 }
 pub extern "C" fn vrooom_sinh_f32(x: f32) -> f32 {
-    x.sinh()
+    // Match GLSL spec reference `(exp(x) - exp(-x)) / 2` overflow threshold for `|x| > ln(FLT_MAX)`
+    // while preserving full precision near zero via `f32::sinh`.
+    if x.abs() > 88.722839 {
+        (x.exp() - (-x).exp()) * 0.5
+    } else {
+        x.sinh()
+    }
 }
 pub extern "C" fn vrooom_cosh_f32(x: f32) -> f32 {
     // Match GLSL spec reference `(exp(x) + exp(-x)) / 2` so `|x| > ln(FLT_MAX)` overflows to +Inf.

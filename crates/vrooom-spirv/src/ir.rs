@@ -262,6 +262,81 @@ pub struct SpirvModule {
     pub uses_float_controls: bool,
 }
 
+/// Convert IEEE-754 binary16 bits to `f32`.
+fn f16_to_f32_bits(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h as u32) >> 10) & 0x1F;
+    let mant = (h as u32) & 0x03FF;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal half-float
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x03FF) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Convert `f32` to IEEE-754 binary16 bits (round-to-nearest-even).
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant != 0 {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal half-float with round-to-nearest-even.
+        let shift = (-14 - unbiased) as u32;
+        let full_mant = mant | 0x0080_0000;
+        let total_shift = 13 + shift;
+        let half = 1u32 << (total_shift - 1);
+        let rem_mask = (1u32 << total_shift) - 1;
+        let rem = full_mant & rem_mask;
+        let mut hmant = full_mant >> total_shift;
+        if rem > half || (rem == half && (hmant & 1) != 0) {
+            hmant += 1;
+        }
+        return sign | (hmant as u16);
+    }
+    let hexp = (unbiased + 15) as u32;
+    let rem = mant & 0x1FFF;
+    let mut hmant = mant >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (hmant & 1) != 0) {
+        hmant += 1;
+        if hmant == 0x0400 {
+            if hexp + 1 >= 31 {
+                return sign | 0x7C00;
+            }
+            return sign | (((hexp + 1) << 10) as u16);
+        }
+    }
+    sign | ((hexp << 10) as u16) | (hmant as u16)
+}
+
 /// Quantize raw IEEE-754 FP32 bits to FP16 precision and range per SPIR-V `OpQuantizeToF16`:
 /// preserves `NaN` as quiet `NaN`, flushes magnitudes `< 2^-14` (FP16 subnormals) to signed
 /// zero, rounds normal significands to 10 bits (RTE), and overflows beyond FP16 max to signed `±Inf`.
@@ -1231,9 +1306,14 @@ impl SpirvModule {
 
     fn const_as_u64(&self, id: u32) -> Option<u64> {
         match self.consts.get(&id)? {
-            SpirvConst::Scalar { bits, .. } => Some(*bits),
+            SpirvConst::Scalar { ty_id, bits } => Some(match self.types.get(ty_id) {
+                Some(SpirvType::Int { width: 8, .. }) => *bits & 0xFF,
+                Some(SpirvType::Int { width: 16, .. }) => *bits & 0xFFFF,
+                Some(SpirvType::Int { width: 32, .. }) => *bits & 0xFFFF_FFFF,
+                _ => *bits,
+            }),
             SpirvConst::Bool(b) => Some(if *b { 1 } else { 0 }),
-            SpirvConst::Null { .. } => Some(0),
+            SpirvConst::Null { .. } | SpirvConst::Undef { .. } => Some(0),
             _ => None,
         }
     }
@@ -1247,7 +1327,7 @@ impl SpirvModule {
                 _ => *bits as i64,
             }),
             SpirvConst::Bool(b) => Some(if *b { 1 } else { 0 }),
-            SpirvConst::Null { .. } => Some(0),
+            SpirvConst::Null { .. } | SpirvConst::Undef { .. } => Some(0),
             _ => None,
         }
     }
@@ -1255,10 +1335,11 @@ impl SpirvModule {
     fn const_as_f64(&self, id: u32) -> Option<f64> {
         match self.consts.get(&id)? {
             SpirvConst::Scalar { ty_id, bits } => Some(match self.types.get(ty_id) {
+                Some(SpirvType::Float { width: 16 }) => f16_to_f32_bits(*bits as u16) as f64,
                 Some(SpirvType::Float { width: 64 }) => f64::from_bits(*bits),
                 _ => f32::from_bits(*bits as u32) as f64,
             }),
-            SpirvConst::Null { .. } => Some(0.0),
+            SpirvConst::Null { .. } | SpirvConst::Undef { .. } => Some(0.0),
             _ => None,
         }
     }
@@ -1282,6 +1363,7 @@ impl SpirvModule {
         };
         let make_float = |v: f64| {
             let bits = match self.types.get(&res_ty) {
+                Some(SpirvType::Float { width: 16 }) => f32_to_f16_bits(v as f32) as u64,
                 Some(SpirvType::Float { width: 64 }) => v.to_bits(),
                 _ => (v as f32).to_bits() as u64,
             };
@@ -1295,9 +1377,13 @@ impl SpirvModule {
                     match cur {
                         SpirvConst::Composite { constituents, .. } => {
                             let cid = *constituents.get(idx as usize)?;
-                            cur = self.consts.get(&cid)?.clone();
+                            cur = if cid == 0 {
+                                SpirvConst::Null { ty_id: res_ty }
+                            } else {
+                                self.consts.get(&cid)?.clone()
+                            };
                         }
-                        SpirvConst::Null { .. } => {
+                        SpirvConst::Null { .. } | SpirvConst::Undef { .. } => {
                             return Some(if res_is_bool {
                                 SpirvConst::Bool(false)
                             } else {
@@ -1313,30 +1399,63 @@ impl SpirvModule {
                 let obj_id = args[0];
                 let comp_id = args[1];
                 let idx = args[2] as usize;
-                if let Some(SpirvConst::Composite {
-                    ty_id,
-                    mut constituents,
-                }) = self.consts.get(&comp_id).cloned()
-                {
-                    if idx < constituents.len() {
-                        constituents[idx] = obj_id;
+                match self.consts.get(&comp_id).cloned() {
+                    Some(SpirvConst::Composite {
+                        ty_id,
+                        mut constituents,
+                    }) => {
+                        if idx < constituents.len() {
+                            constituents[idx] = obj_id;
+                        }
+                        Some(SpirvConst::Composite { ty_id, constituents })
                     }
-                    Some(SpirvConst::Composite { ty_id, constituents })
-                } else {
-                    None
+                    Some(SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id }) => {
+                        let len = match self.types.get(&ty_id) {
+                            Some(SpirvType::Vector { count, .. }) => *count as usize,
+                            Some(SpirvType::Array { len_const_id, .. }) => {
+                                self.const_as_u32(*len_const_id).unwrap_or(0) as usize
+                            }
+                            Some(SpirvType::Struct { member_tys, .. }) => member_tys.len(),
+                            _ => 0,
+                        };
+                        if len == 0 {
+                            return None;
+                        }
+                        let mut constituents = vec![0u32; len];
+                        if idx < constituents.len() {
+                            constituents[idx] = obj_id;
+                        }
+                        Some(SpirvConst::Composite { ty_id, constituents })
+                    }
+                    _ => None,
                 }
             }
             Op::VectorShuffle if args.len() >= 3 => {
-                let c1 = match self.consts.get(&args[0]) {
-                    Some(SpirvConst::Composite { constituents, .. }) => constituents.clone(),
-                    _ => return None,
+                let vec_constituents = |id: u32| -> Option<Vec<u32>> {
+                    match self.consts.get(&id) {
+                        Some(SpirvConst::Composite { constituents, .. }) => {
+                            Some(constituents.clone())
+                        }
+                        Some(SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id }) => {
+                            match self.types.get(ty_id) {
+                                Some(SpirvType::Vector { count, .. }) => {
+                                    Some(vec![0u32; *count as usize])
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
                 };
-                let c2 = match self.consts.get(&args[1]) {
-                    Some(SpirvConst::Composite { constituents, .. }) => constituents.clone(),
-                    _ => return None,
-                };
+                let c1 = vec_constituents(args[0])?;
+                let c2 = vec_constituents(args[1])?;
                 let n1 = c1.len();
-                let fallback = c1.first().copied().or_else(|| c2.first().copied()).unwrap_or(0);
+                let fallback = c1
+                    .iter()
+                    .chain(c2.iter())
+                    .copied()
+                    .find(|&id| id != 0)
+                    .unwrap_or(0);
                 let mut out = Vec::with_capacity(args.len() - 2);
                 for &sel in &args[2..] {
                     if sel == u32::MAX {

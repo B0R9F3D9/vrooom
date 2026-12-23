@@ -55,10 +55,12 @@ use vrooom_jit::{
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{
     clip_and_expand_line_vulkan_mode, clip_outcode_opts, clip_triangle_vulkan_guard_band,
-    evaluate_supertile_conservative, expand_point_vulkan, precheck_triangle,
+    compute_depth_bias_offset, evaluate_supertile_conservative, expand_point_vulkan,
+    precheck_triangle,
     precheck_triangle_from_wave, pretransform_wave_soa, ClipVertex, CullMode, ExpandedQuadVerts,
     FrontFace, PixelRect, PretransformedWave, RasterOptions, SampleLocations, SuperTileCover,
-    Viewport, MAX_VARYING_SCALARS, Z_ORDER_QUAD_OFFSETS,
+    Viewport, CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE, MAX_VARYING_SCALARS,
+    Z_ORDER_QUAD_OFFSETS,
 };
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_tile_idx, BinTriRef, BoundedRing, CachePadded,
@@ -1005,11 +1007,20 @@ impl SemaphoreState {
     pub fn signal(&self) {
         {
             let mut g = self.inner.lock().unwrap();
-            g.signaled = true;
-            if let Some(efd) = g.perm_fd {
-                let one: u64 = 1;
-                unsafe {
-                    let _ = libc::write(efd, (&one as *const u64) as *const c_void, 8);
+            if let Some(tfd) = g.temp_fd {
+                if tfd >= 0 && !crate::sync_file::is_sync_file(tfd) {
+                    let one: u64 = 1;
+                    unsafe {
+                        let _ = libc::write(tfd, (&one as *const u64) as *const c_void, 8);
+                    }
+                }
+            } else {
+                g.signaled = true;
+                if let Some(efd) = g.perm_fd {
+                    let one: u64 = 1;
+                    unsafe {
+                        let _ = libc::write(efd, (&one as *const u64) as *const c_void, 8);
+                    }
                 }
             }
             self.cv.notify_all();
@@ -1151,7 +1162,13 @@ impl SemaphoreState {
             (dup >= 0).then_some(dup)
             }
         } else {
-            // OPAQUE_FD_BIT: share permanent eventfd counter across devices.
+            // OPAQUE_FD_BIT: export temporary payload if active, else share permanent eventfd.
+            if let Some(tfd) = g.temp_fd {
+                if tfd >= 0 {
+                    let dup = unsafe { libc::fcntl(tfd, libc::F_DUPFD_CLOEXEC, 0) };
+                    return (dup >= 0).then_some(dup);
+                }
+            }
             let efd = match g.perm_fd {
                 Some(fd) => fd,
                 None => {
@@ -3867,9 +3884,16 @@ impl CpTokenSink<'_> {
         let had_async_writes = self.state.async_mem_write_dirty;
         if need_drain {
             self.flush_and_wait_idle();
+            let cur_ep = self.shared.graphics_arena.current_track_epoch();
             if self.state.active_color_count > 0
                 && self.state.active_colors[0].samples > 1
                 && self.state.active_color0_discard_on_end
+                && is_cached_color_32_format(self.state.active_colors[0].format)
+                && self.shared.graphics_arena.color_packed.matches_owner(
+                    &self.state.active_colors[0],
+                    self.state.render_area,
+                    cur_ep,
+                )
             {
                 unsafe {
                     replicate_packed_tiles_msaa4(
@@ -3882,6 +3906,11 @@ impl CpTokenSink<'_> {
             if !self.state.active_depth.ptr.is_null()
                 && self.state.active_depth.samples > 1
                 && self.state.active_depth_discard_on_end
+                && self.shared.graphics_arena.depth_packed.matches_owner(
+                    &self.state.active_depth,
+                    self.state.render_area,
+                    cur_ep,
+                )
             {
                 unsafe {
                     replicate_packed_tiles_msaa4(
@@ -9305,12 +9334,24 @@ impl CpTokenSink<'_> {
                                     self.shared.graphics_arena.fast_clear.color.resolve();
                                 }
                             }
-                            if loc == 0 && is_single_layer0 && att.samples > 1 {
+                            if loc == 0
+                                && is_single_layer0
+                                && att.samples > 1
+                                && is_cached_color_32_format(att.format)
+                            {
+                                let cur_ep = self.shared.graphics_arena.current_track_epoch();
                                 let tile_aligned = (rect.min_x & 7) == 0
                                     && (rect.min_y & 7) == 0
                                     && ((rect.max_x & 7) == 0 || rect.max_x >= att.width as i32)
                                     && ((rect.max_y & 7) == 0 || rect.max_y >= att.height as i32);
-                                if !tile_aligned && self.state.active_color0_discard_on_end {
+                                if !tile_aligned
+                                    && self.state.active_color0_discard_on_end
+                                    && self.shared.graphics_arena.color_packed.matches_owner(
+                                        att,
+                                        self.state.render_area,
+                                        cur_ep,
+                                    )
+                                {
                                     unsafe {
                                         replicate_packed_tiles_msaa4(
                                             att,
@@ -9319,10 +9360,16 @@ impl CpTokenSink<'_> {
                                         );
                                     }
                                 }
-                                self.shared.graphics_arena.color_packed.reset_area(
-                                    rect,
-                                    if tile_aligned { u64::MAX } else { 0 },
-                                );
+                                if self.shared.graphics_arena.color_packed.matches_owner(
+                                    att,
+                                    self.state.render_area,
+                                    cur_ep,
+                                ) {
+                                    self.shared.graphics_arena.color_packed.reset_area(
+                                        rect,
+                                        if tile_aligned { u64::MAX } else { 0 },
+                                    );
+                                }
                             }
                             let end_layer = base_layer
                                 .saturating_add(layer_cnt)
@@ -9390,6 +9437,7 @@ impl CpTokenSink<'_> {
                             }
                         }
                         if is_single_layer0 && self.state.active_depth.samples > 1 {
+                            let cur_ep = self.shared.graphics_arena.current_track_epoch();
                             let full_aspects = (!format_has_depth(self.state.active_depth.format)
                                 || do_d)
                                 && (!format_has_stencil(self.state.active_depth.format) || do_s);
@@ -9400,7 +9448,12 @@ impl CpTokenSink<'_> {
                                     || rect.max_x >= self.state.active_depth.width as i32)
                                 && ((rect.max_y & 7) == 0
                                     || rect.max_y >= self.state.active_depth.height as i32);
-                            if !tile_aligned && self.state.active_depth_discard_on_end {
+                            let owns_dp = self.shared.graphics_arena.depth_packed.matches_owner(
+                                &self.state.active_depth,
+                                self.state.render_area,
+                                cur_ep,
+                            );
+                            if !tile_aligned && self.state.active_depth_discard_on_end && owns_dp {
                                 unsafe {
                                     replicate_packed_tiles_msaa4(
                                         &self.state.active_depth,
@@ -9409,10 +9462,12 @@ impl CpTokenSink<'_> {
                                     );
                                 }
                             }
-                            self.shared.graphics_arena.depth_packed.reset_area(
-                                rect,
-                                if tile_aligned { u64::MAX } else { 0 },
-                            );
+                            if owns_dp {
+                                self.shared.graphics_arena.depth_packed.reset_area(
+                                    rect,
+                                    if tile_aligned { u64::MAX } else { 0 },
+                                );
+                            }
                         }
                         let end_layer = base_layer
                             .saturating_add(layer_cnt)
@@ -10953,8 +11008,13 @@ impl CpTokenSink<'_> {
 
         let depth_res_r = match self.state.active_depth.format {
             sys::VK_FORMAT_D16_UNORM | sys::VK_FORMAT_D16_UNORM_S8_UINT => 1.0 / 65_535.0,
-            sys::VK_FORMAT_D32_SFLOAT | sys::VK_FORMAT_D32_SFLOAT_S8_UINT => 1.0 / 8_388_608.0,
+            sys::VK_FORMAT_D32_SFLOAT | sys::VK_FORMAT_D32_SFLOAT_S8_UINT => 0.0,
             _ => 1.0 / 16_777_215.0,
+        };
+        let pre_rast_view_idx = if pipe.pre_raster_view_index_from_device_index {
+            0
+        } else {
+            self.state.current_view_index
         };
 
         let wave_width = self.shared.wave_width.lanes() as u32;
@@ -11098,7 +11158,15 @@ impl CpTokenSink<'_> {
                     {
                         self.flush_and_wait_idle();
                     }
-                    if self.state.active_color_count > 0 && self.state.active_colors[0].samples > 1
+                    let cur_ep = self.shared.graphics_arena.current_track_epoch();
+                    if self.state.active_color_count > 0
+                        && self.state.active_colors[0].samples > 1
+                        && is_cached_color_32_format(self.state.active_colors[0].format)
+                        && self.shared.graphics_arena.color_packed.matches_owner(
+                            &self.state.active_colors[0],
+                            self.state.render_area,
+                            cur_ep,
+                        )
                     {
                         unsafe {
                             replicate_packed_tiles_msaa4(
@@ -12000,7 +12068,7 @@ impl CpTokenSink<'_> {
                     out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
                     out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
                     out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                    view_index: self.state.current_view_index,
+                    view_index: pre_rast_view_idx,
                 };
                 unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
                 if let Some(t0) = t_vs {
@@ -12332,7 +12400,7 @@ impl CpTokenSink<'_> {
                                 out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
                                 out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
                                 out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                                view_index: self.state.current_view_index,
+                                view_index: pre_rast_view_idx,
                             };
                             unsafe {
                                 (pipe.vs.entry_fn)(&mut vs_ctx);
@@ -12496,7 +12564,7 @@ impl CpTokenSink<'_> {
                             out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
                             out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
                             out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                            view_index: self.state.current_view_index,
+                            view_index: pre_rast_view_idx,
                         };
                         unsafe {
                             (pipe.vs.entry_fn)(&mut vs_ctx);
@@ -12798,7 +12866,7 @@ impl CpTokenSink<'_> {
                         out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
                         out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
                         out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                        view_index: self.state.current_view_index,
+                        view_index: pre_rast_view_idx,
                     };
                     unsafe { (pipe.vs.entry_fn)(&mut vs_ctx) };
                     if let Some(t0) = t_vs {
@@ -13131,7 +13199,11 @@ impl CpTokenSink<'_> {
                         out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
                         out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
                         out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                        view_index: self.state.current_view_index,
+                        view_index: if pipe.pre_raster_view_index_from_device_index {
+                            0
+                        } else {
+                            self.state.current_view_index
+                        },
                     };
                     unsafe {
                         (pipe.vs.entry_fn)(&mut vs_ctx);
@@ -13179,6 +13251,22 @@ impl CpTokenSink<'_> {
                     }
                     for c in 0..cull_dist_count {
                         cv_tmp.cull_dist[c] = self.state.vs_scratch.out_cull_dist.0[c * 64 + lane];
+                    }
+                    if active_varyings > CLIP_DIST_VARYING_BASE {
+                        for c in 0..clip_dist_count {
+                            let s = CLIP_DIST_VARYING_BASE + c;
+                            if s < active_varyings {
+                                cv_tmp.varyings[s] = cv_tmp.clip_dist[c];
+                            }
+                        }
+                        if active_varyings > CULL_DIST_VARYING_BASE {
+                            for c in 0..cull_dist_count {
+                                let s = CULL_DIST_VARYING_BASE + c;
+                                if s < active_varyings {
+                                    cv_tmp.varyings[s] = cv_tmp.cull_dist[c];
+                                }
+                            }
+                        }
                     }
 
                     match eff_topology {
@@ -13736,11 +13824,35 @@ impl CpTokenSink<'_> {
                                             CullMode::FrontAndBack => true,
                                         };
                                         if !culled {
+                                            let poly_bias = if rast_opts.depth_bias_enable
+                                                && det.abs() > 1e-20
+                                            {
+                                                let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+                                                let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
+                                                let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
+                                                let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
+                                                let inv_det = 1.0 / det;
+                                                let db1_dx = (sy2 - sy0) * inv_det;
+                                                let db1_dy = -(sx2 - sx0) * inv_det;
+                                                let db2_dx = -(sy1 - sy0) * inv_det;
+                                                let db2_dy = (sx1 - sx0) * inv_det;
+                                                let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
+                                                let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
+                                                compute_depth_bias_offset(
+                                                    &rast_opts, sz0, sz1, sz2, dz_dx, dz_dy,
+                                                )
+                                            } else {
+                                                0.0
+                                            };
+                                            let quad_opts = RasterOptions {
+                                                depth_bias_enable: false,
+                                                ..rast_opts
+                                            };
                                             if pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE {
                                                 let edges =
                                                     [(tv0, tv1), (tv1, tv2), (tv2, tv0)];
                                                 for (ea, eb) in edges {
-                                                    if let Some((q, _)) =
+                                                    if let Some((mut q, _)) =
                                                         clip_and_expand_line_vulkan_mode(
                                                             ea,
                                                             eb,
@@ -13754,31 +13866,41 @@ impl CpTokenSink<'_> {
                                                             0.0,
                                                         )
                                                     {
+                                                        if poly_bias != 0.0 {
+                                                            for c in &mut q.corners {
+                                                                c[2] += poly_bias;
+                                                            }
+                                                        }
                                                         self.submit_expanded_quad(
                                                             &q,
                                                             &viewport,
                                                             clip_rect,
                                                             active_varyings,
-                                                            &rast_opts,
+                                                            &quad_opts,
                                                             state_slot,
                                                         );
                                                     }
                                                 }
                                             } else {
                                                 for pv in [tv0, tv1, tv2] {
-                                                    if let Some(q) = expand_point_vulkan(
+                                                    if let Some(mut q) = expand_point_vulkan(
                                                         pv,
                                                         &viewport,
                                                         pipe.depth_clamp_enable,
                                                         clip_dist_count,
                                                         cull_dist_count,
                                                     ) {
+                                                        if poly_bias != 0.0 {
+                                                            for c in &mut q.corners {
+                                                                c[2] += poly_bias;
+                                                            }
+                                                        }
                                                         self.submit_expanded_quad(
                                                             &q,
                                                             &viewport,
                                                             clip_rect,
                                                             active_varyings,
-                                                            &rast_opts,
+                                                            &quad_opts,
                                                             state_slot,
                                                         );
                                                     }
@@ -14112,6 +14234,22 @@ impl CpTokenSink<'_> {
         if cull_dist_count > 0 {
             cv.cull_dist[..cull_dist_count].copy_from_slice(&v.cull_dist[..cull_dist_count]);
         }
+        if active_varyings > CLIP_DIST_VARYING_BASE {
+            for c in 0..clip_dist_count {
+                let s = CLIP_DIST_VARYING_BASE + c;
+                if s < active_varyings {
+                    cv.varyings[s] = cv.clip_dist[c];
+                }
+            }
+            if active_varyings > CULL_DIST_VARYING_BASE {
+                for c in 0..cull_dist_count {
+                    let s = CULL_DIST_VARYING_BASE + c;
+                    if s < active_varyings {
+                        cv.varyings[s] = cv.cull_dist[c];
+                    }
+                }
+            }
+        }
         cv
     }
 
@@ -14284,9 +14422,29 @@ impl CpTokenSink<'_> {
                 CullMode::FrontAndBack => true,
             };
             if !culled {
+                let poly_bias = if rast_opts.depth_bias_enable && det.abs() > 1e-20 {
+                    let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+                    let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
+                    let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
+                    let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
+                    let inv_det = 1.0 / det;
+                    let db1_dx = (sy2 - sy0) * inv_det;
+                    let db1_dy = -(sx2 - sx0) * inv_det;
+                    let db2_dx = -(sy1 - sy0) * inv_det;
+                    let db2_dy = (sx1 - sx0) * inv_det;
+                    let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
+                    let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
+                    compute_depth_bias_offset(rast_opts, sz0, sz1, sz2, dz_dx, dz_dy)
+                } else {
+                    0.0
+                };
+                let quad_opts = RasterOptions {
+                    depth_bias_enable: false,
+                    ..*rast_opts
+                };
                 if pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE {
                     for (ea, eb) in [(tv0, tv1), (tv1, tv2), (tv2, tv0)] {
-                        if let Some((q, _)) = clip_and_expand_line_vulkan_mode(
+                        if let Some((mut q, _)) = clip_and_expand_line_vulkan_mode(
                             ea,
                             eb,
                             active_varyings,
@@ -14298,31 +14456,41 @@ impl CpTokenSink<'_> {
                             pipe.line_rasterization_mode,
                             0.0,
                         ) {
+                            if poly_bias != 0.0 {
+                                for c in &mut q.corners {
+                                    c[2] += poly_bias;
+                                }
+                            }
                             self.submit_expanded_quad(
                                 &q,
                                 viewport,
                                 clip_rect,
                                 active_varyings,
-                                rast_opts,
+                                &quad_opts,
                                 target_slot,
                             );
                         }
                     }
                 } else {
                     for pv in [tv0, tv1, tv2] {
-                        if let Some(q) = expand_point_vulkan(
+                        if let Some(mut q) = expand_point_vulkan(
                             pv,
                             viewport,
                             pipe.depth_clamp_enable,
                             clip_dist_count,
                             cull_dist_count,
                         ) {
+                            if poly_bias != 0.0 {
+                                for c in &mut q.corners {
+                                    c[2] += poly_bias;
+                                }
+                            }
                             self.submit_expanded_quad(
                                 &q,
                                 viewport,
                                 clip_rect,
                                 active_varyings,
-                                rast_opts,
+                                &quad_opts,
                                 target_slot,
                             );
                         }
@@ -14384,7 +14552,11 @@ impl CpTokenSink<'_> {
         gs_ctx.descriptors = desc_ptr_for_gs;
         gs_ctx.push_constants = self.state.push_constants.as_ptr();
         gs_ctx.push_constants_size = self.state.push_constants_size;
-        gs_ctx.view_index = self.state.current_view_index;
+        gs_ctx.view_index = if pipe.pre_raster_view_index_from_device_index {
+            0
+        } else {
+            self.state.current_view_index
+        };
         let default_gs_layer = if self.state.active_view_mask != 0 {
             self.state.current_view_index
         } else {
@@ -15376,7 +15548,11 @@ impl CpTokenSink<'_> {
                         out_point_size: self.state.vs_scratch.out_point_size.0.as_mut_ptr(),
                         out_clip_dist: self.state.vs_scratch.out_clip_dist.0.as_mut_ptr(),
                         out_cull_dist: self.state.vs_scratch.out_cull_dist.0.as_mut_ptr(),
-                        view_index: self.state.current_view_index,
+                        view_index: if pipe.pre_raster_view_index_from_device_index {
+                            0
+                        } else {
+                            self.state.current_view_index
+                        },
                     };
                     unsafe {
                         (pipe.vs.entry_fn)(&mut vs_ctx);

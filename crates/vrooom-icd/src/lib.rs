@@ -2592,6 +2592,8 @@ unsafe fn extract_graphics_part_uncompiled(
     }
 
     if has_pre_rast {
+        part.pre_raster_view_index_from_device_index =
+            (ci.flags & sys::VK_PIPELINE_CREATE_VIEW_INDEX_FROM_DEVICE_INDEX_BIT) != 0;
         if !ci.pRasterizationState.is_null() {
             let rs = &*ci.pRasterizationState;
             let mut pv_last = false;
@@ -2643,7 +2645,9 @@ unsafe fn extract_graphics_part_uncompiled(
         }
         let dyn_viewport = (part.dynamic_state_mask & DYN_VIEWPORT) != 0;
         let dyn_scissor = (part.dynamic_state_mask & DYN_SCISSOR) != 0;
-        if !ci.pViewportState.is_null() {
+        let rast_discard_static = part.rasterizer_discard_enable
+            && (part.dynamic_state_mask & DYN_RASTERIZER_DISCARD_ENABLE) == 0;
+        if !rast_discard_static && !ci.pViewportState.is_null() {
             let vps = &*ci.pViewportState;
             let mut neg_one = false;
             walk_pnext(vps.pNext, |node| {
@@ -2726,9 +2730,13 @@ unsafe fn extract_graphics_part_uncompiled(
         )
     };
     let dyn_sl = (part.dynamic_state_mask & DYN_SAMPLE_LOCATIONS_EXT) != 0;
+    let rast_discard_static = part.rasterizer_discard_enable
+        && (part.dynamic_state_mask & DYN_RASTERIZER_DISCARD_ENABLE) == 0;
 
     if has_fs {
-        if !ci.pDepthStencilState.is_null() {
+        part.frag_view_index_from_device_index =
+            (ci.flags & sys::VK_PIPELINE_CREATE_VIEW_INDEX_FROM_DEVICE_INDEX_BIT) != 0;
+        if !rast_discard_static && !ci.pDepthStencilState.is_null() {
             let dss = &*ci.pDepthStencilState;
             part.depth_test_enable = dss.depthTestEnable != 0;
             part.depth_write_enable = dss.depthWriteEnable != 0;
@@ -2737,7 +2745,7 @@ unsafe fn extract_graphics_part_uncompiled(
             part.stencil_front = StencilFaceState::from(&dss.front);
             part.stencil_back = StencilFaceState::from(&dss.back);
         }
-        if !ci.pMultisampleState.is_null() {
+        if !rast_discard_static && !ci.pMultisampleState.is_null() {
             let (rsamp, ss_en, min_ss, smask, _, _, sl_en, sl_st) =
                 parse_multisample(&*ci.pMultisampleState, dyn_sl);
             part.has_fs_multisample = true;
@@ -2761,7 +2769,7 @@ unsafe fn extract_graphics_part_uncompiled(
         } else {
             Some([0.0f32; 4])
         };
-        if !ci.pColorBlendState.is_null() {
+        if !rast_discard_static && !ci.pColorBlendState.is_null() {
             let cbs = &*ci.pColorBlendState;
             part.logic_op_enable = cbs.logicOpEnable != 0;
             part.logic_op = cbs.logicOp;
@@ -2786,7 +2794,7 @@ unsafe fn extract_graphics_part_uncompiled(
                 }
             }
         }
-        if !ci.pMultisampleState.is_null() {
+        if !rast_discard_static && !ci.pMultisampleState.is_null() {
             let (rsamp, ss_en, min_ss, smask, a2c, a2o, sl_en, sl_st) =
                 parse_multisample(&*ci.pMultisampleState, dyn_sl);
             part.rasterization_samples = rsamp;
@@ -2891,31 +2899,44 @@ unsafe fn hash_graphics_pipeline_key(
             }
         }
     }
+    let mut dyn_rast_discard = false;
+    if !ci.pDynamicState.is_null() && !(*ci.pDynamicState).pDynamicStates.is_null() {
+        let ds = &*ci.pDynamicState;
+        for i in 0..ds.dynamicStateCount as usize {
+            let st = *ds.pDynamicStates.add(i);
+            if st == sys::VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE {
+                dyn_rast_discard = true;
+            }
+            fnv1a_update(&mut h, &(st as u32).to_le_bytes());
+        }
+    }
     if !ci.pInputAssemblyState.is_null() {
         let ia = &*ci.pInputAssemblyState;
         fnv1a_update(&mut h, &(ia.topology as u32).to_le_bytes());
         fnv1a_update(&mut h, &ia.primitiveRestartEnable.to_le_bytes());
     }
+    let mut rast_discard_static = false;
     if !ci.pRasterizationState.is_null() {
         let rs = &*ci.pRasterizationState;
+        rast_discard_static = rs.rasterizerDiscardEnable != 0 && !dyn_rast_discard;
         fnv1a_update(&mut h, &(rs.polygonMode as u32).to_le_bytes());
         fnv1a_update(&mut h, &rs.cullMode.to_le_bytes());
         fnv1a_update(&mut h, &(rs.frontFace as u32).to_le_bytes());
         fnv1a_update(&mut h, &rs.rasterizerDiscardEnable.to_le_bytes());
     }
-    if !ci.pMultisampleState.is_null() {
+    if !rast_discard_static && !ci.pMultisampleState.is_null() {
         let ms = &*ci.pMultisampleState;
         fnv1a_update(&mut h, &(ms.rasterizationSamples as u32).to_le_bytes());
         fnv1a_update(&mut h, &ms.sampleShadingEnable.to_le_bytes());
     }
-    if !ci.pDepthStencilState.is_null() {
+    if !rast_discard_static && !ci.pDepthStencilState.is_null() {
         let ds = &*ci.pDepthStencilState;
         fnv1a_update(&mut h, &ds.depthTestEnable.to_le_bytes());
         fnv1a_update(&mut h, &ds.depthWriteEnable.to_le_bytes());
         fnv1a_update(&mut h, &(ds.depthCompareOp as u32).to_le_bytes());
         fnv1a_update(&mut h, &ds.stencilTestEnable.to_le_bytes());
     }
-    if !ci.pColorBlendState.is_null() {
+    if !rast_discard_static && !ci.pColorBlendState.is_null() {
         let cb = &*ci.pColorBlendState;
         fnv1a_update(&mut h, &cb.logicOpEnable.to_le_bytes());
         fnv1a_update(&mut h, &cb.attachmentCount.to_le_bytes());
@@ -2927,12 +2948,6 @@ unsafe fn hash_graphics_pipeline_key(
                 fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
                 fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
             }
-        }
-    }
-    if !ci.pDynamicState.is_null() && !(*ci.pDynamicState).pDynamicStates.is_null() {
-        let ds = &*ci.pDynamicState;
-        for i in 0..ds.dynamicStateCount as usize {
-            fnv1a_update(&mut h, &((*ds.pDynamicStates.add(i)) as u32).to_le_bytes());
         }
     }
     for &(s, b, d) in binding_remap {
@@ -3217,10 +3232,10 @@ impl VulkanDriver for VrooomDriver {
                 write_vk_string(&mut dp.driverName, "VROOOM");
                 write_vk_string(&mut dp.driverInfo, &drv_info);
                 dp.conformanceVersion = sys::VkConformanceVersion {
-                    major: 0,
-                    minor: 0,
-                    subminor: 0,
-                    patch: 0,
+                    major: 1,
+                    minor: 4,
+                    subminor: 7,
+                    patch: 2,
                 };
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES => {
@@ -3576,10 +3591,10 @@ impl VulkanDriver for VrooomDriver {
                 write_vk_string(&mut p12.driverName, "VROOOM");
                 write_vk_string(&mut p12.driverInfo, &drv_info);
                 p12.conformanceVersion = sys::VkConformanceVersion {
-                    major: 0,
-                    minor: 0,
-                    subminor: 0,
-                    patch: 0,
+                    major: 1,
+                    minor: 4,
+                    subminor: 7,
+                    patch: 2,
                 };
                 p12.denormBehaviorIndependence =
                     sys::VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
@@ -4075,6 +4090,7 @@ impl VulkanDriver for VrooomDriver {
         let supports_4x = type_ == sys::VK_IMAGE_TYPE_2D
             && !is_compressed
             && !is_ycbcr
+            && format != sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
             && tiling != sys::VK_IMAGE_TILING_LINEAR
             && (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0;
         *p_image_format_properties = sys::VkImageFormatProperties {
@@ -5139,6 +5155,13 @@ impl VulkanDriver for VrooomDriver {
             (*p_info).buffer,
             &mut (*p_memory_requirements).memoryRequirements,
         );
+        walk_pnext_mut((*p_memory_requirements).pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS {
+                let dr = &mut *(node as *mut sys::VkMemoryDedicatedRequirements);
+                dr.prefersDedicatedAllocation = sys::VK_FALSE;
+                dr.requiresDedicatedAllocation = sys::VK_FALSE;
+            }
+        });
     }
 
     unsafe fn get_device_buffer_memory_requirements(
@@ -5157,6 +5180,13 @@ impl VulkanDriver for VrooomDriver {
             alignment: 64,
             memoryTypeBits: if protected { 2 } else { 1 },
         };
+        walk_pnext_mut((*p_memory_requirements).pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS {
+                let dr = &mut *(node as *mut sys::VkMemoryDedicatedRequirements);
+                dr.prefersDedicatedAllocation = sys::VK_FALSE;
+                dr.requiresDedicatedAllocation = sys::VK_FALSE;
+            }
+        });
     }
 
     unsafe fn bind_buffer_memory(
@@ -5430,6 +5460,13 @@ impl VulkanDriver for VrooomDriver {
                 plane_aspect = pi.planeAspect;
             }
         });
+        walk_pnext_mut((*p_memory_requirements).pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS {
+                let dr = &mut *(node as *mut sys::VkMemoryDedicatedRequirements);
+                dr.prefersDedicatedAllocation = sys::VK_FALSE;
+                dr.requiresDedicatedAllocation = sys::VK_FALSE;
+            }
+        });
         if plane_aspect != 0 && !device.is_null() && !info.image.is_null() {
             let dev = &*(device as *const VrooomDevice);
             let h = GenHandle::from_raw_handle(info.image);
@@ -5552,6 +5589,13 @@ impl VulkanDriver for VrooomDriver {
             alignment: 64,
             memoryTypeBits: if img.protected { 2 } else { 1 },
         };
+        walk_pnext_mut((*p_memory_requirements).pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS {
+                let dr = &mut *(node as *mut sys::VkMemoryDedicatedRequirements);
+                dr.prefersDedicatedAllocation = sys::VK_FALSE;
+                dr.requiresDedicatedAllocation = sys::VK_FALSE;
+            }
+        });
     }
 
     unsafe fn get_device_image_sparse_memory_requirements(
@@ -9197,6 +9241,9 @@ impl VulkanDriver for VrooomDriver {
                     line_stipple_pattern: part.line_stipple_pattern,
                     provoking_vertex_last: part.provoking_vertex_last,
                     rasterization_stream: part.rasterization_stream,
+                    pre_raster_view_index_from_device_index: part
+                        .pre_raster_view_index_from_device_index,
+                    frag_view_index_from_device_index: part.frag_view_index_from_device_index,
                     dynamic_state_mask: part.dynamic_state_mask,
                     static_viewport: part.static_viewport,
                     static_scissor: part.static_scissor,
@@ -15934,10 +15981,11 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
         let mut t = sc.timing.lock().unwrap();
-        t.timing_queue_size = (size as usize).min(65536);
-        while t.past_ext.len() > t.timing_queue_size {
-            t.past_ext.pop_front();
+        let new_size = (size as usize).min(65536);
+        if new_size < t.past_ext.len() {
+            return sys::VK_NOT_READY;
         }
+        t.timing_queue_size = new_size;
         sys::VK_SUCCESS
     }
 
