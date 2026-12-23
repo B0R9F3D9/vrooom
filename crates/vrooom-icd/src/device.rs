@@ -8986,7 +8986,219 @@ impl CpTokenSink<'_> {
         );
     }
 
+    fn alloc_clear_slot(&mut self) -> u32 {
+        if let Some(idx) = self
+            .shared
+            .graphics_arena
+            .clear_pool
+            .alloc_local(CP_WORKER_ID)
+        {
+            return idx;
+        }
+        if self.state.cp_dirty_count > 0 {
+            self.flush_pending_rast();
+        }
+        self.shared.graphics_arena.flush_worker_caches(CP_WORKER_ID);
+        let mut stalls = 0u32;
+        loop {
+            if let Some(idx) = self
+                .shared
+                .graphics_arena
+                .clear_pool
+                .alloc_local(CP_WORKER_ID)
+            {
+                return idx;
+            }
+            if stalls == 0 || (stalls & 63) == 0 {
+                self.shared.scheduler.wake_all();
+            }
+            stalls = stalls.wrapping_add(1);
+            if stalls < 64 {
+                core::hint::spin_loop();
+            } else if stalls < 512 {
+                thread::yield_now();
+            } else if !self.shared.graphics_arena.run_one_supertile(CP_WORKER_ID) {
+                thread::yield_now();
+            }
+        }
+    }
+
+    fn try_in_band_clear_attachments(&mut self, p: &CmdClearAttachmentsPayload) -> bool {
+        let has_pending_work = self.state.gpu_work_dirty
+            || self.state.cp_dirty_count > 0
+            || self.state.cp_published_since_wake > 0
+            || self.shared.graphics_arena.screen_cache.has_dirty();
+        if !has_pending_work {
+            return false;
+        }
+        if self.state.active_view_mask != 0 || self.state.active_fb_layers != 1 {
+            return false;
+        }
+        let att_n = (p.attachment_count as usize).min(p.attachments.len());
+        let rect_n = (p.rect_count as usize).min(p.rects.len());
+        if att_n == 0 || rect_n == 0 {
+            return true;
+        }
+        // Verify every (rect, attachment) pair is single-layer 1x non-aliased and cache-supported.
+        for ri in 0..rect_n {
+            if p.rect_layers[ri][0] != 0 || p.rect_layers[ri][1].max(1) != 1 {
+                return false;
+            }
+        }
+        for ai in 0..att_n {
+            let entry = &p.attachments[ai];
+            let do_c = (entry.aspect_mask & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+            let do_ds = (entry.aspect_mask
+                & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT))
+                != 0;
+            if do_c {
+                let loc = entry.color_attachment as usize;
+                if loc < self.state.active_color_count {
+                    let att = &self.state.active_colors[loc];
+                    if !att.ptr.is_null() {
+                        if att.samples > 1
+                            || loc >= crate::graphics::MAX_CACHED_COLOR_SLOTS
+                            || crate::rop::cached_color_tile_layout(att.format, 1).is_none()
+                            || self.shared.graphics_arena.subpass_dirty.has_tracked_ptr(att.ptr)
+                        {
+                            return false;
+                        }
+                        let aliased = (0..self.state.active_color_count)
+                            .any(|j| j != loc && self.state.active_colors[j].ptr == att.ptr)
+                            || self.state.active_depth.ptr == att.ptr;
+                        if aliased {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if do_ds && !self.state.active_depth.ptr.is_null() {
+                let att = &self.state.active_depth;
+                if att.samples > 1
+                    || crate::depth_stencil::cached_depth_tile_layout(att.format, 1).is_none()
+                {
+                    return false;
+                }
+                let d_aliased = (0..self.state.active_color_count)
+                    .any(|j| self.state.active_colors[j].ptr == att.ptr);
+                if d_aliased {
+                    return false;
+                }
+            }
+        }
+
+        let st_px = self.shared.graphics_arena.st_size.px();
+        let st_shift = self.shared.graphics_arena.st_size.px_shift();
+        let st_grid = self.shared.graphics_arena.st_size.grid_dim() as i32;
+
+        for ri in 0..rect_n {
+            let r = p.rects[ri];
+            let rect = PixelRect {
+                min_x: r[0],
+                min_y: r[1],
+                max_x: r[0].saturating_add(r[2].max(0)),
+                max_y: r[1].saturating_add(r[3].max(0)),
+            }
+            .intersect(self.state.render_area);
+            if rect.is_empty() {
+                continue;
+            }
+            for ai in 0..att_n {
+                let entry = &p.attachments[ai];
+                if (entry.aspect_mask & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0 {
+                    let loc = entry.color_attachment as usize;
+                    if loc < self.state.active_color_count {
+                        let att = self.state.active_colors[loc];
+                        if !att.ptr.is_null() {
+                            let bounds = rect.intersect(PixelRect {
+                                min_x: 0,
+                                min_y: 0,
+                                max_x: att.width as i32,
+                                max_y: att.height as i32,
+                            });
+                            if !bounds.is_empty() {
+                                let stx0 = (bounds.min_x >> st_shift).clamp(0, st_grid);
+                                let sty0 = (bounds.min_y >> st_shift).clamp(0, st_grid);
+                                let stx1 = ((bounds.max_x + (st_px - 1)) >> st_shift).clamp(0, st_grid);
+                                let sty1 = ((bounds.max_y + (st_px - 1)) >> st_shift).clamp(0, st_grid);
+                                let n_st = ((stx1 - stx0).max(0) as u32) * ((sty1 - sty0).max(0) as u32);
+                                if n_st > 0 {
+                                    let slot = self.alloc_clear_slot();
+                                    unsafe {
+                                        let c = self.shared.graphics_arena.clear_pool.get_mut(slot);
+                                        c.rect = bounds;
+                                        c.att = att;
+                                        c.aspect_mask = sys::VK_IMAGE_ASPECT_COLOR_BIT;
+                                        c.color_slot = loc as u8;
+                                        c.clear_color = entry.clear_color;
+                                        c.refcount.store(n_st, Ordering::Release);
+                                    }
+                                    for sty in sty0..sty1 {
+                                        for stx in stx0..stx1 {
+                                            let st_idx = morton_st_idx(stx as u32, sty as u32);
+                                            self.append_to_supertile(
+                                                st_idx,
+                                                crate::graphics::IN_BAND_CLEAR_TRI_IDX,
+                                                slot,
+                                            );
+                                        }
+                                    }
+                                    self.state.gpu_work_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let ds_mask = entry.aspect_mask
+                    & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT);
+                if ds_mask != 0 && !self.state.active_depth.ptr.is_null() {
+                    let att = self.state.active_depth;
+                    let bounds = rect.intersect(PixelRect {
+                        min_x: 0,
+                        min_y: 0,
+                        max_x: att.width as i32,
+                        max_y: att.height as i32,
+                    });
+                    if !bounds.is_empty() {
+                        let stx0 = (bounds.min_x >> st_shift).clamp(0, st_grid);
+                        let sty0 = (bounds.min_y >> st_shift).clamp(0, st_grid);
+                        let stx1 = ((bounds.max_x + (st_px - 1)) >> st_shift).clamp(0, st_grid);
+                        let sty1 = ((bounds.max_y + (st_px - 1)) >> st_shift).clamp(0, st_grid);
+                        let n_st = ((stx1 - stx0).max(0) as u32) * ((sty1 - sty0).max(0) as u32);
+                        if n_st > 0 {
+                            let slot = self.alloc_clear_slot();
+                            unsafe {
+                                let c = self.shared.graphics_arena.clear_pool.get_mut(slot);
+                                c.rect = bounds;
+                                c.att = att;
+                                c.aspect_mask = ds_mask;
+                                c.clear_depth = entry.clear_depth;
+                                c.clear_stencil = (entry.clear_stencil & 0xFF) as u8;
+                                c.refcount.store(n_st, Ordering::Release);
+                            }
+                            for sty in sty0..sty1 {
+                                for stx in stx0..stx1 {
+                                    let st_idx = morton_st_idx(stx as u32, sty as u32);
+                                    self.append_to_supertile(
+                                        st_idx,
+                                        crate::graphics::IN_BAND_CLEAR_TRI_IDX,
+                                        slot,
+                                    );
+                                }
+                            }
+                            self.state.gpu_work_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn clear_attachments(&mut self, p: CmdClearAttachmentsPayload) {
+        if self.try_in_band_clear_attachments(&p) {
+            return;
+        }
         self.flush_and_wait_idle();
         let att_n = (p.attachment_count as usize).min(p.attachments.len());
         let rect_n = (p.rect_count as usize).min(p.rects.len());
@@ -10146,9 +10358,10 @@ impl CpTokenSink<'_> {
                 .graphics_arena
                 .st_sched
                 .enqueue_block(st_idx, blk_idx);
-            self.state.cp_staged_tris = 0;
             self.state.cp_published_since_wake += 1;
-            if self.state.cp_published_since_wake >= 16 {
+            if self.state.cp_published_since_wake >= 16
+                || self.shared.scheduler.has_sleeping_workers_relaxed()
+            {
                 self.state.cp_published_since_wake = 0;
                 self.shared.scheduler.wake_all();
             }
@@ -10277,11 +10490,18 @@ impl CpTokenSink<'_> {
             self.state.cp_staged_tris += 1;
         }
 
-        // If >= 512 consecutive triangles were staged without a single full 64-tri block
-        // auto-publishing AND workers have drained all super-tiles (e.g. Aquarium), flush
-        // open blocks so CP and workers overlap cleanly without fragmenting microtriangle streams!
-        if self.state.cp_staged_tris >= 512
-            && self.shared.graphics_arena.st_sched.is_empty_relaxed()
+        // Keep workers fed with full CP/worker overlap instead of letting open blocks sit
+        // unpublished until `end_render_pass` on low/medium-poly frames (e.g. Quake3e, Aquarium):
+        // - Wake sleeping workers early once >= 128 triangles are staged.
+        // - Keep active workers saturated whenever in-flight blocks dip below worker count
+        //   and >= 256 triangles are staged (zero fragmentation on dense microtriangle streams
+        //   where `in_flight_work` stays well above `worker_count`).
+        let low_work = self.shared.graphics_arena.in_flight_work_relaxed()
+            < (self.shared.scheduler.worker_count() as u64);
+        if low_work
+            && ((self.state.cp_staged_tris >= 128
+                && self.shared.scheduler.has_sleeping_workers_relaxed())
+                || self.state.cp_staged_tris >= 256)
         {
             if let Some(t0) = t_bin {
                 crate::stats::STATS

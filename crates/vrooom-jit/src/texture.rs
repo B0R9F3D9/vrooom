@@ -4020,6 +4020,21 @@ const WAVE_ADDR_REPEAT: u8 = 0;
 const WAVE_ADDR_CLAMP: u8 = 1;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const WAVE_ADDR_GENERAL: u8 = 2;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const WAVE_ADDR_CLAMP_BORDER: u8 = 3;
+
+/// Packed RGBA8/BGRA8 u32 representation of the 6 standard Vulkan border colors (`0..=5`).
+/// Because `0x00` and `0xFF` are invariant under both R<->B swizzle and sRGB decode, this
+/// single packed u32 is bit-exact for RGBA8/BGRA8 UNORM and SRGB.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn wave_border_u32_standard(border_color: u32) -> u32 {
+    match border_color {
+        2 | 3 => 0xFF00_0000, // OPAQUE_BLACK (float/int)
+        4 | 5 => 0xFFFF_FFFF, // OPAQUE_WHITE (float/int)
+        _ => 0x0000_0000,     // TRANSPARENT_BLACK (0 | 1)
+    }
+}
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
@@ -4247,6 +4262,24 @@ mod wave_avx2 {
     pub const ADDR_REPEAT: u8 = WAVE_ADDR_REPEAT;
     pub const ADDR_CLAMP: u8 = WAVE_ADDR_CLAMP;
     pub const ADDR_GENERAL: u8 = WAVE_ADDR_GENERAL;
+    pub const ADDR_CLAMP_BORDER: u8 = WAVE_ADDR_CLAMP_BORDER;
+
+    #[inline(always)]
+    unsafe fn resolve_border_axis_8(
+        raw: __m256i,
+        size: i32,
+        mode: u32,
+        zero_i: __m256i,
+        max_i: __m256i,
+    ) -> (__m256i, __m256i) {
+        if mode == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
+            let oob = _mm256_or_si256(_mm256_cmpgt_epi32(zero_i, raw), _mm256_cmpgt_epi32(raw, max_i));
+            let safe = _mm256_min_epi32(_mm256_max_epi32(raw, zero_i), max_i);
+            (safe, oob)
+        } else {
+            (wrap_vec8::<ADDR_GENERAL, false>(raw, size, mode, zero_i, max_i), zero_i)
+        }
+    }
 
     #[inline(always)]
     unsafe fn load_uv_pair(u_ptr: *const f32, v_ptr: *const f32, base: usize, pair_bits: u16) -> (__m256, __m256) {
@@ -4510,6 +4543,7 @@ mod wave_avx2 {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         uv: __m256,
         vv: __m256,
     ) -> __m256i {
@@ -4518,8 +4552,19 @@ mod wave_avx2 {
         let max_h_i = _mm256_set1_epi32(mh - 1);
         let fu = _mm256_mul_ps(uv, _mm256_set1_ps(mw as f32));
         let fv = _mm256_mul_ps(vv, _mm256_set1_ps(mh as f32));
-        let ix_v = wrap_vec8::<ADDR, POW2>(_mm256_cvttps_epi32(_mm256_floor_ps(fu)), mw, au, zero_i, max_w_i);
-        let iy_v = wrap_vec8::<ADDR, POW2>(_mm256_cvttps_epi32(_mm256_floor_ps(fv)), mh, av, zero_i, max_h_i);
+        let ix_raw = _mm256_cvttps_epi32(_mm256_floor_ps(fu));
+        let iy_raw = _mm256_cvttps_epi32(_mm256_floor_ps(fv));
+        let (ix_v, iy_v, oob) = if ADDR == ADDR_CLAMP_BORDER {
+            let (ix_s, oob_x) = resolve_border_axis_8(ix_raw, mw, au, zero_i, max_w_i);
+            let (iy_s, oob_y) = resolve_border_axis_8(iy_raw, mh, av, zero_i, max_h_i);
+            (ix_s, iy_s, _mm256_or_si256(oob_x, oob_y))
+        } else {
+            (
+                wrap_vec8::<ADDR, POW2>(ix_raw, mw, au, zero_i, max_w_i),
+                wrap_vec8::<ADDR, POW2>(iy_raw, mh, av, zero_i, max_h_i),
+                zero_i,
+            )
+        };
         let mut ix = [0i32; 8];
         let mut iy = [0i32; 8];
         _mm256_storeu_si256(ix.as_mut_ptr() as *mut __m256i, ix_v);
@@ -4530,7 +4575,11 @@ mod wave_avx2 {
                 base_ptr.add((iy[l] as usize) * stride + (ix[l] as usize) * 4) as *const u32,
             );
         }
-        _mm256_loadu_si256(p.as_ptr() as *const __m256i)
+        let mut pv = _mm256_loadu_si256(p.as_ptr() as *const __m256i);
+        if ADDR == ADDR_CLAMP_BORDER && _mm256_testz_si256(oob, oob) == 0 {
+            pv = _mm256_blendv_epi8(pv, _mm256_set1_epi32(border_u32 as i32), oob);
+        }
+        pv
     }
 
     /// 8-wide unsigned 0.16 fixed-point bilinear filter returning `(rg16, ba16)`.
@@ -4542,12 +4591,15 @@ mod wave_avx2 {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         uv: __m256,
         vv: __m256,
     ) -> (__m256i, __m256i) {
         let shuf = deinterleave_mask::<BGRA>();
         if !LINEAR {
-            let pv = sample_level_8_nearest_packed::<ADDR, POW2>(base_ptr, mw, mh, stride, au, av, uv, vv);
+            let pv = sample_level_8_nearest_packed::<ADDR, POW2>(
+                base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+            );
             let s = _mm256_shuffle_epi8(pv, shuf);
             return (_mm256_unpacklo_epi8(s, s), _mm256_unpackhi_epi8(s, s));
         }
@@ -4564,12 +4616,34 @@ mod wave_avx2 {
         let fy = _mm256_sub_ps(sv, flv);
         let x0_raw = _mm256_cvttps_epi32(flu);
         let y0_raw = _mm256_cvttps_epi32(flv);
-        let x0_v = wrap_vec8::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
-        let x1_v = wrap_vec8::<ADDR, POW2>(_mm256_add_epi32(x0_raw, one_i), mw, au, zero_i, max_w_i);
-        let y0_v = wrap_vec8::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
-        let y1_v = wrap_vec8::<ADDR, POW2>(_mm256_add_epi32(y0_raw, one_i), mh, av, zero_i, max_h_i);
-
-        let (p00, p10, p01, p11) = gather_bilinear_8(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+        let x1_raw = _mm256_add_epi32(x0_raw, one_i);
+        let y1_raw = _mm256_add_epi32(y0_raw, one_i);
+        let (p00, p10, p01, p11) = if ADDR == ADDR_CLAMP_BORDER {
+            let (x0_v, oob_x0) = resolve_border_axis_8(x0_raw, mw, au, zero_i, max_w_i);
+            let (x1_v, oob_x1) = resolve_border_axis_8(x1_raw, mw, au, zero_i, max_w_i);
+            let (y0_v, oob_y0) = resolve_border_axis_8(y0_raw, mh, av, zero_i, max_h_i);
+            let (y1_v, oob_y1) = resolve_border_axis_8(y1_raw, mh, av, zero_i, max_h_i);
+            let (mut q00, mut q10, mut q01, mut q11) =
+                gather_bilinear_8(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+            let any_oob = _mm256_or_si256(
+                _mm256_or_si256(oob_x0, oob_x1),
+                _mm256_or_si256(oob_y0, oob_y1),
+            );
+            if _mm256_testz_si256(any_oob, any_oob) == 0 {
+                let bv = _mm256_set1_epi32(border_u32 as i32);
+                q00 = _mm256_blendv_epi8(q00, bv, _mm256_or_si256(oob_x0, oob_y0));
+                q10 = _mm256_blendv_epi8(q10, bv, _mm256_or_si256(oob_x1, oob_y0));
+                q01 = _mm256_blendv_epi8(q01, bv, _mm256_or_si256(oob_x0, oob_y1));
+                q11 = _mm256_blendv_epi8(q11, bv, _mm256_or_si256(oob_x1, oob_y1));
+            }
+            (q00, q10, q01, q11)
+        } else {
+            let x0_v = wrap_vec8::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
+            let x1_v = wrap_vec8::<ADDR, POW2>(x1_raw, mw, au, zero_i, max_w_i);
+            let y0_v = wrap_vec8::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
+            let y1_v = wrap_vec8::<ADDR, POW2>(y1_raw, mh, av, zero_i, max_h_i);
+            gather_bilinear_8(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v)
+        };
         let s00 = _mm256_shuffle_epi8(p00, shuf);
         let s10 = _mm256_shuffle_epi8(p10, shuf);
         let s01 = _mm256_shuffle_epi8(p01, shuf);
@@ -4641,12 +4715,15 @@ mod wave_avx2 {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         uv: __m256,
         vv: __m256,
     ) -> (__m256, __m256, __m256, __m256) {
         let inv = _mm256_set1_ps(1.0 / 255.0);
         if !LINEAR {
-            let pv = sample_level_8_nearest_packed::<ADDR, POW2>(base_ptr, mw, mh, stride, au, av, uv, vv);
+            let pv = sample_level_8_nearest_packed::<ADDR, POW2>(
+                base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+            );
             let r = srgb_r::<BGRA>(pv);
             let g = srgb_ch8::<8>(pv);
             let b = srgb_b::<BGRA>(pv);
@@ -4669,12 +4746,34 @@ mod wave_avx2 {
         let ify = _mm256_sub_ps(one, fy);
         let x0_raw = _mm256_cvttps_epi32(flu);
         let y0_raw = _mm256_cvttps_epi32(flv);
-        let x0_v = wrap_vec8::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
-        let x1_v = wrap_vec8::<ADDR, POW2>(_mm256_add_epi32(x0_raw, one_i), mw, au, zero_i, max_w_i);
-        let y0_v = wrap_vec8::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
-        let y1_v = wrap_vec8::<ADDR, POW2>(_mm256_add_epi32(y0_raw, one_i), mh, av, zero_i, max_h_i);
-
-        let (p00_v, p10_v, p01_v, p11_v) = gather_bilinear_8(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+        let x1_raw = _mm256_add_epi32(x0_raw, one_i);
+        let y1_raw = _mm256_add_epi32(y0_raw, one_i);
+        let (p00_v, p10_v, p01_v, p11_v) = if ADDR == ADDR_CLAMP_BORDER {
+            let (x0_v, oob_x0) = resolve_border_axis_8(x0_raw, mw, au, zero_i, max_w_i);
+            let (x1_v, oob_x1) = resolve_border_axis_8(x1_raw, mw, au, zero_i, max_w_i);
+            let (y0_v, oob_y0) = resolve_border_axis_8(y0_raw, mh, av, zero_i, max_h_i);
+            let (y1_v, oob_y1) = resolve_border_axis_8(y1_raw, mh, av, zero_i, max_h_i);
+            let (mut q00, mut q10, mut q01, mut q11) =
+                gather_bilinear_8(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+            let any_oob = _mm256_or_si256(
+                _mm256_or_si256(oob_x0, oob_x1),
+                _mm256_or_si256(oob_y0, oob_y1),
+            );
+            if _mm256_testz_si256(any_oob, any_oob) == 0 {
+                let bv = _mm256_set1_epi32(border_u32 as i32);
+                q00 = _mm256_blendv_epi8(q00, bv, _mm256_or_si256(oob_x0, oob_y0));
+                q10 = _mm256_blendv_epi8(q10, bv, _mm256_or_si256(oob_x1, oob_y0));
+                q01 = _mm256_blendv_epi8(q01, bv, _mm256_or_si256(oob_x0, oob_y1));
+                q11 = _mm256_blendv_epi8(q11, bv, _mm256_or_si256(oob_x1, oob_y1));
+            }
+            (q00, q10, q01, q11)
+        } else {
+            let x0_v = wrap_vec8::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
+            let x1_v = wrap_vec8::<ADDR, POW2>(x1_raw, mw, au, zero_i, max_w_i);
+            let y0_v = wrap_vec8::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
+            let y1_v = wrap_vec8::<ADDR, POW2>(y1_raw, mh, av, zero_i, max_h_i);
+            gather_bilinear_8(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v)
+        };
         let w00 = _mm256_mul_ps(ifx, ify);
         let w10 = _mm256_mul_ps(fx, ify);
         let w01 = _mm256_mul_ps(ifx, fy);
@@ -4755,7 +4854,7 @@ mod wave_avx2 {
         let inv3 = _mm256_set1_ps(1.0 / 3.0);
         if !LINEAR {
             let pv = sample_level_8_nearest_packed::<ADDR, POW2>(
-                base_ptr, mw, mh, stride, au, av, uv, vv,
+                base_ptr, mw, mh, stride, au, av, 0, uv, vv,
             );
             let r = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(pv, m3ff)), inv1023);
             let g = _mm256_mul_ps(
@@ -5439,6 +5538,7 @@ mod wave_avx2 {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         u_ptr: *const f32,
         v_ptr: *const f32,
         out_r: *mut f32,
@@ -5457,7 +5557,7 @@ mod wave_avx2 {
                 let (uv, vv) = load_uv_pair(u_ptr, v_ptr, base, pair_bits);
                 if SRGB {
                     let (r, g, b, a) = sample_level_8_srgb::<BGRA, LINEAR, ADDR, POW2>(
-                        base_ptr, mw, mh, stride, au, av, uv, vv,
+                        base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
                     );
                     _mm256_storeu_ps(out_r.add(base), r);
                     _mm256_storeu_ps(out_g.add(base), g);
@@ -5465,12 +5565,12 @@ mod wave_avx2 {
                     _mm256_storeu_ps(out_a.add(base), a);
                 } else if !LINEAR {
                     let pv = sample_level_8_nearest_packed::<ADDR, POW2>(
-                        base_ptr, mw, mh, stride, au, av, uv, vv,
+                        base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
                     );
                     store_u8_8_to_soa::<BGRA>(pv, out_r.add(base), out_g.add(base), out_b.add(base), out_a.add(base));
                 } else {
                     let (rg, ba) = sample_level_8_fx16::<BGRA, true, ADDR, POW2>(
-                        base_ptr, mw, mh, stride, au, av, uv, vv,
+                        base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
                     );
                     store_fx16_8_to_soa(rg, ba, out_r.add(base), out_g.add(base), out_b.add(base), out_a.add(base));
                 }
@@ -5502,6 +5602,11 @@ mod wave_avx2 {
         let (base_ptr, mw, mh, stride) = level_info(img, 0, 0);
         let au = samp.address_u;
         let av = samp.address_v;
+        let border_u32 = if ADDR == ADDR_CLAMP_BORDER {
+            wave_border_u32_standard(samp.border_color)
+        } else {
+            0
+        };
         let n_lanes = (r.lane_count as usize).min(64);
         let qmask = r.active_quad_mask;
         let out_r = r.data[0].as_mut_ptr();
@@ -5510,11 +5615,11 @@ mod wave_avx2 {
         let out_a = r.data[3].as_mut_ptr();
         if ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0 {
             run_single_level_wave::<BGRA, SRGB, LINEAR, ADDR_REPEAT, true>(
-                base_ptr, mw, mh, stride, au, av, out_r, out_g, out_r, out_g, out_b, out_a, n_lanes, qmask,
+                base_ptr, mw, mh, stride, au, av, 0, out_r, out_g, out_r, out_g, out_b, out_a, n_lanes, qmask,
             );
         } else {
             run_single_level_wave::<BGRA, SRGB, LINEAR, ADDR, false>(
-                base_ptr, mw, mh, stride, au, av, out_r, out_g, out_r, out_g, out_b, out_a, n_lanes, qmask,
+                base_ptr, mw, mh, stride, au, av, border_u32, out_r, out_g, out_r, out_g, out_b, out_a, n_lanes, qmask,
             );
         }
         crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
@@ -5544,6 +5649,11 @@ mod wave_avx2 {
     ) {
         let au = samp.address_u;
         let av = samp.address_v;
+        let border_u32 = if ADDR == ADDR_CLAMP_BORDER {
+            wave_border_u32_standard(samp.border_color)
+        } else {
+            0
+        };
         let n_quads = n_lanes >> 2;
         let m0_arr = &plan.m0;
         let m1_arr = &plan.m1;
@@ -5560,16 +5670,16 @@ mod wave_avx2 {
             let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
             match (u_lin, pow2) {
                 (true, true) => run_single_level_wave::<BGRA, SRGB, true, ADDR_REPEAT, true>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
+                    bp, mw, mh, st, au, av, 0, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
                 ),
                 (true, false) => run_single_level_wave::<BGRA, SRGB, true, ADDR, false>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
+                    bp, mw, mh, st, au, av, border_u32, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
                 ),
                 (false, true) => run_single_level_wave::<BGRA, SRGB, false, ADDR_REPEAT, true>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
+                    bp, mw, mh, st, au, av, 0, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
                 ),
                 (false, false) => run_single_level_wave::<BGRA, SRGB, false, ADDR, false>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
+                    bp, mw, mh, st, au, av, border_u32, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes, qmask,
                 ),
             }
             return;
@@ -5599,10 +5709,10 @@ mod wave_avx2 {
                             let f1 = if (pair_bits & 2) != 0 { frac_arr[q + 1] } else { f0 };
                             if SRGB {
                                 let (r0, g0, b0, a0) = sample_level_8_srgb::<BGRA, $lin, $addr, $p2>(
-                                    bp0, mw0, mh0, st0, au, av, uv, vv,
+                                    bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
                                 );
                                 let (r1, g1, b1, a1) = sample_level_8_srgb::<BGRA, $lin, $addr, $p2>(
-                                    bp1, mw1, mh1, st1, au, av, uv, vv,
+                                    bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
                                 );
                                 let tv = _mm256_set_m128(_mm_set1_ps(f1), _mm_set1_ps(f0));
                                 _mm256_storeu_ps(out_r.add(base), _mm256_fmadd_ps(tv, _mm256_sub_ps(r1, r0), r0));
@@ -5611,10 +5721,10 @@ mod wave_avx2 {
                                 _mm256_storeu_ps(out_a.add(base), _mm256_fmadd_ps(tv, _mm256_sub_ps(a1, a0), a0));
                             } else {
                                 let (rg0, ba0) = sample_level_8_fx16::<BGRA, $lin, $addr, $p2>(
-                                    bp0, mw0, mh0, st0, au, av, uv, vv,
+                                    bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
                                 );
                                 let (rg1, ba1) = sample_level_8_fx16::<BGRA, $lin, $addr, $p2>(
-                                    bp1, mw1, mh1, st1, au, av, uv, vv,
+                                    bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
                                 );
                                 let w0 = (f0 * 65535.0 + 0.5) as i32 as i16;
                                 let w1 = (f1 * 65535.0 + 0.5) as i32 as i16;
@@ -5645,6 +5755,64 @@ mod wave_avx2 {
                 continue;
             }
             let b = q * 4;
+            if ADDR == ADDR_CLAMP_BORDER {
+                let u4 = _mm_loadu_ps(u_ptr.add(b));
+                let v4 = _mm_loadu_ps(v_ptr.add(b));
+                let uv = _mm256_set_m128(u4, u4);
+                let vv = _mm256_set_m128(v4, v4);
+                let mut r0_buf = [0.0f32; 8];
+                let mut g0_buf = [0.0f32; 8];
+                let mut b0_buf = [0.0f32; 8];
+                let mut a0_buf = [0.0f32; 8];
+                let sample_quad_border = |mip: u32, lin: bool, rb: *mut f32, gb: *mut f32, bb: *mut f32, ab: *mut f32| {
+                    let (bp, mw, mh, st) = level_info(img, mip, layer);
+                    if SRGB {
+                        let (r, g, bl, a) = if lin {
+                            sample_level_8_srgb::<BGRA, true, ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv)
+                        } else {
+                            sample_level_8_srgb::<BGRA, false, ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv)
+                        };
+                        _mm256_storeu_ps(rb, r);
+                        _mm256_storeu_ps(gb, g);
+                        _mm256_storeu_ps(bb, bl);
+                        _mm256_storeu_ps(ab, a);
+                    } else if lin {
+                        let (rg, ba) = sample_level_8_fx16::<BGRA, true, ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv);
+                        store_fx16_8_to_soa(rg, ba, rb, gb, bb, ab);
+                    } else {
+                        let pv = sample_level_8_nearest_packed::<ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv);
+                        store_u8_8_to_soa::<BGRA>(pv, rb, gb, bb, ab);
+                    }
+                };
+                sample_quad_border(m0_arr[q], lin_arr[q], r0_buf.as_mut_ptr(), g0_buf.as_mut_ptr(), b0_buf.as_mut_ptr(), a0_buf.as_mut_ptr());
+                let c0 = [
+                    [r0_buf[0], r0_buf[1], r0_buf[2], r0_buf[3]],
+                    [g0_buf[0], g0_buf[1], g0_buf[2], g0_buf[3]],
+                    [b0_buf[0], b0_buf[1], b0_buf[2], b0_buf[3]],
+                    [a0_buf[0], a0_buf[1], a0_buf[2], a0_buf[3]],
+                ];
+                let res = if MIP_LINEAR && m0_arr[q] != m1_arr[q] {
+                    let mut r1_buf = [0.0f32; 8];
+                    let mut g1_buf = [0.0f32; 8];
+                    let mut b1_buf = [0.0f32; 8];
+                    let mut a1_buf = [0.0f32; 8];
+                    sample_quad_border(m1_arr[q], lin_arr[q], r1_buf.as_mut_ptr(), g1_buf.as_mut_ptr(), b1_buf.as_mut_ptr(), a1_buf.as_mut_ptr());
+                    let c1 = [
+                        [r1_buf[0], r1_buf[1], r1_buf[2], r1_buf[3]],
+                        [g1_buf[0], g1_buf[1], g1_buf[2], g1_buf[3]],
+                        [b1_buf[0], b1_buf[1], b1_buf[2], b1_buf[3]],
+                        [a1_buf[0], a1_buf[1], a1_buf[2], a1_buf[3]],
+                    ];
+                    lerp_soa_quad(&c0, &c1, frac_arr[q])
+                } else {
+                    c0
+                };
+                _mm_storeu_ps(out_r.add(b), _mm_loadu_ps(res[0].as_ptr()));
+                _mm_storeu_ps(out_g.add(b), _mm_loadu_ps(res[1].as_ptr()));
+                _mm_storeu_ps(out_b.add(b), _mm_loadu_ps(res[2].as_ptr()));
+                _mm_storeu_ps(out_a.add(b), _mm_loadu_ps(res[3].as_ptr()));
+                continue;
+            }
             let u4 = [*u_ptr.add(b), *u_ptr.add(b + 1), *u_ptr.add(b + 2), *u_ptr.add(b + 3)];
             let v4 = [*v_ptr.add(b), *v_ptr.add(b + 1), *v_ptr.add(b + 2), *v_ptr.add(b + 3)];
             let (bp0, mw0, mh0, st0) = level_info(img, m0_arr[q], layer);
@@ -7087,35 +7255,45 @@ pub(crate) fn select_wave_avx2_2d_single(
     linear: bool,
     addr_mode: u8,
 ) -> crate::runtime::WaveSampleFn {
-    use wave_avx2::{sample_wave_2d_single_mip, ADDR_CLAMP, ADDR_GENERAL, ADDR_REPEAT};
+    use wave_avx2::{
+        sample_wave_2d_single_mip, ADDR_CLAMP, ADDR_CLAMP_BORDER, ADDR_GENERAL, ADDR_REPEAT,
+    };
     if srgb {
         return match (bgra, linear, addr_mode) {
             (false, false, ADDR_REPEAT) => sample_wave_2d_single_mip::<false, true, false, ADDR_REPEAT>,
             (false, false, ADDR_CLAMP) => sample_wave_2d_single_mip::<false, true, false, ADDR_CLAMP>,
+            (false, false, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<false, true, false, ADDR_CLAMP_BORDER>,
             (false, false, _) => sample_wave_2d_single_mip::<false, true, false, ADDR_GENERAL>,
             (false, true, ADDR_REPEAT) => sample_wave_2d_single_mip::<false, true, true, ADDR_REPEAT>,
             (false, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<false, true, true, ADDR_CLAMP>,
+            (false, true, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<false, true, true, ADDR_CLAMP_BORDER>,
             (false, true, _) => sample_wave_2d_single_mip::<false, true, true, ADDR_GENERAL>,
             (true, false, ADDR_REPEAT) => sample_wave_2d_single_mip::<true, true, false, ADDR_REPEAT>,
             (true, false, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, true, false, ADDR_CLAMP>,
+            (true, false, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<true, true, false, ADDR_CLAMP_BORDER>,
             (true, false, _) => sample_wave_2d_single_mip::<true, true, false, ADDR_GENERAL>,
             (true, true, ADDR_REPEAT) => sample_wave_2d_single_mip::<true, true, true, ADDR_REPEAT>,
             (true, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, true, true, ADDR_CLAMP>,
+            (true, true, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<true, true, true, ADDR_CLAMP_BORDER>,
             (true, true, _) => sample_wave_2d_single_mip::<true, true, true, ADDR_GENERAL>,
         };
     }
     match (bgra, linear, addr_mode) {
         (false, false, ADDR_REPEAT) => sample_wave_2d_single_mip::<false, false, false, ADDR_REPEAT>,
         (false, false, ADDR_CLAMP) => sample_wave_2d_single_mip::<false, false, false, ADDR_CLAMP>,
+        (false, false, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<false, false, false, ADDR_CLAMP_BORDER>,
         (false, false, _) => sample_wave_2d_single_mip::<false, false, false, ADDR_GENERAL>,
         (false, true, ADDR_REPEAT) => sample_wave_2d_single_mip::<false, false, true, ADDR_REPEAT>,
         (false, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<false, false, true, ADDR_CLAMP>,
+        (false, true, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<false, false, true, ADDR_CLAMP_BORDER>,
         (false, true, _) => sample_wave_2d_single_mip::<false, false, true, ADDR_GENERAL>,
         (true, false, ADDR_REPEAT) => sample_wave_2d_single_mip::<true, false, false, ADDR_REPEAT>,
         (true, false, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, false, false, ADDR_CLAMP>,
+        (true, false, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<true, false, false, ADDR_CLAMP_BORDER>,
         (true, false, _) => sample_wave_2d_single_mip::<true, false, false, ADDR_GENERAL>,
         (true, true, ADDR_REPEAT) => sample_wave_2d_single_mip::<true, false, true, ADDR_REPEAT>,
         (true, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, false, true, ADDR_CLAMP>,
+        (true, true, ADDR_CLAMP_BORDER) => sample_wave_2d_single_mip::<true, false, true, ADDR_CLAMP_BORDER>,
         (true, true, _) => sample_wave_2d_single_mip::<true, false, true, ADDR_GENERAL>,
     }
 }
@@ -7129,26 +7307,36 @@ pub(crate) fn select_wave_avx2_2d_mip(
     min_linear: bool,
     addr_mode: u8,
 ) -> crate::runtime::WaveSampleFn {
-    use wave_avx2::{sample_wave_2d_mip, ADDR_CLAMP, ADDR_GENERAL, ADDR_REPEAT};
+    use wave_avx2::{
+        sample_wave_2d_mip, ADDR_CLAMP, ADDR_CLAMP_BORDER, ADDR_GENERAL, ADDR_REPEAT,
+    };
     if mag_linear && min_linear && mip_linear {
         return match (bgra, srgb, addr_mode) {
             (false, false, ADDR_REPEAT) => sample_wave_2d_mip::<false, false, true, true, true, ADDR_REPEAT>,
             (false, false, ADDR_CLAMP) => sample_wave_2d_mip::<false, false, true, true, true, ADDR_CLAMP>,
+            (false, false, ADDR_CLAMP_BORDER) => sample_wave_2d_mip::<false, false, true, true, true, ADDR_CLAMP_BORDER>,
             (false, false, _) => sample_wave_2d_mip::<false, false, true, true, true, ADDR_GENERAL>,
             (true, false, ADDR_REPEAT) => sample_wave_2d_mip::<true, false, true, true, true, ADDR_REPEAT>,
             (true, false, ADDR_CLAMP) => sample_wave_2d_mip::<true, false, true, true, true, ADDR_CLAMP>,
+            (true, false, ADDR_CLAMP_BORDER) => sample_wave_2d_mip::<true, false, true, true, true, ADDR_CLAMP_BORDER>,
             (true, false, _) => sample_wave_2d_mip::<true, false, true, true, true, ADDR_GENERAL>,
             (false, true, ADDR_REPEAT) => sample_wave_2d_mip::<false, true, true, true, true, ADDR_REPEAT>,
             (false, true, ADDR_CLAMP) => sample_wave_2d_mip::<false, true, true, true, true, ADDR_CLAMP>,
+            (false, true, ADDR_CLAMP_BORDER) => sample_wave_2d_mip::<false, true, true, true, true, ADDR_CLAMP_BORDER>,
             (false, true, _) => sample_wave_2d_mip::<false, true, true, true, true, ADDR_GENERAL>,
             (true, true, ADDR_REPEAT) => sample_wave_2d_mip::<true, true, true, true, true, ADDR_REPEAT>,
             (true, true, ADDR_CLAMP) => sample_wave_2d_mip::<true, true, true, true, true, ADDR_CLAMP>,
+            (true, true, ADDR_CLAMP_BORDER) => sample_wave_2d_mip::<true, true, true, true, true, ADDR_CLAMP_BORDER>,
             (true, true, _) => sample_wave_2d_mip::<true, true, true, true, true, ADDR_GENERAL>,
         };
     }
     macro_rules! dispatch {
         ($b:expr, $s:expr, $ml:expr, $mag:expr, $min:expr) => {
-            sample_wave_2d_mip::<$b, $s, $ml, $mag, $min, ADDR_GENERAL>
+            if addr_mode == ADDR_CLAMP_BORDER {
+                sample_wave_2d_mip::<$b, $s, $ml, $mag, $min, ADDR_CLAMP_BORDER>
+            } else {
+                sample_wave_2d_mip::<$b, $s, $ml, $mag, $min, ADDR_GENERAL>
+            }
         };
     }
     match (bgra, srgb, mip_linear, mag_linear, min_linear) {
@@ -7218,6 +7406,24 @@ mod wave_neon {
     pub const ADDR_REPEAT: u8 = WAVE_ADDR_REPEAT;
     pub const ADDR_CLAMP: u8 = WAVE_ADDR_CLAMP;
     pub const ADDR_GENERAL: u8 = WAVE_ADDR_GENERAL;
+    pub const ADDR_CLAMP_BORDER: u8 = WAVE_ADDR_CLAMP_BORDER;
+
+    #[inline(always)]
+    unsafe fn resolve_border_axis_4(
+        raw: int32x4_t,
+        size: i32,
+        mode: u32,
+        zero_i: int32x4_t,
+        max_i: int32x4_t,
+    ) -> (int32x4_t, uint32x4_t) {
+        if mode == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
+            let oob = vorrq_u32(vcltq_s32(raw, zero_i), vcgtq_s32(raw, max_i));
+            let safe = vminq_s32(vmaxq_s32(raw, zero_i), max_i);
+            (safe, oob)
+        } else {
+            (wrap_vec4::<ADDR_GENERAL, false>(raw, size, mode, zero_i, max_i), vdupq_n_u32(0))
+        }
+    }
 
     #[cold]
     #[inline(never)]
@@ -7468,6 +7674,7 @@ mod wave_neon {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         uv: float32x4_t,
         vv: float32x4_t,
     ) -> uint32x4_t {
@@ -7476,20 +7683,19 @@ mod wave_neon {
         let max_h_i = vdupq_n_s32(mh - 1);
         let fu = vmulq_n_f32(uv, mw as f32);
         let fv = vmulq_n_f32(vv, mh as f32);
-        let ix_v = wrap_vec4::<ADDR, POW2>(
-            vcvtq_s32_f32(vrndmq_f32(fu)),
-            mw,
-            au,
-            zero_i,
-            max_w_i,
-        );
-        let iy_v = wrap_vec4::<ADDR, POW2>(
-            vcvtq_s32_f32(vrndmq_f32(fv)),
-            mh,
-            av,
-            zero_i,
-            max_h_i,
-        );
+        let ix_raw = vcvtq_s32_f32(vrndmq_f32(fu));
+        let iy_raw = vcvtq_s32_f32(vrndmq_f32(fv));
+        let (ix_v, iy_v, oob) = if ADDR == ADDR_CLAMP_BORDER {
+            let (ix_s, oob_x) = resolve_border_axis_4(ix_raw, mw, au, zero_i, max_w_i);
+            let (iy_s, oob_y) = resolve_border_axis_4(iy_raw, mh, av, zero_i, max_h_i);
+            (ix_s, iy_s, vorrq_u32(oob_x, oob_y))
+        } else {
+            (
+                wrap_vec4::<ADDR, POW2>(ix_raw, mw, au, zero_i, max_w_i),
+                wrap_vec4::<ADDR, POW2>(iy_raw, mh, av, zero_i, max_h_i),
+                vdupq_n_u32(0),
+            )
+        };
         let mut ix = [0i32; 4];
         let mut iy = [0i32; 4];
         vst1q_s32(ix.as_mut_ptr(), ix_v);
@@ -7500,7 +7706,11 @@ mod wave_neon {
                 base_ptr.add((iy[l] as usize) * stride + (ix[l] as usize) * 4) as *const u32,
             );
         }
-        vld1q_u32(p.as_ptr())
+        let mut pv = vld1q_u32(p.as_ptr());
+        if ADDR == ADDR_CLAMP_BORDER && vmaxvq_u32(oob) != 0 {
+            pv = vbslq_u32(oob, vdupq_n_u32(border_u32), pv);
+        }
+        pv
     }
 
     /// 4-wide unsigned 0.16 fixed-point bilinear filter returning `(rg16, ba16)`.
@@ -7517,13 +7727,14 @@ mod wave_neon {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         uv: float32x4_t,
         vv: float32x4_t,
     ) -> (uint16x8_t, uint16x8_t) {
         let shuf = deinterleave_mask::<BGRA>();
         if !LINEAR {
             let pv = sample_level_4_nearest_packed::<ADDR, POW2>(
-                base_ptr, mw, mh, stride, au, av, uv, vv,
+                base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
             );
             let s = vqtbl1q_u8(vreinterpretq_u8_u32(pv), shuf);
             return (
@@ -7544,13 +7755,31 @@ mod wave_neon {
         let fy = vsubq_f32(sv, flv);
         let x0_raw = vcvtq_s32_f32(flu);
         let y0_raw = vcvtq_s32_f32(flv);
-        let x0_v = wrap_vec4::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
-        let x1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(x0_raw, one_i), mw, au, zero_i, max_w_i);
-        let y0_v = wrap_vec4::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
-        let y1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(y0_raw, one_i), mh, av, zero_i, max_h_i);
-
-        let (p00, p10, p01, p11) =
-            gather_bilinear_4(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+        let x1_raw = vqaddq_s32(x0_raw, one_i);
+        let y1_raw = vqaddq_s32(y0_raw, one_i);
+        let (p00, p10, p01, p11) = if ADDR == ADDR_CLAMP_BORDER {
+            let (x0_v, oob_x0) = resolve_border_axis_4(x0_raw, mw, au, zero_i, max_w_i);
+            let (x1_v, oob_x1) = resolve_border_axis_4(x1_raw, mw, au, zero_i, max_w_i);
+            let (y0_v, oob_y0) = resolve_border_axis_4(y0_raw, mh, av, zero_i, max_h_i);
+            let (y1_v, oob_y1) = resolve_border_axis_4(y1_raw, mh, av, zero_i, max_h_i);
+            let (mut q00, mut q10, mut q01, mut q11) =
+                gather_bilinear_4(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+            let any_oob = vorrq_u32(vorrq_u32(oob_x0, oob_x1), vorrq_u32(oob_y0, oob_y1));
+            if vmaxvq_u32(any_oob) != 0 {
+                let bv = vdupq_n_u32(border_u32);
+                q00 = vbslq_u32(vorrq_u32(oob_x0, oob_y0), bv, q00);
+                q10 = vbslq_u32(vorrq_u32(oob_x1, oob_y0), bv, q10);
+                q01 = vbslq_u32(vorrq_u32(oob_x0, oob_y1), bv, q01);
+                q11 = vbslq_u32(vorrq_u32(oob_x1, oob_y1), bv, q11);
+            }
+            (q00, q10, q01, q11)
+        } else {
+            let x0_v = wrap_vec4::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
+            let x1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(x0_raw, one_i), mw, au, zero_i, max_w_i);
+            let y0_v = wrap_vec4::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
+            let y1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(y0_raw, one_i), mh, av, zero_i, max_h_i);
+            gather_bilinear_4(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v)
+        };
         let s00 = vqtbl1q_u8(vreinterpretq_u8_u32(p00), shuf);
         let s10 = vqtbl1q_u8(vreinterpretq_u8_u32(p10), shuf);
         let s01 = vqtbl1q_u8(vreinterpretq_u8_u32(p01), shuf);
@@ -7639,13 +7868,14 @@ mod wave_neon {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         uv: float32x4_t,
         vv: float32x4_t,
     ) -> (float32x4_t, float32x4_t, float32x4_t, float32x4_t) {
         const INV255: f32 = 1.0 / 255.0;
         if !LINEAR {
             let pv = sample_level_4_nearest_packed::<ADDR, POW2>(
-                base_ptr, mw, mh, stride, au, av, uv, vv,
+                base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
             );
             let r = srgb_r::<BGRA>(pv);
             let g = srgb_ch4::<1>(pv);
@@ -7669,13 +7899,31 @@ mod wave_neon {
         let ify = vsubq_f32(one, fy);
         let x0_raw = vcvtq_s32_f32(flu);
         let y0_raw = vcvtq_s32_f32(flv);
-        let x0_v = wrap_vec4::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
-        let x1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(x0_raw, one_i), mw, au, zero_i, max_w_i);
-        let y0_v = wrap_vec4::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
-        let y1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(y0_raw, one_i), mh, av, zero_i, max_h_i);
-
-        let (p00_v, p10_v, p01_v, p11_v) =
-            gather_bilinear_4(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+        let x1_raw = vqaddq_s32(x0_raw, one_i);
+        let y1_raw = vqaddq_s32(y0_raw, one_i);
+        let (p00_v, p10_v, p01_v, p11_v) = if ADDR == ADDR_CLAMP_BORDER {
+            let (x0_v, oob_x0) = resolve_border_axis_4(x0_raw, mw, au, zero_i, max_w_i);
+            let (x1_v, oob_x1) = resolve_border_axis_4(x1_raw, mw, au, zero_i, max_w_i);
+            let (y0_v, oob_y0) = resolve_border_axis_4(y0_raw, mh, av, zero_i, max_h_i);
+            let (y1_v, oob_y1) = resolve_border_axis_4(y1_raw, mh, av, zero_i, max_h_i);
+            let (mut q00, mut q10, mut q01, mut q11) =
+                gather_bilinear_4(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
+            let any_oob = vorrq_u32(vorrq_u32(oob_x0, oob_x1), vorrq_u32(oob_y0, oob_y1));
+            if vmaxvq_u32(any_oob) != 0 {
+                let bv = vdupq_n_u32(border_u32);
+                q00 = vbslq_u32(vorrq_u32(oob_x0, oob_y0), bv, q00);
+                q10 = vbslq_u32(vorrq_u32(oob_x1, oob_y0), bv, q10);
+                q01 = vbslq_u32(vorrq_u32(oob_x0, oob_y1), bv, q01);
+                q11 = vbslq_u32(vorrq_u32(oob_x1, oob_y1), bv, q11);
+            }
+            (q00, q10, q01, q11)
+        } else {
+            let x0_v = wrap_vec4::<ADDR, POW2>(x0_raw, mw, au, zero_i, max_w_i);
+            let x1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(x0_raw, one_i), mw, au, zero_i, max_w_i);
+            let y0_v = wrap_vec4::<ADDR, POW2>(y0_raw, mh, av, zero_i, max_h_i);
+            let y1_v = wrap_vec4::<ADDR, POW2>(vaddq_s32(y0_raw, one_i), mh, av, zero_i, max_h_i);
+            gather_bilinear_4(base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v)
+        };
         let w00 = vmulq_f32(ifx, ify);
         let w10 = vmulq_f32(fx, ify);
         let w01 = vmulq_f32(ifx, fy);
@@ -7743,7 +7991,7 @@ mod wave_neon {
         let m3ff = vdupq_n_u32(0x3FF);
         if !LINEAR {
             let pv = sample_level_4_nearest_packed::<ADDR, POW2>(
-                base_ptr, mw, mh, stride, au, av, uv, vv,
+                base_ptr, mw, mh, stride, au, av, 0, uv, vv,
             );
             let r = vmulq_n_f32(vcvtq_f32_u32(vandq_u32(pv, m3ff)), INV1023);
             let g = vmulq_n_f32(vcvtq_f32_u32(vandq_u32(vshrq_n_u32::<10>(pv), m3ff)), INV1023);
@@ -8392,6 +8640,7 @@ mod wave_neon {
         stride: usize,
         au: u32,
         av: u32,
+        border_u32: u32,
         u_ptr: *const f32,
         v_ptr: *const f32,
         out_r: *mut f32,
@@ -8409,7 +8658,7 @@ mod wave_neon {
                 let vv = vld1q_f32(v_ptr.add(base));
                 if SRGB {
                     let (r, g, b, a) = sample_level_4_srgb::<BGRA, LINEAR, ADDR, POW2>(
-                        base_ptr, mw, mh, stride, au, av, uv, vv,
+                        base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
                     );
                     vst1q_f32(out_r.add(base), r);
                     vst1q_f32(out_g.add(base), g);
@@ -8417,7 +8666,7 @@ mod wave_neon {
                     vst1q_f32(out_a.add(base), a);
                 } else if !LINEAR {
                     let pv = sample_level_4_nearest_packed::<ADDR, POW2>(
-                        base_ptr, mw, mh, stride, au, av, uv, vv,
+                        base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
                     );
                     store_u8_4_to_soa::<BGRA>(
                         pv,
@@ -8428,7 +8677,7 @@ mod wave_neon {
                     );
                 } else {
                     let (rg, ba) = sample_level_4_fx16::<BGRA, true, ADDR, POW2>(
-                        base_ptr, mw, mh, stride, au, av, uv, vv,
+                        base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
                     );
                     store_fx16_4_to_soa(
                         rg,
@@ -8467,6 +8716,11 @@ mod wave_neon {
         let (base_ptr, mw, mh, stride) = wave_level_info(img, 0, 0);
         let au = samp.address_u;
         let av = samp.address_v;
+        let border_u32 = if ADDR == ADDR_CLAMP_BORDER {
+            wave_border_u32_standard(samp.border_color)
+        } else {
+            0
+        };
         let n_lanes = (r.lane_count as usize).min(64);
         let qmask = r.active_quad_mask;
         let out_r = r.data[0].as_mut_ptr();
@@ -8475,13 +8729,13 @@ mod wave_neon {
         let out_a = r.data[3].as_mut_ptr();
         if ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0 {
             run_single_level_wave::<BGRA, SRGB, LINEAR, ADDR_REPEAT, true>(
-                base_ptr, mw, mh, stride, au, av, out_r, out_g, out_r, out_g, out_b, out_a,
+                base_ptr, mw, mh, stride, au, av, 0, out_r, out_g, out_r, out_g, out_b, out_a,
                 n_lanes, qmask,
             );
         } else {
             run_single_level_wave::<BGRA, SRGB, LINEAR, ADDR, false>(
-                base_ptr, mw, mh, stride, au, av, out_r, out_g, out_r, out_g, out_b, out_a,
-                n_lanes, qmask,
+                base_ptr, mw, mh, stride, au, av, border_u32, out_r, out_g, out_r, out_g, out_b,
+                out_a, n_lanes, qmask,
             );
         }
         crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
@@ -8511,6 +8765,11 @@ mod wave_neon {
     ) {
         let au = samp.address_u;
         let av = samp.address_v;
+        let border_u32 = if ADDR == ADDR_CLAMP_BORDER {
+            wave_border_u32_standard(samp.border_color)
+        } else {
+            0
+        };
         let n_quads = n_lanes >> 2;
         let m0_arr = &plan.m0;
         let m1_arr = &plan.m1;
@@ -8527,20 +8786,20 @@ mod wave_neon {
             let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
             match (u_lin, pow2) {
                 (true, true) => run_single_level_wave::<BGRA, SRGB, true, ADDR_REPEAT, true>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes,
+                    bp, mw, mh, st, au, av, 0, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes,
                     qmask,
                 ),
                 (true, false) => run_single_level_wave::<BGRA, SRGB, true, ADDR, false>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes,
-                    qmask,
+                    bp, mw, mh, st, au, av, border_u32, u_ptr, v_ptr, out_r, out_g, out_b, out_a,
+                    n_lanes, qmask,
                 ),
                 (false, true) => run_single_level_wave::<BGRA, SRGB, false, ADDR_REPEAT, true>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes,
+                    bp, mw, mh, st, au, av, 0, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes,
                     qmask,
                 ),
                 (false, false) => run_single_level_wave::<BGRA, SRGB, false, ADDR, false>(
-                    bp, mw, mh, st, au, av, u_ptr, v_ptr, out_r, out_g, out_b, out_a, n_lanes,
-                    qmask,
+                    bp, mw, mh, st, au, av, border_u32, u_ptr, v_ptr, out_r, out_g, out_b, out_a,
+                    n_lanes, qmask,
                 ),
             }
             return;
@@ -8566,10 +8825,10 @@ mod wave_neon {
                             let f0 = frac_arr[q];
                             if SRGB {
                                 let (r0, g0, b0, a0) = sample_level_4_srgb::<BGRA, $lin, $addr, $p2>(
-                                    bp0, mw0, mh0, st0, au, av, uv, vv,
+                                    bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
                                 );
                                 let (r1, g1, b1, a1) = sample_level_4_srgb::<BGRA, $lin, $addr, $p2>(
-                                    bp1, mw1, mh1, st1, au, av, uv, vv,
+                                    bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
                                 );
                                 let tv = vdupq_n_f32(f0);
                                 vst1q_f32(out_r.add(base), vfmaq_f32(r0, tv, vsubq_f32(r1, r0)));
@@ -8578,10 +8837,10 @@ mod wave_neon {
                                 vst1q_f32(out_a.add(base), vfmaq_f32(a0, tv, vsubq_f32(a1, a0)));
                             } else {
                                 let (rg0, ba0) = sample_level_4_fx16::<BGRA, $lin, $addr, $p2>(
-                                    bp0, mw0, mh0, st0, au, av, uv, vv,
+                                    bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
                                 );
                                 let (rg1, ba1) = sample_level_4_fx16::<BGRA, $lin, $addr, $p2>(
-                                    bp1, mw1, mh1, st1, au, av, uv, vv,
+                                    bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
                                 );
                                 let w0 = (f0 * 65535.0 + 0.5) as u32 as u16;
                                 let tw = vdupq_n_u16(w0);
@@ -8618,6 +8877,44 @@ mod wave_neon {
                 continue;
             }
             let b = q * 4;
+            if ADDR == ADDR_CLAMP_BORDER {
+                let uv = vld1q_f32(u_ptr.add(b));
+                let vv = vld1q_f32(v_ptr.add(b));
+                let sample_quad_border = |mip: u32, lin: bool, rb: *mut f32, gb: *mut f32, bb: *mut f32, ab: *mut f32| {
+                    let (bp, mw, mh, st) = wave_level_info(img, mip, layer);
+                    if SRGB {
+                        let (r, g, bl, a) = if lin {
+                            sample_level_4_srgb::<BGRA, true, ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv)
+                        } else {
+                            sample_level_4_srgb::<BGRA, false, ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv)
+                        };
+                        vst1q_f32(rb, r);
+                        vst1q_f32(gb, g);
+                        vst1q_f32(bb, bl);
+                        vst1q_f32(ab, a);
+                    } else if lin {
+                        let (rg, ba) = sample_level_4_fx16::<BGRA, true, ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv);
+                        store_fx16_4_to_soa(rg, ba, rb, gb, bb, ab);
+                    } else {
+                        let pv = sample_level_4_nearest_packed::<ADDR_CLAMP_BORDER, false>(bp, mw, mh, st, au, av, border_u32, uv, vv);
+                        store_u8_4_to_soa::<BGRA>(pv, rb, gb, bb, ab);
+                    }
+                };
+                let mut c0 = [[0.0f32; 4]; 4];
+                sample_quad_border(m0_arr[q], lin_arr[q], c0[0].as_mut_ptr(), c0[1].as_mut_ptr(), c0[2].as_mut_ptr(), c0[3].as_mut_ptr());
+                let res = if MIP_LINEAR && m0_arr[q] != m1_arr[q] {
+                    let mut c1 = [[0.0f32; 4]; 4];
+                    sample_quad_border(m1_arr[q], lin_arr[q], c1[0].as_mut_ptr(), c1[1].as_mut_ptr(), c1[2].as_mut_ptr(), c1[3].as_mut_ptr());
+                    lerp_soa_quad(&c0, &c1, frac_arr[q])
+                } else {
+                    c0
+                };
+                vst1q_f32(out_r.add(b), vld1q_f32(res[0].as_ptr()));
+                vst1q_f32(out_g.add(b), vld1q_f32(res[1].as_ptr()));
+                vst1q_f32(out_b.add(b), vld1q_f32(res[2].as_ptr()));
+                vst1q_f32(out_a.add(b), vld1q_f32(res[3].as_ptr()));
+                continue;
+            }
             let u4 = [*u_ptr.add(b), *u_ptr.add(b + 1), *u_ptr.add(b + 2), *u_ptr.add(b + 3)];
             let v4 = [*v_ptr.add(b), *v_ptr.add(b + 1), *v_ptr.add(b + 2), *v_ptr.add(b + 3)];
             let (bp0, mw0, mh0, st0) = wave_level_info(img, m0_arr[q], layer);
@@ -10057,7 +10354,9 @@ pub(crate) fn select_wave_neon_2d_single(
     linear: bool,
     addr_mode: u8,
 ) -> crate::runtime::WaveSampleFn {
-    use wave_neon::{sample_wave_2d_single_mip, ADDR_CLAMP, ADDR_GENERAL, ADDR_REPEAT};
+    use wave_neon::{
+        sample_wave_2d_single_mip, ADDR_CLAMP, ADDR_CLAMP_BORDER, ADDR_GENERAL, ADDR_REPEAT,
+    };
     if srgb {
         return match (bgra, linear, addr_mode) {
             (false, false, ADDR_REPEAT) => {
@@ -10066,19 +10365,31 @@ pub(crate) fn select_wave_neon_2d_single(
             (false, false, ADDR_CLAMP) => {
                 sample_wave_2d_single_mip::<false, true, false, ADDR_CLAMP>
             }
+            (false, false, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_single_mip::<false, true, false, ADDR_CLAMP_BORDER>
+            }
             (false, false, _) => sample_wave_2d_single_mip::<false, true, false, ADDR_GENERAL>,
             (false, true, ADDR_REPEAT) => {
                 sample_wave_2d_single_mip::<false, true, true, ADDR_REPEAT>
             }
             (false, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<false, true, true, ADDR_CLAMP>,
+            (false, true, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_single_mip::<false, true, true, ADDR_CLAMP_BORDER>
+            }
             (false, true, _) => sample_wave_2d_single_mip::<false, true, true, ADDR_GENERAL>,
             (true, false, ADDR_REPEAT) => {
                 sample_wave_2d_single_mip::<true, true, false, ADDR_REPEAT>
             }
             (true, false, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, true, false, ADDR_CLAMP>,
+            (true, false, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_single_mip::<true, true, false, ADDR_CLAMP_BORDER>
+            }
             (true, false, _) => sample_wave_2d_single_mip::<true, true, false, ADDR_GENERAL>,
             (true, true, ADDR_REPEAT) => sample_wave_2d_single_mip::<true, true, true, ADDR_REPEAT>,
             (true, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, true, true, ADDR_CLAMP>,
+            (true, true, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_single_mip::<true, true, true, ADDR_CLAMP_BORDER>
+            }
             (true, true, _) => sample_wave_2d_single_mip::<true, true, true, ADDR_GENERAL>,
         };
     }
@@ -10087,15 +10398,27 @@ pub(crate) fn select_wave_neon_2d_single(
             sample_wave_2d_single_mip::<false, false, false, ADDR_REPEAT>
         }
         (false, false, ADDR_CLAMP) => sample_wave_2d_single_mip::<false, false, false, ADDR_CLAMP>,
+        (false, false, ADDR_CLAMP_BORDER) => {
+            sample_wave_2d_single_mip::<false, false, false, ADDR_CLAMP_BORDER>
+        }
         (false, false, _) => sample_wave_2d_single_mip::<false, false, false, ADDR_GENERAL>,
         (false, true, ADDR_REPEAT) => sample_wave_2d_single_mip::<false, false, true, ADDR_REPEAT>,
         (false, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<false, false, true, ADDR_CLAMP>,
+        (false, true, ADDR_CLAMP_BORDER) => {
+            sample_wave_2d_single_mip::<false, false, true, ADDR_CLAMP_BORDER>
+        }
         (false, true, _) => sample_wave_2d_single_mip::<false, false, true, ADDR_GENERAL>,
         (true, false, ADDR_REPEAT) => sample_wave_2d_single_mip::<true, false, false, ADDR_REPEAT>,
         (true, false, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, false, false, ADDR_CLAMP>,
+        (true, false, ADDR_CLAMP_BORDER) => {
+            sample_wave_2d_single_mip::<true, false, false, ADDR_CLAMP_BORDER>
+        }
         (true, false, _) => sample_wave_2d_single_mip::<true, false, false, ADDR_GENERAL>,
         (true, true, ADDR_REPEAT) => sample_wave_2d_single_mip::<true, false, true, ADDR_REPEAT>,
         (true, true, ADDR_CLAMP) => sample_wave_2d_single_mip::<true, false, true, ADDR_CLAMP>,
+        (true, true, ADDR_CLAMP_BORDER) => {
+            sample_wave_2d_single_mip::<true, false, true, ADDR_CLAMP_BORDER>
+        }
         (true, true, _) => sample_wave_2d_single_mip::<true, false, true, ADDR_GENERAL>,
     }
 }
@@ -10109,7 +10432,9 @@ pub(crate) fn select_wave_neon_2d_mip(
     min_linear: bool,
     addr_mode: u8,
 ) -> crate::runtime::WaveSampleFn {
-    use wave_neon::{sample_wave_2d_mip, ADDR_CLAMP, ADDR_GENERAL, ADDR_REPEAT};
+    use wave_neon::{
+        sample_wave_2d_mip, ADDR_CLAMP, ADDR_CLAMP_BORDER, ADDR_GENERAL, ADDR_REPEAT,
+    };
     if mag_linear && min_linear && mip_linear {
         return match (bgra, srgb, addr_mode) {
             (false, false, ADDR_REPEAT) => {
@@ -10118,12 +10443,18 @@ pub(crate) fn select_wave_neon_2d_mip(
             (false, false, ADDR_CLAMP) => {
                 sample_wave_2d_mip::<false, false, true, true, true, ADDR_CLAMP>
             }
+            (false, false, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_mip::<false, false, true, true, true, ADDR_CLAMP_BORDER>
+            }
             (false, false, _) => sample_wave_2d_mip::<false, false, true, true, true, ADDR_GENERAL>,
             (true, false, ADDR_REPEAT) => {
                 sample_wave_2d_mip::<true, false, true, true, true, ADDR_REPEAT>
             }
             (true, false, ADDR_CLAMP) => {
                 sample_wave_2d_mip::<true, false, true, true, true, ADDR_CLAMP>
+            }
+            (true, false, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_mip::<true, false, true, true, true, ADDR_CLAMP_BORDER>
             }
             (true, false, _) => sample_wave_2d_mip::<true, false, true, true, true, ADDR_GENERAL>,
             (false, true, ADDR_REPEAT) => {
@@ -10132,6 +10463,9 @@ pub(crate) fn select_wave_neon_2d_mip(
             (false, true, ADDR_CLAMP) => {
                 sample_wave_2d_mip::<false, true, true, true, true, ADDR_CLAMP>
             }
+            (false, true, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_mip::<false, true, true, true, true, ADDR_CLAMP_BORDER>
+            }
             (false, true, _) => sample_wave_2d_mip::<false, true, true, true, true, ADDR_GENERAL>,
             (true, true, ADDR_REPEAT) => {
                 sample_wave_2d_mip::<true, true, true, true, true, ADDR_REPEAT>
@@ -10139,12 +10473,19 @@ pub(crate) fn select_wave_neon_2d_mip(
             (true, true, ADDR_CLAMP) => {
                 sample_wave_2d_mip::<true, true, true, true, true, ADDR_CLAMP>
             }
+            (true, true, ADDR_CLAMP_BORDER) => {
+                sample_wave_2d_mip::<true, true, true, true, true, ADDR_CLAMP_BORDER>
+            }
             (true, true, _) => sample_wave_2d_mip::<true, true, true, true, true, ADDR_GENERAL>,
         };
     }
     macro_rules! dispatch {
         ($b:expr, $s:expr, $ml:expr, $mag:expr, $min:expr) => {
-            sample_wave_2d_mip::<$b, $s, $ml, $mag, $min, ADDR_GENERAL>
+            if addr_mode == ADDR_CLAMP_BORDER {
+                sample_wave_2d_mip::<$b, $s, $ml, $mag, $min, ADDR_CLAMP_BORDER>
+            } else {
+                sample_wave_2d_mip::<$b, $s, $ml, $mag, $min, ADDR_GENERAL>
+            }
         };
     }
     match (bgra, srgb, mip_linear, mag_linear, min_linear) {

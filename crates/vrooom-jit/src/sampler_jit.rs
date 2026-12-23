@@ -582,14 +582,36 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         || key.has_min_lod
         || key.unnormalized
         || key.swizzle != [0, 0, 0, 0]
-        || key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
-        || key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
     {
         return vrooom_sample_wave_fallback;
     }
 
+    let has_border = key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+        || key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     let aniso_eff = effective_anisotropy(key);
     let single_mip_noop = lod_is_noop_single_mip(key);
+
+    if has_border {
+        let is_rgba8_like = matches!(
+            key.format,
+            VK_FORMAT_R8G8B8A8_UNORM
+                | VK_FORMAT_A8B8G8R8_UNORM_PACK32
+                | VK_FORMAT_B8G8R8A8_UNORM
+                | VK_FORMAT_R8G8B8A8_SRGB
+                | VK_FORMAT_A8B8G8R8_SRGB_PACK32
+                | VK_FORMAT_B8G8R8A8_SRGB
+        );
+        if key.border_color > 5
+            || key.dim_kind != 0
+            || key.view_type != 1
+            || key.layout_kind != 0
+            || key.is_uncached_ro
+            || aniso_eff
+            || !is_rgba8_like
+        {
+            return vrooom_sample_wave_fallback;
+        }
+    }
 
     // Fast block-cached compressed 2D wave sampler for ASTC LDR and ETC2 8-bit formats.
     if !aniso_eff && !key.is_explicit_lod && key.dim_kind == 0 && key.view_type == 1 {
@@ -665,7 +687,9 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
 
     #[cfg(target_arch = "x86_64")]
     if crate::texture::has_avx2_fma() {
-        let addr_mode = if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
+        let addr_mode = if has_border {
+            3u8
+        } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
             && key.address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
         {
             0u8
@@ -736,7 +760,9 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
 
     #[cfg(target_arch = "aarch64")]
     {
-        let addr_mode = if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
+        let addr_mode = if has_border {
+            3u8
+        } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
             && key.address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
         {
             0u8

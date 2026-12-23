@@ -49,8 +49,8 @@ use vrooom_rast::{
 };
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_st_xy, morton_tile_idx, BinTriRef, CachePadded,
-    SuperTileScheduler, SuperTileSize, BIN_BLOCK_TRIS, CP_WORKER_ID, MAX_SUPER_TILES, MAX_TILES,
-    NONE_IDX, ST_L1_WORDS, TILE_GRID_DIM,
+    MagazineIndexPool, SuperTileScheduler, SuperTileSize, BIN_BLOCK_TRIS, CP_WORKER_ID,
+    MAX_SUPER_TILES, MAX_TILES, NONE_IDX, ST_L1_WORDS, TILE_GRID_DIM,
 };
 use vrooom_vk::formats::format_info;
 use vrooom_vk::{sys, GenHandle};
@@ -58,8 +58,9 @@ use vrooom_vk::{sys, GenHandle};
 use crate::depth_stencil::{
     apply_stencil_op, cached_depth_tile_layout, clear_depth_stencil_attachment, depth_stencil_bpp,
     ds_wave_attachment_msaa4_generic, ds_wave_tile_1x, ds_wave_tile_msaa4, ds_wave_tile_msaa4_s8,
-    early_z_tile_1x, early_z_tile_msaa4, format_has_depth, is_cached_depth_32_format,
-    mask_stencil_write, resolve_depth_stencil_attachment_msaa4, stencil_compare,
+    early_z_tile_1x, early_z_tile_msaa4, format_has_depth, format_has_stencil,
+    is_cached_depth_32_format, mask_stencil_write, quantize_d16, quantize_d24,
+    resolve_depth_stencil_attachment_msaa4, stencil_compare,
     stencil_face_allows_early_z_reject, AttachmentTrackKey, DsWaveFn, EarlyZWaveFn, HiZResult,
     HiZTable, StencilFaceState,
 };
@@ -82,6 +83,10 @@ pub const MAX_FRAMEBUFFERS: usize = 1024;
 
 pub const BIN_BLOCK_POOL_CAP: usize = 65536;
 pub const TRI_POOL_CAP: usize = 65536;
+pub const IN_BAND_CLEAR_POOL_CAP: usize = 2048;
+/// Sentinel `BinTriRef::tri_idx` encoding an in-band per-supertile `vkCmdClearAttachments`
+/// command (ordered strictly in FIFO submission order without a global worker drain barrier).
+pub const IN_BAND_CLEAR_TRI_IDX: u32 = u32::MAX - 1;
 pub const GRAPHICS_STATE_RING_CAP: usize = 1024;
 pub const MAX_GEOM_SHARDS: usize = 64;
 pub const GEOM_MACRO_CHUNK_TRIS: u32 = 8_192;
@@ -5058,10 +5063,92 @@ impl ParallelTransferBatch {
 // GraphicsArena: Lock-Free 64×64 Super-Tile Scheduler + Separate TriangleSetupPool
 // ============================================================================
 
+#[repr(C, align(64))]
+pub struct InBandClearCmd {
+    pub rect: PixelRect,
+    pub att: ActiveAttachment,
+    pub aspect_mask: u32,
+    pub color_slot: u8,
+    pub clear_stencil: u8,
+    pub clear_depth: f32,
+    pub clear_color: [f32; 4],
+    pub refcount: AtomicU32,
+}
+
+impl Default for InBandClearCmd {
+    fn default() -> Self {
+        Self {
+            rect: PixelRect::default(),
+            att: ActiveAttachment::default(),
+            aspect_mask: 0,
+            color_slot: 0,
+            clear_stencil: 0,
+            clear_depth: 1.0,
+            clear_color: [0.0; 4],
+            refcount: AtomicU32::new(0),
+        }
+    }
+}
+
+pub struct InBandClearPool {
+    slots: Box<[UnsafeCell<InBandClearCmd>; IN_BAND_CLEAR_POOL_CAP]>,
+    indices: MagazineIndexPool<IN_BAND_CLEAR_POOL_CAP>,
+}
+
+unsafe impl Send for InBandClearPool {}
+unsafe impl Sync for InBandClearPool {}
+
+impl InBandClearPool {
+    pub fn new_boxed() -> Self {
+        let mut v: Vec<UnsafeCell<InBandClearCmd>> = Vec::with_capacity(IN_BAND_CLEAR_POOL_CAP);
+        for _ in 0..IN_BAND_CLEAR_POOL_CAP {
+            v.push(UnsafeCell::new(InBandClearCmd::default()));
+        }
+        let raw = Box::into_raw(v.into_boxed_slice())
+            as *mut [UnsafeCell<InBandClearCmd>; IN_BAND_CLEAR_POOL_CAP];
+        Self {
+            slots: unsafe { Box::from_raw(raw) },
+            indices: MagazineIndexPool::new_boxed(),
+        }
+    }
+
+    #[inline]
+    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+        self.indices.alloc_local(worker_id)
+    }
+
+    #[inline]
+    pub unsafe fn get_mut(&self, idx: u32) -> &mut InBandClearCmd {
+        &mut *self.slots[idx as usize].get()
+    }
+
+    #[inline]
+    pub unsafe fn get(&self, idx: u32) -> &InBandClearCmd {
+        &*self.slots[idx as usize].get()
+    }
+
+    #[inline]
+    pub fn release_ref_local(&self, worker_id: usize, idx: u32) {
+        let prev = unsafe { (*self.slots[idx as usize].get()).refcount.fetch_sub(1, Ordering::AcqRel) };
+        if prev == 1 {
+            self.indices.free_local(worker_id, idx);
+            if self.indices.approx_free() < (IN_BAND_CLEAR_POOL_CAP / 2) {
+                self.indices.flush_local(worker_id);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn flush_local(&self, worker_id: usize) {
+        self.indices.flush_local(worker_id);
+    }
+}
+
 pub struct GraphicsArena {
     pub st_size: SuperTileSize,
     pub st_sched: SuperTileScheduler<BIN_BLOCK_POOL_CAP>,
     pub tri_pool: TriangleSetupPool<TRI_POOL_CAP>,
+    pub clear_pool: InBandClearPool,
     pub hiz: HiZTable,
     pub fast_clear: FastClearTable,
     pub color_packed: MsaaPackedTable,
@@ -5102,6 +5189,7 @@ impl GraphicsArena {
             st_size,
             st_sched: SuperTileScheduler::new_boxed(8),
             tri_pool: TriangleSetupPool::new_boxed(),
+            clear_pool: InBandClearPool::new_boxed(),
             hiz: HiZTable::new_boxed_with_size(st_size),
             fast_clear: FastClearTable::new_boxed_with_size(st_size),
             color_packed: MsaaPackedTable::new_boxed(),
@@ -7396,6 +7484,12 @@ impl GraphicsArena {
             .fetch_add(count, Ordering::AcqRel);
     }
 
+    /// Cheap relaxed load of currently in-flight super-tile `BinBlock` count.
+    #[inline]
+    pub fn in_flight_work_relaxed(&self) -> u64 {
+        self.in_flight_tile_waves.load(Ordering::Relaxed)
+    }
+
     /// Flush per-worker 64-entry local alloc/free magazines back to central pools ONLY when
     /// a pool drops below 50% free so steady-state workers keep L1-hot zero-atomic magazines.
     #[inline]
@@ -7406,6 +7500,7 @@ impl GraphicsArena {
         if self.tri_pool.free_count() < (TRI_POOL_CAP / 2) {
             self.tri_pool.flush_local(worker_id);
         }
+        self.clear_pool.flush_local(worker_id);
     }
 
     /// True when fragment bin-block or triangle pools are >= 75% occupied (backpressure trigger).
@@ -7506,6 +7601,22 @@ impl GraphicsArena {
                     &blk.entries[..len]
                 };
                 for entry in entries {
+                    if entry.tri_idx == IN_BAND_CLEAR_TRI_IDX {
+                        self.exec_in_band_clear_in_supertile(
+                            cache,
+                            worker_id,
+                            st_idx,
+                            stx,
+                            sty,
+                            st_px_x,
+                            st_px_y,
+                            st_tx0,
+                            st_ty0,
+                            entry.state_slot,
+                        );
+                        self.clear_pool.release_ref_local(worker_id, entry.state_slot);
+                        continue;
+                    }
                     let state = unsafe { &*self.states[entry.state_slot as usize].get() };
                     let tri = unsafe { self.tri_pool.get(entry.tri_idx) };
 
@@ -7717,6 +7828,374 @@ impl GraphicsArena {
             }
         }
         true
+    }
+
+    /// Execute an in-band `vkCmdClearAttachments` inside a single owned super-tile in strict
+    /// FIFO submission order, updating `SuperTileCache` + `HiZ` in-place with zero global
+    /// barrier drain and zero DRAM round-trips.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_in_band_clear_in_supertile(
+        &self,
+        cache: &mut SuperTileCache,
+        worker_id: usize,
+        st_idx: usize,
+        stx: u32,
+        sty: u32,
+        st_px_x: i32,
+        st_px_y: i32,
+        st_tx0: i32,
+        st_ty0: i32,
+        clear_slot: u32,
+    ) {
+        let cmd = unsafe { self.clear_pool.get(clear_slot) };
+        let st_px = self.st_size.px();
+        let tps = self.st_size.tiles_per_side() as i32;
+        let st_rect = cmd.rect.intersect(PixelRect {
+            min_x: st_px_x,
+            min_y: st_px_y,
+            max_x: st_px_x + st_px,
+            max_y: st_px_y + st_px,
+        });
+        if st_rect.is_empty() || cmd.att.ptr.is_null() {
+            return;
+        }
+        let att = cmd.att;
+        let sub_x0 = ((st_rect.min_x - st_px_x) >> 3).clamp(0, tps);
+        let sub_y0 = ((st_rect.min_y - st_px_y) >> 3).clamp(0, tps);
+        let sub_x1 = ((st_rect.max_x - st_px_x + 7) >> 3).clamp(0, tps);
+        let sub_y1 = ((st_rect.max_y - st_px_y + 7) >> 3).clamp(0, tps);
+
+        if (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0 {
+            let slot_idx = cmd.color_slot as usize;
+            let bound = if slot_idx < MAX_CACHED_COLOR_SLOTS {
+                if let Some((q_units, tile_bpp)) = cached_color_tile_layout(att.format, att.samples)
+                {
+                    let fc_opt = if slot_idx == 0 && is_cached_color_32_format(att.format) {
+                        Some(&self.fast_clear.color)
+                    } else {
+                        None
+                    };
+                    let use_shared = false;
+                    let q_start = (slot_idx as u8).min(3);
+                    unsafe {
+                        cache.bind_color_slot(
+                            slot_idx,
+                            q_start,
+                            q_units,
+                            tile_bpp,
+                            use_shared,
+                            worker_id,
+                            st_idx,
+                            stx,
+                            sty,
+                            st_px_x,
+                            st_px_y,
+                            att,
+                            fc_opt,
+                            true,
+                            core::ptr::null(),
+                        )
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !bound {
+                cache.flush_color_matching_ptr(att.ptr);
+                if slot_idx == 0 {
+                    unsafe {
+                        self.fast_clear
+                            .color
+                            .resolve_supertile(st_idx, st_px_x, st_px_y, &att);
+                    }
+                }
+                clear_color_attachment_fast(&att, st_rect, cmd.clear_color);
+                return;
+            }
+
+            let tile_bpp = cache.color_slots[slot_idx].tile_bpp as usize;
+            let mut px_tmpl = [0u8; 16];
+            write_color_pixel_fast(px_tmpl.as_mut_ptr(), att.format, cmd.clear_color);
+            for sy in sub_y0..sub_y1 {
+                let tile_px_y = st_px_y + sy * 8;
+                let y_full = st_rect.min_y <= tile_px_y && st_rect.max_y >= tile_px_y + 8;
+                for sx in sub_x0..sub_x1 {
+                    let tile_px_x = st_px_x + sx * 8;
+                    let full_tile =
+                        y_full && st_rect.min_x <= tile_px_x && st_rect.max_x >= tile_px_x + 8;
+                    let sub_idx = (sy * tps + sx) as usize;
+                    let interior = is_tile_interior(tile_px_x, tile_px_y, att.width, att.height);
+                    unsafe {
+                        let tile_ptr = cache.get_color_tile_ptr_mut(
+                            slot_idx, sub_idx, tile_px_x, tile_px_y, interior, full_tile,
+                        );
+                        if full_tile {
+                            match tile_bpp {
+                                1 => core::ptr::write_bytes(tile_ptr, px_tmpl[0], 64),
+                                2 => {
+                                    let w = u16::from_ne_bytes([px_tmpl[0], px_tmpl[1]]);
+                                    core::slice::from_raw_parts_mut(tile_ptr as *mut u16, 64)
+                                        .fill(w);
+                                }
+                                4 => {
+                                    let w = u32::from_ne_bytes([
+                                        px_tmpl[0], px_tmpl[1], px_tmpl[2], px_tmpl[3],
+                                    ]);
+                                    (*(tile_ptr as *mut TileU32)).fill(w);
+                                }
+                                8 => {
+                                    let w = u64::from_ne_bytes(px_tmpl[0..8].try_into().unwrap());
+                                    core::slice::from_raw_parts_mut(tile_ptr as *mut u64, 64)
+                                        .fill(w);
+                                }
+                                16 => {
+                                    let w = u128::from_ne_bytes(px_tmpl);
+                                    core::slice::from_raw_parts_mut(tile_ptr as *mut u128, 64)
+                                        .fill(w);
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            for lane in 0..64usize {
+                                let (qx, qy) = Z_ORDER_QUAD_OFFSETS[lane >> 2];
+                                let px = tile_px_x + (qx as i32) + ((lane & 1) as i32);
+                                let py = tile_px_y + (qy as i32) + (((lane >> 1) & 1) as i32);
+                                if px >= st_rect.min_x
+                                    && px < st_rect.max_x
+                                    && py >= st_rect.min_y
+                                    && py < st_rect.max_y
+                                {
+                                    core::ptr::copy_nonoverlapping(
+                                        px_tmpl.as_ptr(),
+                                        tile_ptr.add(lane * tile_bpp),
+                                        tile_bpp,
+                                    );
+                                }
+                            }
+                        }
+                        cache.mark_color_slot_dirty(slot_idx, sub_idx);
+                    }
+                }
+            }
+            return;
+        }
+
+        let do_d = (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+            && format_has_depth(att.format);
+        let do_s = (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0
+            && format_has_stencil(att.format);
+        if !do_d && !do_s {
+            return;
+        }
+        let d_clamped = cmd.clear_depth.clamp(0.0, 1.0);
+        let s8 = cmd.clear_stencil;
+
+        let bound = if let Some((dq_units, dbpp)) = cached_depth_tile_layout(att.format, att.samples)
+        {
+            let fc_opt = if is_cached_depth_32_format(att.format)
+                || att.format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT
+                || att.format == sys::VK_FORMAT_S8_UINT
+            {
+                Some(&self.fast_clear.depth)
+            } else {
+                None
+            };
+            unsafe {
+                cache.bind_depth(
+                    dq_units,
+                    dbpp,
+                    worker_id,
+                    st_idx,
+                    stx,
+                    sty,
+                    st_px_x,
+                    st_px_y,
+                    att,
+                    fc_opt,
+                    false,
+                    core::ptr::null(),
+                )
+            }
+        } else {
+            false
+        };
+
+        if !bound {
+            cache.unbind_depth_if_loaded();
+            unsafe {
+                self.fast_clear
+                    .depth
+                    .resolve_supertile(st_idx, st_px_x, st_px_y, &att);
+            }
+            clear_depth_stencil_attachment(&att, st_rect, do_d, d_clamped, do_s, s8 as u32);
+            if do_d {
+                let full_st = st_rect.min_x <= st_px_x
+                    && st_rect.min_y <= st_px_y
+                    && st_rect.max_x >= st_px_x + st_px
+                    && st_rect.max_y >= st_px_y + st_px;
+                for sy in sub_y0..sub_y1 {
+                    let tile_px_y = st_px_y + sy * 8;
+                    let y_full = st_rect.min_y <= tile_px_y && st_rect.max_y >= tile_px_y + 8;
+                    for sx in sub_x0..sub_x1 {
+                        let tile_px_x = st_px_x + sx * 8;
+                        let full_tile = y_full
+                            && st_rect.min_x <= tile_px_x
+                            && st_rect.max_x >= tile_px_x + 8;
+                        let tile_idx = morton_tile_idx((st_tx0 + sx) as u32, (st_ty0 + sy) as u32);
+                        unsafe {
+                            self.hiz.update_tile(tile_idx, d_clamped, d_clamped, full_tile);
+                        }
+                    }
+                }
+                unsafe {
+                    self.hiz.update_supertile(st_idx, d_clamped, d_clamped, full_st);
+                }
+            }
+            return;
+        }
+
+        let full_aspects =
+            (!format_has_depth(att.format) || do_d) && (!format_has_stencil(att.format) || do_s);
+        let full_st = st_rect.min_x <= st_px_x
+            && st_rect.min_y <= st_px_y
+            && st_rect.max_x >= st_px_x + st_px
+            && st_rect.max_y >= st_px_y + st_px;
+        let d32_bits = d_clamped.to_bits();
+        let d24_bits = quantize_d24(d_clamped);
+        let d16_bits = quantize_d16(d_clamped);
+
+        for sy in sub_y0..sub_y1 {
+            let tile_px_y = st_px_y + sy * 8;
+            let y_full = st_rect.min_y <= tile_px_y && st_rect.max_y >= tile_px_y + 8;
+            for sx in sub_x0..sub_x1 {
+                let tile_px_x = st_px_x + sx * 8;
+                let full_tile =
+                    y_full && st_rect.min_x <= tile_px_x && st_rect.max_x >= tile_px_x + 8;
+                let sub_idx = (sy * tps + sx) as usize;
+                let interior = is_tile_interior(tile_px_x, tile_px_y, att.width, att.height);
+                unsafe {
+                    let tile_ptr = cache.get_depth_tile_ptr_mut(
+                        sub_idx,
+                        tile_px_x,
+                        tile_px_y,
+                        interior,
+                        full_tile && full_aspects,
+                    );
+                    if full_tile {
+                        match att.format {
+                            sys::VK_FORMAT_D32_SFLOAT => {
+                                (*(tile_ptr as *mut TileU32)).fill(d32_bits);
+                            }
+                            sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
+                                (*(tile_ptr as *mut TileU32)).fill(d24_bits);
+                            }
+                            sys::VK_FORMAT_D24_UNORM_S8_UINT => {
+                                let t = &mut *(tile_ptr as *mut TileU32);
+                                if do_d && do_s {
+                                    t.fill(d24_bits | ((s8 as u32) << 24));
+                                } else if do_d {
+                                    for w in &mut t.0 {
+                                        *w = (*w & 0xFF00_0000) | d24_bits;
+                                    }
+                                } else {
+                                    let sb = (s8 as u32) << 24;
+                                    for w in &mut t.0 {
+                                        *w = (*w & 0x00FF_FFFF) | sb;
+                                    }
+                                }
+                            }
+                            sys::VK_FORMAT_D16_UNORM => {
+                                core::slice::from_raw_parts_mut(tile_ptr as *mut u16, 64)
+                                    .fill(d16_bits);
+                            }
+                            sys::VK_FORMAT_S8_UINT => {
+                                core::ptr::write_bytes(tile_ptr, s8, 64);
+                            }
+                            sys::VK_FORMAT_D32_SFLOAT_S8_UINT => {
+                                let s = core::slice::from_raw_parts_mut(tile_ptr as *mut u64, 64);
+                                if do_d && do_s {
+                                    s.fill((d32_bits as u64) | ((s8 as u64) << 32));
+                                } else if do_d {
+                                    for w in s {
+                                        *w = (*w & 0xFFFF_FFFF_0000_0000) | (d32_bits as u64);
+                                    }
+                                } else {
+                                    let sb = (s8 as u64) << 32;
+                                    for w in s {
+                                        *w = (*w & 0x0000_0000_FFFF_FFFF) | sb;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        for lane in 0..64usize {
+                            let (qx, qy) = Z_ORDER_QUAD_OFFSETS[lane >> 2];
+                            let px = tile_px_x + (qx as i32) + ((lane & 1) as i32);
+                            let py = tile_px_y + (qy as i32) + (((lane >> 1) & 1) as i32);
+                            if px < st_rect.min_x
+                                || px >= st_rect.max_x
+                                || py < st_rect.min_y
+                                || py >= st_rect.max_y
+                            {
+                                continue;
+                            }
+                            match att.format {
+                                sys::VK_FORMAT_D32_SFLOAT => {
+                                    (*(tile_ptr as *mut TileU32)).0[lane] = d32_bits;
+                                }
+                                sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
+                                    (*(tile_ptr as *mut TileU32)).0[lane] = d24_bits;
+                                }
+                                sys::VK_FORMAT_D24_UNORM_S8_UINT => {
+                                    let w = &mut (*(tile_ptr as *mut TileU32)).0[lane];
+                                    if do_d && do_s {
+                                        *w = d24_bits | ((s8 as u32) << 24);
+                                    } else if do_d {
+                                        *w = (*w & 0xFF00_0000) | d24_bits;
+                                    } else {
+                                        *w = (*w & 0x00FF_FFFF) | ((s8 as u32) << 24);
+                                    }
+                                }
+                                sys::VK_FORMAT_D16_UNORM => {
+                                    *(tile_ptr as *mut u16).add(lane) = d16_bits;
+                                }
+                                sys::VK_FORMAT_S8_UINT => {
+                                    *tile_ptr.add(lane) = s8;
+                                }
+                                sys::VK_FORMAT_D32_SFLOAT_S8_UINT => {
+                                    let w = &mut *(tile_ptr as *mut u64).add(lane);
+                                    if do_d && do_s {
+                                        *w = (d32_bits as u64) | ((s8 as u64) << 32);
+                                    } else if do_d {
+                                        *w = (*w & 0xFFFF_FFFF_0000_0000) | (d32_bits as u64);
+                                    } else {
+                                        *w = (*w & 0x0000_0000_FFFF_FFFF) | ((s8 as u64) << 32);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    cache.depth_slot.dirty |= 1u64 << sub_idx;
+                    if do_s {
+                        self.stencil_dirty.mark_dirty(st_idx, sub_idx);
+                    }
+                    if do_d {
+                        let tile_idx = morton_tile_idx((st_tx0 + sx) as u32, (st_ty0 + sy) as u32);
+                        self.hiz.update_tile(tile_idx, d_clamped, d_clamped, full_tile);
+                    }
+                }
+            }
+        }
+        if do_d {
+            unsafe {
+                self.hiz.update_supertile(st_idx, d_clamped, d_clamped, full_st);
+            }
+        }
     }
 
     /// Monomorphized per-triangle super-tile rasterization & shading loop.

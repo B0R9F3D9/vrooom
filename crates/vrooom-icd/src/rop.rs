@@ -3239,6 +3239,8 @@ const MODE_GENERIC_BLEND: u8 = 5;
 const MODE_LOGIC_OP: u8 = 6;
 const MODE_ALPHA_OVER_SAME: u8 = 7;
 const MODE_ALPHA_OVER_RGB: u8 = 8;
+const MODE_MODULATE: u8 = 9;
+const MODE_MODULATE_2X: u8 = 10;
 
 /// Fast pre-fetch check: returns `true` when every surviving lane in `soa` produces an exact
 /// identity no-op color blend (`src_alpha == 0` under `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`, or
@@ -3845,6 +3847,28 @@ pub(crate) fn classify_rop_mode(
         {
             return MODE_ADDITIVE;
         }
+        let col_mod = (blend.src_color == sys::VK_BLEND_FACTOR_DST_COLOR
+            && blend.dst_color == sys::VK_BLEND_FACTOR_ZERO)
+            || (blend.src_color == sys::VK_BLEND_FACTOR_ZERO
+                && blend.dst_color == sys::VK_BLEND_FACTOR_SRC_COLOR);
+        let alpha_mod = ((blend.src_alpha == sys::VK_BLEND_FACTOR_DST_COLOR
+            || blend.src_alpha == sys::VK_BLEND_FACTOR_DST_ALPHA)
+            && blend.dst_alpha == sys::VK_BLEND_FACTOR_ZERO)
+            || (blend.src_alpha == sys::VK_BLEND_FACTOR_ZERO
+                && (blend.dst_alpha == sys::VK_BLEND_FACTOR_SRC_COLOR
+                    || blend.dst_alpha == sys::VK_BLEND_FACTOR_SRC_ALPHA));
+        if col_mod && alpha_mod {
+            return MODE_MODULATE;
+        }
+        if blend.src_color == sys::VK_BLEND_FACTOR_DST_COLOR
+            && blend.dst_color == sys::VK_BLEND_FACTOR_SRC_COLOR
+            && (blend.src_alpha == sys::VK_BLEND_FACTOR_DST_COLOR
+                || blend.src_alpha == sys::VK_BLEND_FACTOR_DST_ALPHA)
+            && (blend.dst_alpha == sys::VK_BLEND_FACTOR_SRC_COLOR
+                || blend.dst_alpha == sys::VK_BLEND_FACTOR_SRC_ALPHA)
+        {
+            return MODE_MODULATE_2X;
+        }
     }
     if blend.write_mask == 0x7
         && blend.color_op == sys::VK_BLEND_OP_ADD
@@ -4065,6 +4089,37 @@ fn blend_additive_u32_fx8<const IS_BGRA: bool>(src: [f32; 4], dst_px: u32) -> u3
         sb.saturating_add(db) as u32,
         sa.saturating_add(da) as u32,
     )
+}
+
+#[inline(always)]
+fn blend_modulate_u32_fx16<const IS_BGRA: bool, const DOUBLE: bool>(
+    src: [f32; 4],
+    dst_px: u32,
+) -> u32 {
+    let sr = (src[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    let sg = (src[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    let sb = (src[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    let sa = (src[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    let c0 = (dst_px & 0xFF) << 8;
+    let dg = dst_px & 0xFF00;
+    let c2 = (dst_px >> 8) & 0xFF00;
+    let da = (dst_px >> 16) & 0xFF00;
+    let (dr, db) = if IS_BGRA { (c2, c0) } else { (c0, c2) };
+    let mut pr = (dr * sr) >> 16;
+    let mut pg = (dg * sg) >> 16;
+    let mut pb = (db * sb) >> 16;
+    let mut pa = (da * sa) >> 16;
+    if DOUBLE {
+        pr = (pr << 1).min(65535);
+        pg = (pg << 1).min(65535);
+        pb = (pb << 1).min(65535);
+        pa = (pa << 1).min(65535);
+    }
+    let or = ((pr + 128) >> 8).min(255);
+    let og = ((pg + 128) >> 8).min(255);
+    let ob = ((pb + 128) >> 8).min(255);
+    let oa = ((pa + 128) >> 8).min(255);
+    pack_unorm8_rgba_u32::<IS_BGRA>(or, og, ob, oa)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -4360,6 +4415,94 @@ unsafe fn rt_tile_additive_avx2<const IS_BGRA: bool>(tile: &mut TileU32, soa: &[
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rt_tile_modulate_fx16_avx2<const IS_BGRA: bool, const DOUBLE: bool>(
+    tile: &mut TileU32,
+    soa: &[f32; 256],
+) {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let c65535 = _mm256_set1_ps(65535.0);
+    let half = _mm256_set1_ps(0.5);
+    let mask_ff = _mm256_set1_epi32(0xFF);
+    let mask_ff00 = _mm256_set1_epi32(0xFF00);
+    let c_128 = _mm256_set1_epi16(128);
+    let sp = soa.as_ptr();
+    let dp = tile.0.as_mut_ptr();
+    let mut lane = 0usize;
+    while lane < 64 {
+        let r0 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(lane)), zero), one);
+        let r1 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(lane + 8)), zero), one);
+        let g0 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(64 + lane)), zero), one);
+        let g1 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(72 + lane)), zero), one);
+        let b0 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(128 + lane)), zero), one);
+        let b1 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(136 + lane)), zero), one);
+        let a0 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(192 + lane)), zero), one);
+        let a1 = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(sp.add(200 + lane)), zero), one);
+
+        let sr = _mm256_packus_epi32(
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(r0, c65535, half)),
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(r1, c65535, half)),
+        );
+        let sg = _mm256_packus_epi32(
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(g0, c65535, half)),
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(g1, c65535, half)),
+        );
+        let sb = _mm256_packus_epi32(
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(b0, c65535, half)),
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(b1, c65535, half)),
+        );
+        let sa = _mm256_packus_epi32(
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(a0, c65535, half)),
+            _mm256_cvttps_epi32(_mm256_fmadd_ps(a1, c65535, half)),
+        );
+
+        let d0 = _mm256_load_si256(dp.add(lane) as *const __m256i);
+        let d1 = _mm256_load_si256(dp.add(lane + 8) as *const __m256i);
+        let dc0 = _mm256_packus_epi32(
+            _mm256_slli_epi32(_mm256_and_si256(d0, mask_ff), 8),
+            _mm256_slli_epi32(_mm256_and_si256(d1, mask_ff), 8),
+        );
+        let dg = _mm256_packus_epi32(
+            _mm256_and_si256(d0, mask_ff00),
+            _mm256_and_si256(d1, mask_ff00),
+        );
+        let dc2 = _mm256_packus_epi32(
+            _mm256_and_si256(_mm256_srli_epi32(d0, 8), mask_ff00),
+            _mm256_and_si256(_mm256_srli_epi32(d1, 8), mask_ff00),
+        );
+        let da = _mm256_packus_epi32(
+            _mm256_and_si256(_mm256_srli_epi32(d0, 16), mask_ff00),
+            _mm256_and_si256(_mm256_srli_epi32(d1, 16), mask_ff00),
+        );
+        let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
+
+        let mut pr = _mm256_mulhi_epu16(dr, sr);
+        let mut pg = _mm256_mulhi_epu16(dg, sg);
+        let mut pb = _mm256_mulhi_epu16(db, sb);
+        let mut pa = _mm256_mulhi_epu16(da, sa);
+        if DOUBLE {
+            pr = _mm256_adds_epu16(pr, pr);
+            pg = _mm256_adds_epu16(pg, pg);
+            pb = _mm256_adds_epu16(pb, pb);
+            pa = _mm256_adds_epu16(pa, pa);
+        }
+        let or = _mm256_srli_epi16(_mm256_adds_epu16(pr, c_128), 8);
+        let og = _mm256_srli_epi16(_mm256_adds_epu16(pg, c_128), 8);
+        let ob = _mm256_srli_epi16(_mm256_adds_epu16(pb, c_128), 8);
+        let oa = _mm256_srli_epi16(_mm256_adds_epu16(pa, c_128), 8);
+
+        let (oc0, oc2) = if IS_BGRA { (ob, or) } else { (or, ob) };
+        let c0g = _mm256_or_si256(oc0, _mm256_slli_epi16(og, 8));
+        let c2a = _mm256_or_si256(oc2, _mm256_slli_epi16(oa, 8));
+        _mm256_store_si256(dp.add(lane) as *mut __m256i, _mm256_unpacklo_epi16(c0g, c2a));
+        _mm256_store_si256(dp.add(lane + 8) as *mut __m256i, _mm256_unpackhi_epi16(c0g, c2a));
+        lane += 16;
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn mulhi_u16_neon(
@@ -4607,6 +4750,75 @@ unsafe fn rt_tile_additive_neon<const IS_BGRA: bool>(tile: &mut TileU32, soa: &[
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn rt_tile_modulate_fx16_neon<const IS_BGRA: bool, const DOUBLE: bool>(
+    tile: &mut TileU32,
+    soa: &[f32; 256],
+) {
+    use core::arch::aarch64::*;
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let c65535 = vdupq_n_f32(65535.0);
+    let half = vdupq_n_f32(0.5);
+    let c_128 = vdupq_n_u16(128);
+    let sp = soa.as_ptr();
+    let dp = tile.0.as_mut_ptr();
+    let mut lane = 0usize;
+    while lane < 64 {
+        let r0 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(lane)), zero), one);
+        let r1 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(lane + 4)), zero), one);
+        let g0 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(64 + lane)), zero), one);
+        let g1 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(68 + lane)), zero), one);
+        let b0 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(128 + lane)), zero), one);
+        let b1 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(132 + lane)), zero), one);
+        let a0 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(192 + lane)), zero), one);
+        let a1 = vminnmq_f32(vmaxnmq_f32(vld1q_f32(sp.add(196 + lane)), zero), one);
+
+        let sr = vcombine_u16(
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, r0, c65535))),
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, r1, c65535))),
+        );
+        let sg = vcombine_u16(
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, g0, c65535))),
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, g1, c65535))),
+        );
+        let sb = vcombine_u16(
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, b0, c65535))),
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, b1, c65535))),
+        );
+        let sa = vcombine_u16(
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, a0, c65535))),
+            vqmovn_u32(vcvtq_u32_f32(vfmaq_f32(half, a1, c65535))),
+        );
+
+        let px = vld4_u8(dp.add(lane) as *const u8);
+        let dc0 = vshll_n_u8::<8>(px.0);
+        let dg = vshll_n_u8::<8>(px.1);
+        let dc2 = vshll_n_u8::<8>(px.2);
+        let da = vshll_n_u8::<8>(px.3);
+        let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
+
+        let mut pr = mulhi_u16_neon(dr, sr);
+        let mut pg = mulhi_u16_neon(dg, sg);
+        let mut pb = mulhi_u16_neon(db, sb);
+        let mut pa = mulhi_u16_neon(da, sa);
+        if DOUBLE {
+            pr = vqaddq_u16(pr, pr);
+            pg = vqaddq_u16(pg, pg);
+            pb = vqaddq_u16(pb, pb);
+            pa = vqaddq_u16(pa, pa);
+        }
+        let or_ = vshrn_n_u16::<8>(vqaddq_u16(pr, c_128));
+        let og = vshrn_n_u16::<8>(vqaddq_u16(pg, c_128));
+        let ob = vshrn_n_u16::<8>(vqaddq_u16(pb, c_128));
+        let oa = vshrn_n_u16::<8>(vqaddq_u16(pa, c_128));
+
+        let (oc0, oc2) = if IS_BGRA { (ob, or_) } else { (or_, ob) };
+        vst4_u8(dp.add(lane) as *mut u8, uint8x8x4_t(oc0, og, oc2, oa));
+        lane += 8;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
@@ -4648,6 +4860,14 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
                 rt_tile_additive_avx2::<IS_BGRA>(tile, soa);
                 return;
             }
+            MODE_MODULATE => {
+                rt_tile_modulate_fx16_avx2::<IS_BGRA, false>(tile, soa);
+                return;
+            }
+            MODE_MODULATE_2X => {
+                rt_tile_modulate_fx16_avx2::<IS_BGRA, true>(tile, soa);
+                return;
+            }
             _ => {}
         }
     }
@@ -4673,6 +4893,14 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
             }
             MODE_ADDITIVE => {
                 rt_tile_additive_neon::<IS_BGRA>(tile, soa);
+                return;
+            }
+            MODE_MODULATE => {
+                rt_tile_modulate_fx16_neon::<IS_BGRA, false>(tile, soa);
+                return;
+            }
+            MODE_MODULATE_2X => {
+                rt_tile_modulate_fx16_neon::<IS_BGRA, true>(tile, soa);
                 return;
             }
             _ => {}
@@ -4726,6 +4954,12 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
             }
             MODE_ADDITIVE => {
                 *slot = blend_additive_u32_fx8::<IS_BGRA>(src, *slot);
+            }
+            MODE_MODULATE => {
+                *slot = blend_modulate_u32_fx16::<IS_BGRA, false>(src, *slot);
+            }
+            MODE_MODULATE_2X => {
+                *slot = blend_modulate_u32_fx16::<IS_BGRA, true>(src, *slot);
             }
             MODE_OPAQUE_MASKED => {
                 let mut px_mask = 0u32;
@@ -5752,6 +5986,8 @@ macro_rules! dispatch_rt_tile_fast_unorm8 {
             MODE_ALPHA_OVER_RGB => rt_tile_fast_unorm8::<$is_bgra, MODE_ALPHA_OVER_RGB>,
             MODE_PREMUL_OVER => rt_tile_fast_unorm8::<$is_bgra, MODE_PREMUL_OVER>,
             MODE_ADDITIVE => rt_tile_fast_unorm8::<$is_bgra, MODE_ADDITIVE>,
+            MODE_MODULATE => rt_tile_fast_unorm8::<$is_bgra, MODE_MODULATE>,
+            MODE_MODULATE_2X => rt_tile_fast_unorm8::<$is_bgra, MODE_MODULATE_2X>,
             MODE_LOGIC_OP => rt_tile_fast_unorm8::<$is_bgra, MODE_LOGIC_OP>,
             _ => rt_tile_fast_unorm8::<$is_bgra, MODE_GENERIC_BLEND>,
         }
@@ -6304,6 +6540,14 @@ unsafe fn apply_rop_word_32(
                 *dst_word = blend_additive_u32_fx8::<false>(src, *dst_word);
                 return;
             }
+            MODE_MODULATE => {
+                *dst_word = blend_modulate_u32_fx16::<false, false>(src, *dst_word);
+                return;
+            }
+            MODE_MODULATE_2X => {
+                *dst_word = blend_modulate_u32_fx16::<false, true>(src, *dst_word);
+                return;
+            }
             _ => {}
         },
         sys::VK_FORMAT_B8G8R8A8_UNORM => match mode {
@@ -6327,6 +6571,14 @@ unsafe fn apply_rop_word_32(
             }
             MODE_ADDITIVE => {
                 *dst_word = blend_additive_u32_fx8::<true>(src, *dst_word);
+                return;
+            }
+            MODE_MODULATE => {
+                *dst_word = blend_modulate_u32_fx16::<true, false>(src, *dst_word);
+                return;
+            }
+            MODE_MODULATE_2X => {
+                *dst_word = blend_modulate_u32_fx16::<true, true>(src, *dst_word);
                 return;
             }
             _ => {}

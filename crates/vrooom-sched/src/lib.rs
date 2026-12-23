@@ -1362,6 +1362,18 @@ impl DeviceScheduler {
         }
     }
 
+    /// Cheap relaxed check for whether any worker thread is currently parked in futex wait.
+    #[inline]
+    pub fn has_sleeping_workers_relaxed(&self) -> bool {
+        self.sleeping_workers.load(Ordering::Relaxed) > 0
+    }
+
+    /// Configured number of worker threads in this pool.
+    #[inline]
+    pub fn worker_count(&self) -> usize {
+        self.config.worker_threads
+    }
+
     /// Mark a job popped directly by a producer under backpressure as completed.
     pub fn finish_inline_job(&self) {
         self.completed_jobs.fetch_add(1, Ordering::Release);
