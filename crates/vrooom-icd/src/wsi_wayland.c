@@ -60,6 +60,7 @@ typedef struct {
     struct zwp_linux_dmabuf_v1 *dmabuf;
     struct wl_callback *frame_cb;
     int frame_pending;
+    int frame_timed_out;
 
     uint32_t width;
     uint32_t height;
@@ -117,6 +118,7 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t time_ms) {
         sc->frame_cb = NULL;
     }
     sc->frame_pending = 0;
+    sc->frame_timed_out = 0;
 }
 
 static const struct wl_callback_listener kFrameListener = {
@@ -585,24 +587,31 @@ int vrooom_wl_swapchain_present(VrooomWlSwapchain *sc, uint32_t index) {
 
     // In FIFO mode, wait for the previous wl_surface.frame callback before committing next frame.
     if (sc->use_vsync) {
-        uint64_t frame_deadline = mono_now_ns() + 100ULL * 1000000ULL;
         wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
-        while (sc->frame_pending) {
-            int r = wait_queue_event_until(sc, frame_deadline);
-            if (r <= 0) {
-                break;
+        if (sc->frame_pending && !sc->frame_timed_out) {
+            uint64_t frame_deadline = mono_now_ns() + 16ULL * 1000000ULL;
+            while (sc->frame_pending) {
+                int r = wait_queue_event_until(sc, frame_deadline);
+                if (r <= 0) {
+                    if (r == 0) {
+                        sc->frame_timed_out = 1;
+                    }
+                    break;
+                }
             }
         }
-        if (sc->frame_cb) {
-            wl_callback_destroy(sc->frame_cb);
-            sc->frame_cb = NULL;
-        }
-        sc->frame_pending = 1;
-        sc->frame_cb = wl_surface_frame(sc->surface_wrapper);
-        if (sc->frame_cb) {
-            wl_callback_add_listener(sc->frame_cb, &kFrameListener, sc);
-        } else {
-            sc->frame_pending = 0;
+        if (!sc->frame_pending) {
+            if (sc->frame_cb) {
+                wl_callback_destroy(sc->frame_cb);
+                sc->frame_cb = NULL;
+            }
+            sc->frame_pending = 1;
+            sc->frame_cb = wl_surface_frame(sc->surface_wrapper);
+            if (sc->frame_cb) {
+                wl_callback_add_listener(sc->frame_cb, &kFrameListener, sc);
+            } else {
+                sc->frame_pending = 0;
+            }
         }
     }
 

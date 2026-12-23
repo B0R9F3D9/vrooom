@@ -69,6 +69,8 @@ typedef struct {
     uint8_t depth;
     uint32_t width;
     uint32_t height;
+    uint32_t init_win_w;
+    uint32_t init_win_h;
     uint32_t bpp;
     uint32_t stride;
     uint32_t image_count;
@@ -162,9 +164,15 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
     xcb_get_geometry_cookie_t gc_cookie = xcb_get_geometry(conn, window);
     xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(conn, gc_cookie, NULL);
     uint8_t depth = 24;
+    uint32_t init_win_w = width;
+    uint32_t init_win_h = height;
     if (geom) {
         if (geom->depth > 0) {
             depth = geom->depth;
+        }
+        if (geom->width > 0 && geom->height > 0) {
+            init_win_w = geom->width;
+            init_win_h = geom->height;
         }
         free(geom);
     }
@@ -184,6 +192,8 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
     sc->depth = depth;
     sc->width = width;
     sc->height = height;
+    sc->init_win_w = init_win_w;
+    sc->init_win_h = init_win_h;
     sc->bpp = bpp;
     sc->stride = (uint32_t)stride64;
     sc->image_count = image_count;
@@ -380,11 +390,11 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
     }
     xcb_flush(sc->conn);
 
-    // Check if the window was resized (also synchronizes MIT-SHM completion with X server).
+    // Check if the window was resized after swapchain creation (also syncs MIT-SHM with X server).
     if (!sc->has_scaling) {
         uint32_t cur_w = 0, cur_h = 0;
         if (vrooom_xcb_get_window_size(sc->conn, sc->window, &cur_w, &cur_h)) {
-            if (cur_w != sc->width || cur_h != sc->height) {
+            if (cur_w != sc->init_win_w || cur_h != sc->init_win_h) {
                 return 2; // VK_ERROR_OUT_OF_DATE_KHR
             }
         }

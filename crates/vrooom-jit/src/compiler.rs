@@ -3467,6 +3467,33 @@ fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> FsStaticInf
         }
     }
 
+    // Output globals with SPIR-V `OpVariable` initializers belonging to this entry point's
+    // interface are implicitly written at invocation entry (e.g. `FragStencilRefEXT`, `FragDepth`).
+    // Vulkan §26.5 also requires `SampleId` / `SamplePosition` declared in the entry point's
+    // interface to enable per-sample shading even when unreferenced by live instructions.
+    let ep_iface: Option<&[u32]> = spv
+        .entry_points
+        .iter()
+        .find(|ep| ep.func_id == entry_func_id)
+        .map(|ep| ep.interface_vars.as_slice());
+    for gv in spv.global_vars.values() {
+        let in_iface = ep_iface.map_or(true, |iface| iface.is_empty() || iface.contains(&gv.id));
+        if !in_iface {
+            continue;
+        }
+        if gv.storage_class == StorageClass::Output && gv.initializer.is_some() {
+            referenced_ids.insert(gv.id);
+        } else if gv.storage_class == StorageClass::Input
+            && matches!(
+                gv.decorations.builtin,
+                Some(BuiltIn::SampleId | BuiltIn::SamplePosition)
+            )
+            && ep_iface.is_some_and(|iface| iface.contains(&gv.id))
+        {
+            referenced_ids.insert(gv.id);
+        }
+    }
+
     let mut slot_map: HashMap<usize, (bool, bool)> = HashMap::new();
     for gv in spv.global_vars.values() {
         if !referenced_ids.contains(&gv.id) {
@@ -4688,6 +4715,14 @@ fn compile_stage_internal(
         XfbLayout::default()
     };
     let func_id_spv = ep.func_id;
+    // Vulkan §26.5: static use of SampleId / SamplePosition / `sample`-qualified inputs
+    // implicitly enables per-sample shading even when only referenced in dead/const-folded branches.
+    let pre_opt_sr = if stage == CompileStage::Fragment {
+        let pre = analyze_fragment_shader(&spv, func_id_spv);
+        (pre.uses_sample_id, pre.uses_sample_pos, pre.uses_sample_interp)
+    } else {
+        (false, false, false)
+    };
     if !spv.has_control_barrier {
         let mut func_ids: Vec<u32> = spv.functions.keys().copied().collect();
         func_ids.sort_unstable();
@@ -4704,11 +4739,26 @@ fn compile_stage_internal(
         .functions
         .get(&func_id_spv)
         .ok_or_else(|| CompileError::MissingEntryPoint(entry_point_name.to_string()))?;
-    let fs_static = if stage == CompileStage::Fragment {
+    let mut fs_static = if stage == CompileStage::Fragment {
         analyze_fragment_shader(&spv, func_id_spv)
     } else {
         FsStaticInfo::default()
     };
+    if stage == CompileStage::Fragment && (pre_opt_sr.0 || pre_opt_sr.1 || pre_opt_sr.2) {
+        if pre_opt_sr.0 && !fs_static.uses_sample_id {
+            fs_static.uses_sample_id = true;
+            fs_static.sample_id_only_for_subpass_load = false;
+        }
+        if pre_opt_sr.1 {
+            fs_static.uses_sample_pos = true;
+            fs_static.sample_id_only_for_subpass_load = false;
+        }
+        if pre_opt_sr.2 {
+            fs_static.uses_sample_interp = true;
+            fs_static.sample_id_only_for_subpass_load = false;
+        }
+        fs_static.can_compile_fast_variant = false;
+    }
     let has_mem_writes = if stage == CompileStage::Geometry {
         analyze_fragment_shader(&spv, func_id_spv).has_mem_writes
     } else {
@@ -6894,6 +6944,51 @@ impl<'a> WaveLowerer<'a> {
             .bitcast(types::F32X4, MemFlagsData::new(), final_bits)
     }
 
+    /// SPIR-V `OpQuantizeToF16`: quantize FP32 lanes to FP16 precision and range,
+    /// flushing values below the smallest normal FP16 (`2^-14`) to signed zero,
+    /// overflowing magnitudes beyond FP16 max to signed `±Inf`, and preserving `NaN`.
+    fn emit_f32x4_op_quantize_to_f16(&mut self, v_f32x4: Value) -> Value {
+        let bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), v_f32x4);
+        let sign_m = self.splat_i32(0x8000_0000u32 as i32);
+        let abs_m = self.splat_i32(0x7FFF_FFFFu32 as i32);
+        let sign = self.fb.ins().band(bits, sign_m);
+        let abs_b = self.fb.ins().band(bits, abs_m);
+
+        let min_norm = self.splat_i32(0x3880_0000u32 as i32); // 2^-14
+        let max_ovf = self.splat_i32(0x4780_0000u32 as i32); // 65536.0 -> Inf
+        let inf_bits = self.splat_i32(0x7F80_0000u32 as i32);
+        let zero_i = self.splat_i32(0);
+        let is_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_b, min_norm);
+        let is_nan = self.fb.ins().icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
+
+        let r_base = self.splat_i32(0x0FFFu32 as i32);
+        let one_i = self.splat_i32(1);
+        let mant_clr = self.splat_i32(!0x1FFFu32 as i32);
+        let shr13 = self.fb.ins().ushr_imm_u(abs_b, 13);
+        let lsb = self.fb.ins().band(shr13, one_i);
+        let r_bias = self.fb.ins().iadd(r_base, lsb);
+        let sum = self.fb.ins().iadd(abs_b, r_bias);
+        let norm_b = self.fb.ins().band(sum, mant_clr);
+        let is_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, norm_b, max_ovf);
+
+        let qnan_bit = self.splat_i32(0x0040_0000u32 as i32);
+        let qnan_b = self.fb.ins().bor(abs_b, qnan_bit);
+
+        let ovf_or_norm = self.fb.ins().bitselect(is_ovf, inf_bits, norm_b);
+        let non_sub = self.fb.ins().bitselect(is_nan, qnan_b, ovf_or_norm);
+        let mag = self.fb.ins().bitselect(is_sub, zero_i, non_sub);
+        let final_bits = self.fb.ins().bor(sign, mag);
+        self.fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), final_bits)
+    }
+
     fn maybe_round_f16(&mut self, val: SimdVal, ty_id: u32) -> SimdVal {
         if !self.spv.uses_float_controls || self.float_scalar_width(ty_id) != Some(16) {
             return val;
@@ -8990,6 +9085,36 @@ impl<'a> WaveLowerer<'a> {
         self.callee_early_returned = false;
         self.early_exit_events = 0;
 
+        // Apply SPIR-V `OpVariable` initializers on `StorageClass::Output` interface variables.
+        if matches!(
+            self.stage,
+            CompileStage::Vertex | CompileStage::Geometry | CompileStage::Fragment
+        ) {
+            let ep_iface: Option<&[u32]> = self
+                .spv
+                .entry_points
+                .iter()
+                .find(|ep| ep.func_id == self.func.id)
+                .map(|ep| ep.interface_vars.as_slice());
+            let out_inits: Vec<(u32, u32)> = self
+                .spv
+                .global_vars
+                .values()
+                .filter(|gv| {
+                    gv.storage_class == StorageClass::Output
+                        && ep_iface
+                            .map_or(true, |iface| iface.is_empty() || iface.contains(&gv.id))
+                })
+                .filter_map(|gv| gv.initializer.map(|init_id| (gv.id, init_id)))
+                .collect();
+            for (gv_id, init_id) in out_inits {
+                if let Ok(ptr) = self.resolve_ptr(gv_id) {
+                    let init_comps = self.eval_val(init_id)?.as_components();
+                    self.emit_store_to_ptr(ptr, &init_comps)?;
+                }
+            }
+        }
+
         let body_done_blk = self.fb.create_block();
         self.main_early_exit_blk = Some(body_done_blk);
         if let Some(first_blk) = self.func.blocks.first() {
@@ -10194,7 +10319,20 @@ impl<'a> WaveLowerer<'a> {
                     match term {
                         BlockTerminator::Branch(target) => {
                             self.update_target_phis(cur_label, *target)?;
-                            self.emit_region(*target, Some(merge_block), Some(inner_ctx), None)?;
+                            if *target == continue_block {
+                                let em = self.fb.use_var(self.exec_mask_var);
+                                let old_c = self.fb.use_var(inner_ctx.loop_cont_var);
+                                let new_c = self.fb.ins().bor(old_c, em);
+                                self.fb.def_var(inner_ctx.loop_cont_var, new_c);
+                            } else if *target == merge_block {
+                                let em = self.fb.use_var(self.exec_mask_var);
+                                let not_em = self.fb.ins().bnot(em);
+                                let old_a = self.fb.use_var(inner_ctx.loop_active_var);
+                                let new_a = self.fb.ins().band(old_a, not_em);
+                                self.fb.def_var(inner_ctx.loop_active_var, new_a);
+                            } else {
+                                self.emit_region(*target, Some(merge_block), Some(inner_ctx), None)?;
+                            }
                         }
                         BlockTerminator::BranchConditional {
                             cond_id,
@@ -10230,6 +10368,8 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.switch_to_block(clif_cont_exec);
                     self.maybe_seal(clif_cont_exec);
                     self.fb.def_var(self.exec_mask_var, cont_alive);
+                    let z_cont = self.splat_i32(0);
+                    self.fb.def_var(loop_cont_var, z_cont);
                     self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
                     if let Some(&hdr_blk) = self.blocks_by_label.get(&cur_label) {
                         for inst in &hdr_blk.instructions {
@@ -10318,12 +10458,89 @@ impl<'a> WaveLowerer<'a> {
                         false_block,
                     },
                 ) => {
-                    let Some(lc) = loop_ctx else {
-                        return Err(CompileError::Unsupported(format!(
-                            "unstructured BranchConditional outside loop in %{cur_label}"
-                        )));
-                    };
-                    self.emit_loop_branch(cur_label, *cond_id, *true_block, *false_block, lc)?;
+                    let is_loop_exit_branch = loop_ctx.is_some_and(|lc| {
+                        *true_block == lc.merge_label || *false_block == lc.merge_label
+                    });
+                    if is_loop_exit_branch {
+                        self.emit_loop_branch(
+                            cur_label,
+                            *cond_id,
+                            *true_block,
+                            *false_block,
+                            loop_ctx.unwrap(),
+                        )?;
+                        return Ok(());
+                    }
+                    // Structured selection exit without OpSelectionMerge (e.g. one arm branches
+                    // to the enclosing selection's merge block / stop_label and the other
+                    // terminates with OpKill / OpTerminateInvocation / OpReturn).
+                    let bar_start = self.barriers.len();
+                    let saved_mask = self.fb.use_var(self.exec_mask_var);
+                    let (saved_mask_var, sm_idx) =
+                        self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
+                    let cond_v = self.eval_val(*cond_id)?.as_scalar()?;
+                    let then_mask = self.fb.ins().band(saved_mask, cond_v);
+                    let not_cond = self.fb.ins().bnot(cond_v);
+                    let else_mask = self.fb.ins().band(saved_mask, not_cond);
+                    let (else_mask_var, em_idx) =
+                        self.new_scoped_tracked_var(types::I32X4, else_mask, bar_start);
+
+                    let clif_then = self.fb.create_block();
+                    let clif_check_else = self.fb.create_block();
+                    let clif_else = self.fb.create_block();
+                    let clif_merge = self.fb.create_block();
+
+                    let any_then = self.fb.ins().vany_true(then_mask);
+                    self.fb
+                        .ins()
+                        .brif(any_then, clif_then, &[], clif_check_else, &[]);
+
+                    self.fb.switch_to_block(clif_then);
+                    self.maybe_seal(clif_then);
+                    self.fb.def_var(self.exec_mask_var, then_mask);
+                    self.update_target_phis(cur_label, *true_block)?;
+                    let saved_cf = self.cf_depth;
+                    self.cf_depth = saved_cf + 1;
+                    if Some(*true_block) != stop_label {
+                        self.emit_region(*true_block, stop_label, loop_ctx, switch_ctx)?;
+                    }
+                    self.fb.ins().jump(clif_check_else, &[]);
+
+                    self.fb.switch_to_block(clif_check_else);
+                    self.maybe_seal(clif_check_else);
+                    let em_chk = self.fb.use_var(else_mask_var);
+                    let any_else = self.fb.ins().vany_true(em_chk);
+                    self.fb.ins().brif(any_else, clif_else, &[], clif_merge, &[]);
+
+                    self.fb.switch_to_block(clif_else);
+                    self.maybe_seal(clif_else);
+                    let em_val = self.fb.use_var(else_mask_var);
+                    self.fb.def_var(self.exec_mask_var, em_val);
+                    self.update_target_phis(cur_label, *false_block)?;
+                    if Some(*false_block) != stop_label {
+                        self.emit_region(*false_block, stop_label, loop_ctx, switch_ctx)?;
+                    }
+                    self.cf_depth = saved_cf;
+                    self.fb.ins().jump(clif_merge, &[]);
+
+                    self.fb.switch_to_block(clif_merge);
+                    self.maybe_seal(clif_merge);
+                    let alive = self.fb.use_var(self.alive_mask_var);
+                    let sm_val = self.fb.use_var(saved_mask_var);
+                    let mut restored = self.fb.ins().band(sm_val, alive);
+                    if let Some(lc) = loop_ctx {
+                        let la = self.fb.use_var(lc.loop_active_var);
+                        let lcont = self.fb.use_var(lc.loop_cont_var);
+                        let not_cont = self.fb.ins().bnot(lcont);
+                        let active_not_cont = self.fb.ins().band(la, not_cont);
+                        restored = self.fb.ins().band(restored, active_not_cont);
+                    }
+                    if let Some(sc) = switch_ctx {
+                        let sa = self.fb.use_var(sc.active_var);
+                        restored = self.fb.ins().band(restored, sa);
+                    }
+                    self.fb.def_var(self.exec_mask_var, restored);
+                    self.close_scoped_vars(&[sm_idx, em_idx], bar_start);
                     return Ok(());
                 }
 
@@ -13264,12 +13481,24 @@ impl<'a> WaveLowerer<'a> {
                         SimdVal::Vector(out)
                     }
                 } else if comp_count == 1 {
-                    SimdVal::Scalar(self.fb.use_var(vars[comp_offset]))
+                    let v = if comp_offset < vars.len() {
+                        self.fb.use_var(vars[comp_offset])
+                    } else {
+                        self.zero_vec(comp_tys.first().copied().unwrap_or(types::I32X4))
+                    };
+                    SimdVal::Scalar(v)
                 } else {
                     SimdVal::Vector(
-                        vars[comp_offset..comp_offset + comp_count]
-                            .iter()
-                            .map(|&v| self.fb.use_var(v))
+                        (0..comp_count)
+                            .map(|i| {
+                                if comp_offset + i < vars.len() {
+                                    self.fb.use_var(vars[comp_offset + i])
+                                } else {
+                                    self.zero_vec(
+                                        comp_tys.get(i).copied().unwrap_or(types::I32X4),
+                                    )
+                                }
+                            })
                             .collect(),
                     )
                 }
@@ -14079,6 +14308,17 @@ impl<'a> WaveLowerer<'a> {
                         let u = self.masked_select(self.fs_is_point_mask_v, u_raw, zf);
                         let v = self.masked_select(self.fs_is_point_mask_v, v_raw, zf);
                         vec![u, v]
+                    }
+                    BuiltIn::FragDepth => {
+                        let addr = self
+                            .fb
+                            .ins()
+                            .iadd(self.fs_out_depth_ptr, self.strip_byte_off);
+                        let d = self
+                            .fb
+                            .ins()
+                            .load(types::F32X4, MemFlagsData::new(), addr, 0);
+                        vec![d]
                     }
                     other => {
                         return Err(CompileError::Unsupported(format!(
@@ -15200,21 +15440,24 @@ impl<'a> WaveLowerer<'a> {
                     }
                 } else if self.is_uncond_local_lane() {
                     for (i, &cv) in comps.iter().enumerate() {
-                        self.fb.def_var(vars[comp_offset + i], cv);
+                        if comp_offset + i < vars.len() {
+                            self.fb.def_var(vars[comp_offset + i], cv);
+                        }
                     }
                 } else {
-                    let old_vals: Vec<Value> = vars[comp_offset..comp_offset + comps.len()]
+                    let avail = vars.len().saturating_sub(comp_offset).min(comps.len());
+                    let old_vals: Vec<Value> = vars[comp_offset..comp_offset + avail]
                         .iter()
                         .map(|&v| self.fb.use_var(v))
                         .collect();
-                    for (ci, (&cv, &ov)) in comps.iter().zip(old_vals.iter()).enumerate() {
+                    for (ci, (&cv, &ov)) in comps[..avail].iter().zip(old_vals.iter()).enumerate() {
                         let ct = self.fb.func.dfg.value_type(cv);
                         let ot = self.fb.func.dfg.value_type(ov);
                         if ct != ot {
                             eprintln!("[vrooom-jit] emit_store_to_ptr(Local) comp {ci} (off={comp_offset}): var={ot} vs val={ct}");
                         }
                     }
-                    let blended = self.masked_select_slice(mask, comps, &old_vals);
+                    let blended = self.masked_select_slice(mask, &comps[..avail], &old_vals);
                     for (i, &bv) in blended.iter().enumerate() {
                         self.fb.def_var(vars[comp_offset + i], bv);
                     }
@@ -16612,6 +16855,20 @@ impl<'a> WaveLowerer<'a> {
         let res_ty = inst.result_type.unwrap();
         let res_id = inst.result_id.unwrap();
         let set_id = inst.operands[2];
+        if self.spv.non_semantic_ext_ids.contains(&set_id) {
+            if !matches!(self.spv.types.get(&res_ty), Some(SpirvType::Void)) {
+                let comp_tys = self.type_component_types(res_ty);
+                let z = if comp_tys.len() <= 1 {
+                    SimdVal::Scalar(
+                        self.zero_vec(comp_tys.first().copied().unwrap_or(types::I32X4)),
+                    )
+                } else {
+                    SimdVal::Vector(comp_tys.into_iter().map(|t| self.zero_vec(t)).collect())
+                };
+                self.define_ssa(res_id, res_ty, z);
+            }
+            return Ok(());
+        }
         if Some(set_id) != self.spv.glsl_std_450_id {
             return Err(CompileError::Unsupported(
                 "non-GLSL.std.450 OpExtInst".into(),
@@ -18526,28 +18783,55 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::SDiv => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let Some((w, _)) = self.int_scalar_info(rt) {
+                    if w == 8 || w == 16 {
+                        a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, true));
+                        b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, true));
+                    }
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.emit_safe_idiv(x, y, true, false));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::UDiv => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let Some((w, _)) = self.int_scalar_info(rt) {
+                    if w == 8 || w == 16 {
+                        a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, false));
+                        b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, false));
+                    }
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.emit_safe_idiv(x, y, false, false));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::SRem => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let Some((w, _)) = self.int_scalar_info(rt) {
+                    if w == 8 || w == 16 {
+                        a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, true));
+                        b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, true));
+                    }
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.emit_safe_idiv(x, y, true, true));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::SMod => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let Some((w, _)) = self.int_scalar_info(rt) {
+                    if w == 8 || w == 16 {
+                        a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, true));
+                        b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, true));
+                    }
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     let rem = s.emit_safe_idiv(x, y, true, true);
                     if s.fb.func.dfg.value_type(rem) == types::I64 {
@@ -18567,13 +18851,21 @@ impl<'a> WaveLowerer<'a> {
                         s.masked_select(need_adj, adj, rem)
                     }
                 });
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::UMod => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let Some((w, _)) = self.int_scalar_info(rt) {
+                    if w == 8 || w == 16 {
+                        a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, false));
+                        b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, false));
+                    }
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.emit_safe_idiv(x, y, false, true));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -18657,6 +18949,13 @@ impl<'a> WaveLowerer<'a> {
                     let inf_b = s.splat_i32(0x7F80_0000);
                     s.fb.ins().icmp(IntCC::Equal, abs_b, inf_b)
                 });
+                self.define_ssa(rid, rt, r);
+                Ok(())
+            }
+            Op::QuantizeToF16 => {
+                let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let a = self.eval_val(ops[2])?;
+                let r = self.map_unary(&a, |s, x| s.emit_f32x4_op_quantize_to_f16(x));
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -24229,10 +24528,25 @@ impl<'a> WaveLowerer<'a> {
 
     fn emit_icmp(&mut self, inst: &SpirvInst, cc: IntCC) -> Result<(), CompileError> {
         let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-        let (a, b) = (
+        let (mut a, mut b) = (
             self.eval_val(inst.operands[2])?,
             self.eval_val(inst.operands[3])?,
         );
+        if let Some(op_ty) = self.value_type_id(inst.operands[2]) {
+            if let Some((w, _)) = self.int_scalar_info(op_ty) {
+                if w == 8 || w == 16 {
+                    let signed_cc = matches!(
+                        cc,
+                        IntCC::SignedLessThan
+                            | IntCC::SignedLessThanOrEqual
+                            | IntCC::SignedGreaterThan
+                            | IntCC::SignedGreaterThanOrEqual
+                    );
+                    a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, signed_cc));
+                    b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, signed_cc));
+                }
+            }
+        }
         let ac = a.as_components();
         let bc = b.as_components();
         let r = if !ac.is_empty() && self.fb.func.dfg.value_type(ac[0]) == types::I64 {

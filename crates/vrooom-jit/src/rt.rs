@@ -1202,32 +1202,40 @@ pub unsafe fn query_compacted_size(as_ptr: *const u8) -> u64 {
     }
 }
 
-/// Read serialized byte size of a built AS (including 56-byte Vulkan header + TLAS handle list).
+/// Collect distinct non-zero BLAS pointers referenced by a TLAS in first-appearance order.
+unsafe fn collect_unique_tlas_blas_handles(as_ptr: *const u8, hdr: &AsHeader) -> Vec<u64> {
+    let mut handles: Vec<u64> = Vec::new();
+    if hdr.magic != AS_MAGIC_TLAS || hdr.prim_count == 0 {
+        return handles;
+    }
+    let insts = as_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
+    for i in 0..hdr.prim_count as usize {
+        let inst = core::ptr::read_unaligned(insts.add(i));
+        if inst.blas_ptr != 0 && !handles.contains(&inst.blas_ptr) {
+            handles.push(inst.blas_ptr);
+        }
+    }
+    handles
+}
+
+/// Read serialized byte size of a built AS (including 56-byte Vulkan header + unique TLAS handle list).
 pub unsafe fn query_serialization_size(as_ptr: *const u8) -> u64 {
     if as_ptr.is_null() {
         return AS_SERIALIZED_HEADER_BYTES as u64;
     }
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
     let body = hdr.used_bytes.max(size_of::<AsHeader>() as u64);
-    let blas_handles = if hdr.magic == AS_MAGIC_TLAS {
-        hdr.prim_count as u64
-    } else {
-        0
-    };
+    let blas_handles = collect_unique_tlas_blas_handles(as_ptr, &hdr).len() as u64;
     (AS_SERIALIZED_HEADER_BYTES as u64) + blas_handles * 8 + body
 }
 
-/// Number of bottom-level AS pointers referenced by a TLAS (`0` for a BLAS).
+/// Number of unique bottom-level AS pointers referenced by a TLAS (`0` for a BLAS).
 pub unsafe fn query_serialization_blas_pointers(as_ptr: *const u8) -> u64 {
     if as_ptr.is_null() {
         return 0;
     }
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
-    if hdr.magic == AS_MAGIC_TLAS {
-        hdr.prim_count as u64
-    } else {
-        0
-    }
+    collect_unique_tlas_blas_handles(as_ptr, &hdr).len() as u64
 }
 
 /// Copy (`CLONE` or `COMPACT`) an acceleration structure.
@@ -1248,11 +1256,8 @@ pub unsafe fn serialize_as(src_ptr: *const u8, dst_ptr: *mut u8) {
     }
     let hdr = core::ptr::read_unaligned(src_ptr as *const AsHeader);
     let body_size = hdr.used_bytes.max(size_of::<AsHeader>() as u64);
-    let blas_count = if hdr.magic == AS_MAGIC_TLAS {
-        hdr.prim_count as u64
-    } else {
-        0
-    };
+    let unique_handles = collect_unique_tlas_blas_handles(src_ptr, &hdr);
+    let blas_count = unique_handles.len() as u64;
     let total_size = (AS_SERIALIZED_HEADER_BYTES as u64) + blas_count * 8 + body_size;
 
     core::ptr::copy_nonoverlapping(VROOOM_AS_DRIVER_UUID.as_ptr(), dst_ptr, 16);
@@ -1262,18 +1267,31 @@ pub unsafe fn serialize_as(src_ptr: *const u8, dst_ptr: *mut u8) {
     core::ptr::write_unaligned(dst_ptr.add(48) as *mut u64, blas_count);
 
     let mut cur = dst_ptr.add(AS_SERIALIZED_HEADER_BYTES);
-    if blas_count > 0 {
-        let insts = src_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
-        for i in 0..blas_count as usize {
-            let inst = core::ptr::read_unaligned(insts.add(i));
-            core::ptr::write_unaligned(cur as *mut u64, inst.blas_ptr);
-            cur = cur.add(8);
-        }
+    for &h in &unique_handles {
+        core::ptr::write_unaligned(cur as *mut u64, h);
+        cur = cur.add(8);
     }
     core::ptr::copy_nonoverlapping(src_ptr, cur, body_size as usize);
+    if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
+        let dst_insts = cur.add(hdr.prims_offset as usize) as *mut TlasInst;
+        for i in 0..hdr.prim_count as usize {
+            let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
+            inst.blas_ptr = if inst.blas_ptr == 0 {
+                u64::MAX
+            } else {
+                unique_handles
+                    .iter()
+                    .position(|&h| h == inst.blas_ptr)
+                    .map(|idx| idx as u64)
+                    .unwrap_or(u64::MAX)
+            };
+            core::ptr::write_unaligned(dst_insts.add(i), inst);
+        }
+    }
 }
 
-/// Deserialize an acceleration structure from raw memory back into `dst_ptr[..dst_size]`.
+/// Deserialize an acceleration structure from raw memory back into `dst_ptr[..dst_size]`,
+/// remapping TLAS instance BLAS pointers from the (possibly updated) header handle table.
 pub unsafe fn deserialize_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64) {
     if src_ptr.is_null() || dst_ptr.is_null() || (dst_size as usize) < size_of::<AsHeader>() {
         return;
@@ -1299,6 +1317,24 @@ pub unsafe fn deserialize_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64
     }
     let copy_len = body_size.min(dst_size) as usize;
     core::ptr::copy(body_src, dst_ptr, copy_len);
+    if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
+        let handles_ptr = src_ptr.add(AS_SERIALIZED_HEADER_BYTES) as *const u64;
+        let inst_end = (hdr.prims_offset as usize)
+            .saturating_add((hdr.prim_count as usize).saturating_mul(size_of::<TlasInst>()));
+        if inst_end <= copy_len {
+            let dst_insts = dst_ptr.add(hdr.prims_offset as usize) as *mut TlasInst;
+            for i in 0..hdr.prim_count as usize {
+                let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
+                if inst.blas_ptr < blas_count {
+                    inst.blas_ptr =
+                        core::ptr::read_unaligned(handles_ptr.add(inst.blas_ptr as usize));
+                } else if inst.blas_ptr == u64::MAX {
+                    inst.blas_ptr = 0;
+                }
+                core::ptr::write_unaligned(dst_insts.add(i), inst);
+            }
+        }
+    }
 }
 
 /// Check compatibility of a serialized 32-byte UUID header (`driverUUID[16] || compatUUID[16]`).

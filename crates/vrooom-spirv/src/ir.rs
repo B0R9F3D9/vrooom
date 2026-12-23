@@ -238,6 +238,7 @@ pub struct SpirvFunction {
 pub struct SpirvModule {
     pub header: SpirvHeader,
     pub glsl_std_450_id: Option<u32>,
+    pub non_semantic_ext_ids: HashSet<u32>,
     pub entry_points: Vec<EntryPoint>,
     pub types: HashMap<u32, SpirvType>,
     pub consts: HashMap<u32, SpirvConst>,
@@ -259,6 +260,26 @@ pub struct SpirvModule {
     pub functions: HashMap<u32, SpirvFunction>,
     pub has_control_barrier: bool,
     pub uses_float_controls: bool,
+}
+
+/// Quantize raw IEEE-754 FP32 bits to FP16 precision and range per SPIR-V `OpQuantizeToF16`:
+/// preserves `NaN` as quiet `NaN`, flushes magnitudes `< 2^-14` (FP16 subnormals) to signed
+/// zero, rounds normal significands to 10 bits (RTE), and overflows beyond FP16 max to signed `±Inf`.
+fn quantize_f32_to_f16_bits(bits: u32) -> u32 {
+    let sign = bits & 0x8000_0000;
+    let abs_b = bits & 0x7FFF_FFFF;
+    if abs_b > 0x7F80_0000 {
+        return bits | 0x0040_0000;
+    }
+    if abs_b < 0x3880_0000 {
+        return sign;
+    }
+    let lsb = (abs_b >> 13) & 1;
+    let rounded = abs_b.wrapping_add(0x0FFF + lsb) & !0x1FFF;
+    if rounded >= 0x4780_0000 {
+        return sign | 0x7F80_0000;
+    }
+    sign | rounded
 }
 
 fn decode_spirv_string(words: &[u32]) -> (String, usize) {
@@ -289,6 +310,7 @@ impl SpirvModule {
         let mut module = Self {
             header: view.header,
             glsl_std_450_id: None,
+            non_semantic_ext_ids: HashSet::new(),
             entry_points: Vec::new(),
             types: HashMap::new(),
             consts: HashMap::new(),
@@ -338,6 +360,8 @@ impl SpirvModule {
                         let (name, _) = decode_spirv_string(&ops[1..]);
                         if name == "GLSL.std.450" {
                             module.glsl_std_450_id = Some(id);
+                        } else if name.starts_with("NonSemantic.") {
+                            module.non_semantic_ext_ids.insert(id);
                         }
                     }
                 }
@@ -1342,6 +1366,18 @@ impl SpirvModule {
                 Some(make_int(v))
             }
             Op::FConvert if !args.is_empty() => Some(make_float(self.const_as_f64(args[0])?)),
+            Op::QuantizeToF16 if !args.is_empty() => {
+                let raw_bits = match self.consts.get(&args[0])? {
+                    SpirvConst::Scalar { bits, .. } => *bits as u32,
+                    SpirvConst::Null { .. } => 0u32,
+                    _ => return None,
+                };
+                let q = quantize_f32_to_f16_bits(raw_bits);
+                Some(SpirvConst::Scalar {
+                    ty_id: res_ty,
+                    bits: q as u64,
+                })
+            }
             Op::ConvertFToS if !args.is_empty() => {
                 Some(make_int((self.const_as_f64(args[0])? as i64) as u64))
             }

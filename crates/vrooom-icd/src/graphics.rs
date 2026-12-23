@@ -8438,11 +8438,19 @@ impl GraphicsArena {
             let by0 = tri.bbox.min_y.max(st_px_y);
             let bx1 = tri.bbox.max_x.min(st_px_x + ST_PX);
             let by1 = tri.bbox.max_y.min(st_px_y + ST_PX);
-            let (sz_min, sz_max) = if MSAA || state.sample_locations_custom {
+            let (sz_min_raw, sz_max_raw) = if MSAA || state.sample_locations_custom {
                 tri.box_depth_bounds_msaa(bx0, by0, bx1, by1)
             } else {
                 tri.box_depth_bounds(bx0, by0, bx1, by1)
             };
+            let sz_min = crate::depth_stencil::quantize_depth_for_format(
+                state.depth_target.format,
+                sz_min_raw,
+            );
+            let sz_max = crate::depth_stencil::quantize_depth_for_format(
+                state.depth_target.format,
+                sz_max_raw,
+            );
             let st_hiz_res = unsafe {
                 self.hiz
                     .test_supertile(st_idx, state.depth_compare_op, sz_min, sz_max)
@@ -8586,11 +8594,19 @@ impl GraphicsArena {
                     None
                 };
                 let tile_hiz_res = if can_hiz {
-                    let (tz_min, tz_max) = if MSAA || state.sample_locations_custom {
+                    let (tz_min_raw, tz_max_raw) = if MSAA || state.sample_locations_custom {
                         tri.tile_depth_bounds_msaa(tile_px_x, tile_px_y)
                     } else {
                         tri.tile_depth_bounds(tile_px_x, tile_px_y)
                     };
+                    let tz_min = crate::depth_stencil::quantize_depth_for_format(
+                        state.depth_target.format,
+                        tz_min_raw,
+                    );
+                    let tz_max = crate::depth_stencil::quantize_depth_for_format(
+                        state.depth_target.format,
+                        tz_max_raw,
+                    );
                     let res = unsafe {
                         self.hiz
                             .test_tile(tile_idx, state.depth_compare_op, tz_min, tz_max)

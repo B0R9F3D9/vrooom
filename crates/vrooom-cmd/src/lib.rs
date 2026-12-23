@@ -541,6 +541,7 @@ pub struct CmdBeginRenderingPayload {
     pub clear_colors: [[f32; 4]; 8],
     pub clear_depth: f32,
     pub has_depth: u32,
+    pub has_stencil: u32,
     pub layer_count: u32,
     pub rendering_flags: u32,
     pub view_mask: u32,

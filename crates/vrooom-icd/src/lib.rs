@@ -5435,15 +5435,17 @@ impl VulkanDriver for VrooomDriver {
             let h = GenHandle::from_raw_handle(info.image);
             let guard = dev.pools.images.lock().unwrap();
             if let Some(img) = guard.get(h.slot(), h.generation()) {
-                if let Some(pl) = ImageState::plane_index_from_aspect(plane_aspect) {
-                    if pl < img.plane_count as usize {
-                        let sz = (img.plane_alloc_sizes[pl].max(64) + 63) & !63;
-                        (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements {
-                            size: sz,
-                            alignment: 64,
-                            memoryTypeBits: if img.protected { 2 } else { 1 },
-                        };
-                        return;
+                if img.plane_count > 1 {
+                    if let Some(pl) = ImageState::plane_index_from_aspect(plane_aspect) {
+                        if pl < img.plane_count as usize {
+                            let sz = (img.plane_alloc_sizes[pl].max(64) + 63) & !63;
+                            (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements {
+                                size: sz,
+                                alignment: 64,
+                                memoryTypeBits: if img.protected { 2 } else { 1 },
+                            };
+                            return;
+                        }
                     }
                 }
             }
@@ -5531,10 +5533,13 @@ impl VulkanDriver for VrooomDriver {
                 img.layer_stride = img.alloc_size;
             }
         }
-        let raw_size = if let Some(pl) = ImageState::plane_index_from_aspect((*p_info).planeAspect)
-        {
-            if pl < img.plane_count as usize {
-                img.plane_alloc_sizes[pl]
+        let raw_size = if img.plane_count > 1 {
+            if let Some(pl) = ImageState::plane_index_from_aspect((*p_info).planeAspect) {
+                if pl < img.plane_count as usize {
+                    img.plane_alloc_sizes[pl]
+                } else {
+                    img.alloc_size
+                }
             } else {
                 img.alloc_size
             }
@@ -6084,11 +6089,16 @@ impl VulkanDriver for VrooomDriver {
             let info = &*p_bind_infos.add(i);
             let mut plane_aspect = 0u32;
             let mut native_buf: Option<android::VkNativeBufferANDROID> = None;
+            let mut swapchain_bind: Option<(sys::VkSwapchainKHR, u32)> = None;
             let mut status_ptr: *mut sys::VkResult = core::ptr::null_mut();
             walk_pnext(info.pNext, |node| match (*node).sType {
                 sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO => {
                     let pi = &*(node as *const sys::VkBindImagePlaneMemoryInfo);
                     plane_aspect = pi.planeAspect;
+                }
+                sys::VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR => {
+                    let si = &*(node as *const sys::VkBindImageMemorySwapchainInfoKHR);
+                    swapchain_bind = Some((si.swapchain, si.imageIndex));
                 }
                 android::VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID => {
                     native_buf = Some(*(node as *const android::VkNativeBufferANDROID));
@@ -6107,6 +6117,44 @@ impl VulkanDriver for VrooomDriver {
                     *first_err = res;
                 }
             };
+            if let Some((sc_raw, sc_idx)) = swapchain_bind {
+                if info.image.is_null() || sc_raw.is_null() {
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
+                }
+                let sc_h = GenHandle::from_raw_handle(sc_raw);
+                let sc_img_h = {
+                    let scs = dev.pools.swapchains.lock().unwrap();
+                    scs.get(sc_h.slot(), sc_h.generation()).and_then(|sc| {
+                        let idx = sc_idx as usize;
+                        (idx < sc.image_count).then_some(sc.image_handles[idx])
+                    })
+                };
+                let Some(src_h) = sc_img_h else {
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
+                };
+                let dst_h = GenHandle::from_raw_handle(info.image);
+                let mut imgs = dev.pools.images.lock().unwrap();
+                let src_state = imgs.get(src_h.slot(), src_h.generation()).copied();
+                if let (Some(src), Some(dst)) =
+                    (src_state, imgs.get_mut(dst_h.slot(), dst_h.generation()))
+                {
+                    dst.bound_ptr = src.bound_ptr;
+                    dst.bound_size = src.bound_size;
+                    dst.mip_strides[0] = src.mip_strides[0];
+                    dst.layer_stride = src.layer_stride;
+                    dst.alloc_size = src.alloc_size;
+                    dst.plane_ptrs = src.plane_ptrs;
+                    dst.plane_sizes = src.plane_sizes;
+                    dst.plane_strides = src.plane_strides;
+                    dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                    set_status(sys::VK_SUCCESS, &mut first_err);
+                } else {
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                }
+                continue;
+            }
             if let Some(nb) = native_buf {
                 if !info.image.is_null() && !nb.handle.is_null() {
                     let img_h = GenHandle::from_raw_handle(info.image);
@@ -6155,38 +6203,46 @@ impl VulkanDriver for VrooomDriver {
                     set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                     continue;
                 }
-                let mem_h = GenHandle::from_raw_handle(info.memory);
-                let (mem_ptr, mem_size) = {
-                    let mems = dev.pools.memories.lock().unwrap();
-                    let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
+                let is_multiplane = {
+                    let img_h = GenHandle::from_raw_handle(info.image);
+                    let imgs = dev.pools.images.lock().unwrap();
+                    imgs.get(img_h.slot(), img_h.generation())
+                        .is_some_and(|im| im.plane_count > 1)
+                };
+                if is_multiplane {
+                    let mem_h = GenHandle::from_raw_handle(info.memory);
+                    let (mem_ptr, mem_size) = {
+                        let mems = dev.pools.memories.lock().unwrap();
+                        let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
+                            set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                            continue;
+                        };
+                        (m.ptr, m.size as u64)
+                    };
+                    if info.memoryOffset > mem_size {
+                        set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                        continue;
+                    }
+                    let img_h = GenHandle::from_raw_handle(info.image);
+                    let mut imgs = dev.pools.images.lock().unwrap();
+                    let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
                         set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
                         continue;
                     };
-                    (m.ptr, m.size as u64)
-                };
-                if info.memoryOffset > mem_size {
-                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
-                    continue;
-                }
-                let img_h = GenHandle::from_raw_handle(info.image);
-                let mut imgs = dev.pools.images.lock().unwrap();
-                let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
-                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
-                    continue;
-                };
-                if pl < img.plane_count as usize {
-                    let p_ptr = mem_ptr.add(info.memoryOffset as usize);
-                    let p_sz = img.plane_alloc_sizes[pl].min(mem_size - info.memoryOffset);
-                    img.plane_ptrs[pl] = p_ptr;
-                    img.plane_sizes[pl] = p_sz;
-                    if pl == 0 {
-                        img.bound_ptr = p_ptr;
-                        img.bound_size = p_sz;
+                    if pl < img.plane_count as usize {
+                        let p_ptr = mem_ptr.add(info.memoryOffset as usize);
+                        let p_sz = img.plane_alloc_sizes[pl].min(mem_size - info.memoryOffset);
+                        img.plane_ptrs[pl] = p_ptr;
+                        img.plane_sizes[pl] = p_sz;
+                        if pl == 0 {
+                            img.bound_ptr = p_ptr;
+                            img.bound_size = p_sz;
+                        }
+                        dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                     }
-                    dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                    set_status(sys::VK_SUCCESS, &mut first_err);
+                    continue;
                 }
-                set_status(sys::VK_SUCCESS, &mut first_err);
-                continue;
             }
             let res = Self::bind_image_memory(device, info.image, info.memory, info.memoryOffset);
             set_status(res, &mut first_err);
@@ -10875,6 +10931,7 @@ impl VulkanDriver for VrooomDriver {
             clear_colors: [[0.0; 4]; 8],
             clear_depth: 1.0,
             has_depth: 0,
+            has_stencil: 0,
             layer_count: ri.layerCount.max(1),
             rendering_flags: ri.flags,
             view_mask: ri.viewMask,
@@ -10919,8 +10976,8 @@ impl VulkanDriver for VrooomDriver {
             if !sa.imageView.is_null() {
                 if payload.has_depth == 0 {
                     payload.depth_image_view = GenHandle::from_raw_handle(sa.imageView).0;
-                    payload.has_depth = 1;
                 }
+                payload.has_stencil = 1;
                 payload.stencil_load_op = sa.loadOp as u32;
                 payload.stencil_store_op = sa.storeOp as u32;
                 payload.clear_stencil = sa.clearValue.depthStencil.stencil;
@@ -14979,12 +15036,34 @@ impl VulkanDriver for VrooomDriver {
             return res;
         }
         let caps = (*p_surface_capabilities).surfaceCapabilities;
-        const COMPAT_MODES: [sys::VkPresentModeKHR; 4] = [
+        let mut queried_mode: Option<sys::VkPresentModeKHR> = None;
+        walk_pnext((*p_surface_info).pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR {
+                let spm = &*(node as *const sys::VkSurfacePresentModeKHR);
+                queried_mode = Some(spm.presentMode);
+            }
+        });
+        const ALL_COMPAT_MODES: [sys::VkPresentModeKHR; 4] = [
             sys::VK_PRESENT_MODE_FIFO_KHR,
             sys::VK_PRESENT_MODE_IMMEDIATE_KHR,
             sys::VK_PRESENT_MODE_MAILBOX_KHR,
             sys::VK_PRESENT_MODE_FIFO_LATEST_READY_EXT,
         ];
+        // Place the queried present mode first so truncated queries always include it.
+        let mut compat_modes = [sys::VK_PRESENT_MODE_FIFO_KHR; 4];
+        let mut compat_len = 0usize;
+        if let Some(qm) = queried_mode {
+            if ALL_COMPAT_MODES.contains(&qm) {
+                compat_modes[compat_len] = qm;
+                compat_len += 1;
+            }
+        }
+        for &m in &ALL_COMPAT_MODES {
+            if !compat_modes[..compat_len].contains(&m) {
+                compat_modes[compat_len] = m;
+                compat_len += 1;
+            }
+        }
         walk_pnext_mut((*p_surface_capabilities).pNext, |node| match (*node).sType {
             sys::VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR => {
                 let sc = &mut *(node as *mut sys::VkSurfacePresentScalingCapabilitiesKHR);
@@ -14997,11 +15076,11 @@ impl VulkanDriver for VrooomDriver {
             sys::VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR => {
                 let pmc = &mut *(node as *mut sys::VkSurfacePresentModeCompatibilityKHR);
                 if pmc.pPresentModes.is_null() {
-                    pmc.presentModeCount = COMPAT_MODES.len() as u32;
+                    pmc.presentModeCount = compat_len as u32;
                 } else {
-                    let n = (pmc.presentModeCount as usize).min(COMPAT_MODES.len());
+                    let n = (pmc.presentModeCount as usize).min(compat_len);
                     for k in 0..n {
-                        *pmc.pPresentModes.add(k) = COMPAT_MODES[k];
+                        *pmc.pPresentModes.add(k) = compat_modes[k];
                     }
                     pmc.presentModeCount = n as u32;
                 }
@@ -15633,29 +15712,33 @@ impl VulkanDriver for VrooomDriver {
                 };
                 let res = match sc_arc {
                     Some(sc) => {
-                        let r = sc.present(img_idx);
-                        if r == sys::VK_SUCCESS {
-                            let pid = if !present_ids.is_null() && i < present_id_cnt {
-                                let v = *present_ids.add(i);
-                                (v != 0).then_some(v)
-                            } else {
-                                None
-                            };
-                            let gt = if !google_times.is_null() && i < google_time_cnt {
-                                let g = &*google_times.add(i);
-                                Some((g.presentID, g.desiredPresentTime))
-                            } else {
-                                None
-                            };
-                            let et = if !ext_timings.is_null() && i < ext_timing_cnt {
-                                let e = &*ext_timings.add(i);
-                                Some((e.flags, e.targetTime, e.timeDomainId, e.presentStageQueries))
-                            } else {
-                                None
-                            };
-                            sc.record_present(pid, gt, et, now_ns);
+                        let et = if !ext_timings.is_null() && i < ext_timing_cnt {
+                            let e = &*ext_timings.add(i);
+                            Some((e.flags, e.targetTime, e.timeDomainId, e.presentStageQueries))
+                        } else {
+                            None
+                        };
+                        if et.is_some_and(|(_, _, _, sm)| sm != 0) && sc.is_ext_timing_queue_full() {
+                            sys::VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT
+                        } else {
+                            let r = sc.present(img_idx);
+                            if r == sys::VK_SUCCESS {
+                                let pid = if !present_ids.is_null() && i < present_id_cnt {
+                                    let v = *present_ids.add(i);
+                                    (v != 0).then_some(v)
+                                } else {
+                                    None
+                                };
+                                let gt = if !google_times.is_null() && i < google_time_cnt {
+                                    let g = &*google_times.add(i);
+                                    Some((g.presentID, g.desiredPresentTime))
+                                } else {
+                                    None
+                                };
+                                sc.record_present(pid, gt, et, now_ns);
+                            }
+                            r
                         }
-                        r
                     }
                     None => sys::VK_ERROR_OUT_OF_DATE_KHR,
                 };
@@ -15851,7 +15934,7 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
         let mut t = sc.timing.lock().unwrap();
-        t.timing_queue_size = (size as usize).min(256);
+        t.timing_queue_size = (size as usize).min(65536);
         while t.past_ext.len() > t.timing_queue_size {
             t.past_ext.pop_front();
         }
@@ -15913,11 +15996,12 @@ impl VulkanDriver for VrooomDriver {
         if !p_time_domains_counter.is_null() {
             *p_time_domains_counter = t.time_domains_counter;
         }
-        const DOMAINS: [sys::VkTimeDomainKHR; 2] = [
+        const DOMAINS: [sys::VkTimeDomainKHR; 3] = [
             sys::VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT,
             sys::VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT,
+            sys::VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT,
         ];
-        const IDS: [u64; 2] = [1, 2];
+        const IDS: [u64; 3] = [1, 2, 3];
         let out = &mut *p_swapchain_time_domain_properties;
         if out.pTimeDomains.is_null() && out.pTimeDomainIds.is_null() {
             out.timeDomainCount = DOMAINS.len() as u32;
