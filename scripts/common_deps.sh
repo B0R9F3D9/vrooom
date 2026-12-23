@@ -140,3 +140,85 @@ vkoverhead as a sibling repository (or re-run with --build once cloned):
 EOF
     exit 1
 }
+
+require_vkmark() {
+    local vkmark_dir="$1"
+    local bin="$2"
+    local root="$3"
+    if [[ -x "$bin" ]]; then
+        return 0
+    fi
+    cat >&2 <<EOF
+ERROR: vkmark binary not found or not executable: $bin
+
+Set VKMARK_DIR / VKMARK_BIN (or pass --dir / --bin), or clone and build vkmark
+as a sibling repository (or re-run with --build once cloned):
+
+  # Prerequisites (Debian/Ubuntu): sudo apt-get install libglm-dev libassimp-dev libxcb-icccm4-dev
+  git clone https://github.com/vkmark/vkmark.git "$root/../vkmark"
+  cd "$root/../vkmark"
+  meson setup build --buildtype=release
+  ninja -C build
+EOF
+    exit 1
+}
+
+require_vkquake2() {
+    local vkq2_dir="$1"
+    local bin="$2"
+    local pak="$3"
+    local root="$4"
+    if [[ ! -x "$bin" ]]; then
+        cat >&2 <<EOF
+ERROR: vkQuake2 binary not found or not executable: $bin
+
+Set VKQUAKE2_DIR (or pass --dir), or clone and build vkQuake2 as a sibling
+repository (or re-run with --build once cloned):
+
+  # Prerequisites (Debian/Ubuntu): sudo apt-get install libxxf86dga-dev libxxf86vm-dev libasound2-dev
+  git clone https://github.com/kondrak/vkQuake2.git "$root/../vkQuake2"
+  cmake -S "$root/../vkQuake2" -B "$root/../vkQuake2/build" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$root/../vkQuake2/build" -j"\$(nproc)"
+EOF
+        exit 1
+    fi
+    if [[ ! -f "$pak" ]]; then
+        cat >&2 <<EOF
+ERROR: Quake II data file not found: $pak
+
+Place Quake II data (baseq2/pak0.pak) in "$root/../q2_demo/baseq2/" or pass
+QUAKE2_BASEDIR=/path/to/q2data (or --basedir).
+EOF
+        exit 1
+    fi
+}
+
+require_quake3e() {
+    local q3_dir="$1"
+    local bin="$2"
+    local basepath="$3"
+    local basegame="$4"
+    local root="$5"
+    if [[ ! -x "$bin" ]]; then
+        cat >&2 <<EOF
+ERROR: Quake3e binary not found or not executable: $bin
+
+Set QUAKE3E_DIR (or pass --dir), or clone and build Quake3e with Vulkan as a
+sibling repository (or re-run with --build once cloned):
+
+  git clone https://github.com/ec-/Quake3e.git "$root/../Quake3e"
+  make -C "$root/../Quake3e" -j"\$(nproc)" USE_CURL=0 USE_VULKAN=1 \\
+      USE_OPENGL=0 USE_OPENGL_API=0 RENDERER_DEFAULT=vulkan BUILD_SERVER=0
+EOF
+        exit 1
+    fi
+    if [[ ! -d "$basepath/$basegame" ]]; then
+        cat >&2 <<EOF
+ERROR: Quake3e game data directory not found: $basepath/$basegame
+
+Install openarena-data (providing /usr/share/games/openarena/baseoa) or pass
+--basepath /path/to/data --basegame <baseoa|baseq3>.
+EOF
+        exit 1
+    fi
+}
