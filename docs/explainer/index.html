@@ -1,0 +1,262 @@
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VROOOM Explainer for Humans — 1. Meet VROOOM & GPU Concepts</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark">V</span>
+        <span>VROOOM <span class="brand-sub">Explainer for Humans</span></span>
+      </a>
+      <nav class="nav-chapters" aria-label="Chapters">
+        <a class="nav-link active" href="index.html"><span class="nav-num">1</span> Intro &amp; Waves</a>
+        <a class="nav-link" href="scheduling-and-caches.html"><span class="nav-num">2</span> Tiles &amp; Caches</a>
+        <a class="nav-link" href="raster-and-shaders.html"><span class="nav-num">3</span> Raster &amp; JIT</a>
+        <a class="nav-link" href="command-buffers.html"><span class="nav-num">4</span> Cmds &amp; Tail Calls</a>
+      </nav>
+      <div class="topbar-actions">
+        <button id="themeToggleBtn" class="theme-btn" type="button">Dark Mode</button>
+      </div>
+    </div>
+    <div class="progress-track"><div id="readingProgress" class="progress-fill"></div></div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-card">
+      <div class="hero-eyebrow">Chapter 1 of 4 &middot; Interactive 3D Guide</div>
+      <h1>VROOOM Explainer for Humans</h1>
+      <p class="hero-lead">
+        Ever wondered how a regular CPU pretends to be a fire-breathing Vulkan 1.4 GPU—without
+        melting your RAM or boring you to tears? Welcome to the visual, pastel-colored tour of
+        <strong>VROOOM</strong> (<em>Vulkan Rust Out-of-Order Machine</em>). Scroll down, drag the
+        3D models around, and watch how real hardware GPU tricks work in pure Rust.
+      </p>
+      <div class="hero-pills">
+        <span class="pill"><span class="pill-dot" style="background:#74d4b3"></span>Pure Rust + Cranelift JIT</span>
+        <span class="pill"><span class="pill-dot" style="background:#78c4fa"></span>Vulkan 1.4 ICD v7</span>
+        <span class="pill"><span class="pill-dot" style="background:#a899ff"></span>x86-64 AVX2 &amp; ARM64 NEON</span>
+        <span class="pill"><span class="pill-dot" style="background:#f7cf63"></span>"No OOM in VROOOM"</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter-strip" aria-label="All Chapters">
+    <a class="chapter-tile current" href="index.html">
+      <span class="chapter-tile-kicker">Chapter 1</span>
+      <span class="chapter-tile-title">Intro, Waves &amp; Architecture</span>
+      <span class="chapter-tile-desc">Threads vs. waves, 2&times;2 quad subgroups, and the big-picture pipeline.</span>
+    </a>
+    <a class="chapter-tile" href="scheduling-and-caches.html">
+      <span class="chapter-tile-kicker">Chapter 2</span>
+      <span class="chapter-tile-title">Scheduling, Queues &amp; Caches</span>
+      <span class="chapter-tile-desc">2-level super-tiles, free queues, backpressure, Hi-Z, fast clears &amp; Compute.</span>
+    </a>
+    <a class="chapter-tile" href="raster-and-shaders.html">
+      <span class="chapter-tile-kicker">Chapter 3</span>
+      <span class="chapter-tile-title">Rasterization &amp; JIT Magic</span>
+      <span class="chapter-tile-desc">i128 edge math, pull barycentrics, SPIR-V &rarr; Cranelift, JIT samplers &amp; ROPs.</span>
+    </a>
+    <a class="chapter-tile" href="command-buffers.html">
+      <span class="chapter-tile-kicker">Chapter 4</span>
+      <span class="chapter-tile-title">Command Buffers &amp; Tail Calls</span>
+      <span class="chapter-tile-desc">TokenChunk slabs, baked function pointers, direct-threaded jumps &amp; lock-free rings.</span>
+    </a>
+  </section>
+
+  <main class="scrolly-shell">
+    <div class="narrative-col">
+      <!-- STEP 1.1 -->
+      <article class="story-step is-active" data-scene="meet-vrooom" id="meet-vrooom">
+        <div class="step-header">
+          <span class="step-tag mint">1.1 &middot; Meet VROOOM</span>
+        </div>
+        <h2>Why build a GPU in software—and why "Out-of-Order"?</h2>
+        <p>
+          A hardware GPU is basically a giant factory with specialized departments: a front desk
+          that reads command lists, a geometry workshop that transforms triangles, a tiled painting
+          floor that shades pixels, and a compute wing for general math.
+        </p>
+        <p>
+          <strong>VROOOM</strong> recreates that entire factory inside a standard 64-bit CPU as a
+          real <strong>Vulkan 1.4 Installable Client Driver (ICD)</strong>. Unmodified apps—like
+          <code>vkQuake</code>, Chromium/ANGLE, Skia, or the Vulkan CTS—simply hand Vulkan commands
+          to VROOOM and get pixels back via Wayland, X11, Headless, or Android SP-HAL.
+        </p>
+        <div class="stat-row">
+          <span class="stat-chip"><b>64-bit</b> x86-64 &amp; ARM64</span>
+          <span class="stat-chip"><b>1..255</b> Worker Threads</span>
+          <span class="stat-chip"><b>Bounded</b> Steady-State RAM</span>
+        </div>
+        <div class="callout humor">
+          <strong class="callout-label">Motto: "No OOM in VROOOM"</strong>
+          Unlike drivers that casually call <code>malloc()</code> mid-frame and hope for the best,
+          VROOOM pre-allocates fixed slabs, generational pools, and ring buffers up front. If
+          memory ever runs out, it politely returns <code>VK_ERROR_OUT_OF_HOST_MEMORY</code>
+          instead of exploding.
+        </div>
+      </article>
+
+      <!-- STEP 1.2 -->
+      <article class="story-step" data-scene="threads-and-waves" id="threads-and-waves">
+        <div class="step-header">
+          <span class="step-tag sky">1.2 &middot; Threads vs. Waves</span>
+        </div>
+        <h2>Threads are solo runners; Waves are synchronized swim teams</h2>
+        <p>
+          On a CPU, a <strong>thread</strong> is an independent worker executing its own instructions
+          at its own pace. If you spawned one CPU thread per pixel on a 1080p screen, your operating
+          system would immediately file for retirement (2 million threads!).
+        </p>
+        <p>
+          Hardware GPUs solve this with <strong>waves</strong> (also called <em>warps</em> or
+          <em>wavefronts</em>): 32 or 64 pixels or vertices marching in <strong>lockstep</strong>
+          through the exact same shader instruction at the exact same time—<strong>SIMT</strong>
+          (Single Instruction, Multiple Threads).
+        </p>
+        <p>
+          VROOOM brings this straight to the CPU with a <strong>configurable logical wave width</strong>
+          <code>W &isin; {4, 16, 64}</code> (try the buttons on the 3D stage!). Default <code>W = 64</code>
+          packs an entire 8&times;8 pixel tile into a single wave, lowered by Cranelift into
+          <code>W / 4</code> portable 128-bit <code>F32X4</code>/<code>I32X4</code> SIMD strips.
+        </p>
+        <div class="callout gpu">
+          <strong class="callout-label">Hardware GPU Concept: Helper Lanes</strong>
+          Notice the soft lavender cubes near the edge of the wave? Even if a triangle only covers 1
+          pixel of a 2&times;2 block, GPUs still run all 4 lanes—the uncovered ones are
+          <em>helper lanes</em> so neighbors can compute texture gradients without crashing.
+        </div>
+      </article>
+
+      <!-- STEP 1.3 -->
+      <article class="story-step" data-scene="quad-subgroups" id="quad-subgroups">
+        <div class="step-header">
+          <span class="step-tag peach">1.3 &middot; The 2&times;2 Quad Squad</span>
+        </div>
+        <h2>Why 4 lanes = 1 Quad = 1 Vulkan Subgroup</h2>
+        <p>
+          Look closely at a single 128-bit SIMD register (<code>F32X4</code>): it holds four
+          32-bit floats side by side. VROOOM maps those four lanes directly to a
+          <strong>2&times;2 pixel quad</strong>:
+          <code>(0,0)</code>, <code>(1,0)</code>, <code>(0,1)</code>, <code>(1,1)</code>.
+        </p>
+        <p>
+          That single design choice buys two superpowers for free:
+        </p>
+        <ul>
+          <li>
+            <strong>Zero-cost derivatives:</strong> Computing <code>dFdx(uv)</code> (how fast a
+            texture coordinate changes horizontally, needed for mipmaps!) is just subtracting
+            Lane 0 from Lane 1 inside the very same CPU register—no memory traffic at all.
+          </li>
+          <li>
+            <strong>Instant Vulkan Subgroups:</strong> Cross-lane operations like
+            <code>subgroupBallot</code>, <code>subgroupAdd</code>, and <code>quadSwapHorizontal</code>
+            compile down to a couple of register shuffles on both SSE2/AVX2 and ARM64 NEON.
+          </li>
+        </ul>
+        <div class="callout humor">
+          <strong class="callout-label">Think of it like...</strong>
+          Four friends sitting at a square cafe table. Checking how much spicier your neighbor's
+          taco is (<code>dFdx</code>) takes a glance across the table instead of walking back to
+          the kitchen (RAM).
+        </div>
+      </article>
+
+      <!-- STEP 1.4 -->
+      <article class="story-step" data-scene="architecture" id="architecture">
+        <div class="step-header">
+          <span class="step-tag lavender">1.4 &middot; The Big Picture</span>
+        </div>
+        <h2>Life of a Frame: From <code>vkCmdDraw</code> to Pixels</h2>
+        <p>
+          Every Vulkan call in VROOOM crosses a crisp, well-guarded pipeline designed so each stage
+          can overlap out-of-order across all your CPU cores:
+        </p>
+        <ul>
+          <li><strong>ICD v7 &amp; Panic Firewall:</strong> Every C FFI entry point is wrapped in <code>catch_unwind</code> so Rust panics never cross back into C/C++ apps.</li>
+          <li><strong>Command Processor (CP) Thread:</strong> A dedicated per-device thread consumes submitted command buffers in strict FIFO queue order, tracking fences and timeline semaphores.</li>
+          <li><strong>Out-of-Order Worker Pool:</strong> A fixed team of workers dynamically runs parallel Vertex/Geometry shading, Super-Tile Rasterization + Fragment + ROP, Compute Units, and Transfers.</li>
+          <li><strong>WSI Presenter:</strong> Finished frames head out through Wayland (<code>dma-buf</code> / <code>wl_shm</code>), X11/XCB (<code>MIT-SHM</code>), Headless, or Android gralloc.</li>
+        </ul>
+        <div class="callout code-note">
+          <strong class="callout-label">What's Next?</strong>
+          Now that you've seen the bird's-eye map, let's zoom into the beating heart of VROOOM: how
+          workers carve an 8K screen into tiles, juggle free queues, dodge stalls, and keep data
+          piping hot in cache.
+        </div>
+      </article>
+    </div>
+
+    <aside class="stage-col" aria-label="Interactive 3D Stage">
+      <div class="stage-frame">
+        <div id="stageCanvasWrap" class="stage-canvas-wrap"></div>
+        <div id="stageFallback" class="stage-fallback"></div>
+
+        <div class="stage-hud-top">
+          <div class="stage-badge">
+            <div id="stageKicker" class="stage-badge-kicker">SCENE 1.1</div>
+            <div id="stageTitle" class="stage-badge-title">Loading 3D Scene...</div>
+            <div id="stageSub" class="stage-badge-sub"></div>
+          </div>
+          <div class="stage-tools">
+            <button id="playPauseBtn" class="icon-btn" type="button">Pause</button>
+            <button id="resetCamBtn" class="icon-btn" type="button">Reset View</button>
+          </div>
+        </div>
+
+        <div id="sceneDots" class="scene-dots" aria-label="Jump to section"></div>
+
+        <div class="stage-hud-bottom">
+          <div id="stageControls" class="stage-controls"></div>
+          <div class="stage-legend-bar">
+            <div id="stageLegend" class="legend-items"></div>
+            <span class="stage-hint">Drag 3D view to orbit</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="chapter-footer">
+    <a class="footer-nav-card" href="../../README.md">
+      <span class="footer-nav-dir">&larr; Repository</span>
+      <span class="footer-nav-title">Back to VROOOM README</span>
+      <span class="footer-nav-sub">Build instructions, benchmarks &amp; docs</span>
+    </a>
+    <a class="footer-nav-card next" href="scheduling-and-caches.html">
+      <span class="footer-nav-dir">Next Chapter &rarr;</span>
+      <span class="footer-nav-title">2. Scheduling, Queues &amp; Caches</span>
+      <span class="footer-nav-sub">2-level super-tiles, free queues, Hi-Z, fast clears &amp; Compute</span>
+    </a>
+  </footer>
+
+  <div class="site-footnote">
+    VROOOM Explainer for Humans &middot; Open Source (Apache 2.0) &middot; Built with Three.js
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"
+          onerror="var s=document.createElement('script');s.src='https://unpkg.com/three@0.147.0/build/three.min.js';document.head.appendChild(s);"></script>
+  <script src="engine.js"></script>
+  <script src="scenes-intro.js"></script>
+</body>
+</html>

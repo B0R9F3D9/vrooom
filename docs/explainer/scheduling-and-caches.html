@@ -1,0 +1,237 @@
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VROOOM Explainer for Humans — 2. Scheduling, Queues &amp; Caches</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark">V</span>
+        <span>VROOOM <span class="brand-sub">Explainer for Humans</span></span>
+      </a>
+      <nav class="nav-chapters" aria-label="Chapters">
+        <a class="nav-link" href="index.html"><span class="nav-num">1</span> Intro &amp; Waves</a>
+        <a class="nav-link active" href="scheduling-and-caches.html"><span class="nav-num">2</span> Tiles &amp; Caches</a>
+        <a class="nav-link" href="raster-and-shaders.html"><span class="nav-num">3</span> Raster &amp; JIT</a>
+        <a class="nav-link" href="command-buffers.html"><span class="nav-num">4</span> Cmds &amp; Tail Calls</a>
+      </nav>
+      <div class="topbar-actions">
+        <button id="themeToggleBtn" class="theme-btn" type="button">Dark Mode</button>
+      </div>
+    </div>
+    <div class="progress-track"><div id="readingProgress" class="progress-fill"></div></div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-card">
+      <div class="hero-eyebrow">Chapter 2 of 4 &middot; Tiles, Queues &amp; Memory</div>
+      <h1>Scheduling, Queues &amp; Caches</h1>
+      <p class="hero-lead">
+        Rendering fast on 16+ CPU cores isn't about throwing mutexes at pixels—it's about never
+        letting two workers fight over the same square inch of screen, recycling memory in rings,
+        and skipping work you don't actually need to do.
+      </p>
+    </div>
+  </section>
+
+  <main class="scrolly-shell">
+    <div class="narrative-col">
+      <!-- STEP 2.1 -->
+      <article class="story-step is-active" data-scene="two-level-tiles" id="two-level-tiles">
+        <div class="step-header">
+          <span class="step-tag sky">2.1 &middot; 2-Level Tile Scheduling</span>
+        </div>
+        <h2>Divide and Conquer: Super-Tiles &amp; the Bitmask Tree</h2>
+        <p>
+          Like mobile tile-based GPUs (Mali, Adreno, Apple Silicon), VROOOM chops an up-to-8K
+          (<code>8192&times;8192</code>) render target into a neat two-level grid:
+        </p>
+        <ul>
+          <li><strong>Level 1 — Super-Tiles:</strong> Tunable <code>64&times;64</code> or <code>32&times;32</code> pixel squares (<code>VROOOM_SUPER_TILE</code>) indexed in cache-friendly <strong>Morton Z-order</strong>.</li>
+          <li><strong>Level 2 — 8&times;8 Tiles:</strong> Inside each <code>64&times;64</code> Super-Tile sit 64 classic <code>8&times;8</code> pixel tiles—each one matching a single <code>W = 64</code> fragment wave!</li>
+        </ul>
+        <p>
+          How does a hungry worker find a Super-Tile that has triangles waiting without scanning
+          16,384 slots? A lock-free <strong>L2 &rarr; L1 &rarr; L0 bitmask tree</strong>! One
+          <code>trailing_zeros()</code> on a single <code>u64</code> L2 root points straight to a
+          non-empty L1 word and down to a ready Super-Tile in nanoseconds.
+        </p>
+        <div class="callout gpu">
+          <strong class="callout-label">Exclusive Super-Tile Ownership</strong>
+          Only <em>one</em> worker can claim a Super-Tile at a time. That means zero locks and zero
+          atomics inside the tile color cache, depth buffer, Hi-Z table, or MSAA flags while shading!
+        </div>
+      </article>
+
+      <!-- STEP 2.2 -->
+      <article class="story-step" data-scene="free-queues-backpressure" id="free-queues-backpressure">
+        <div class="step-header">
+          <span class="step-tag butter">2.2 &middot; Free Queues &amp; Backpressure</span>
+        </div>
+        <h2>Free Wave Queues &amp; "Join the Party" Backpressure</h2>
+        <p>
+          As geometry workers transform triangles, they drop triangle indices into pre-allocated
+          <strong>512-byte <code>BinBlock</code>s</strong> (63 triangles per block = 4 exact
+          128-byte cache lines) pulled from a lock-free <code>MagazineIndexPool</code> free queue.
+          Once a raster worker finishes shading a bin block, it tosses the empty block right back
+          onto the yellow free-queue return loop.
+        </p>
+        <p>
+          What happens if geometry produces triangles faster than rasterizers can eat them—and the
+          fixed 65,536-block pool starts running low? Traditional drivers either stall to a crawl or
+          allocate gigabytes of RAM. VROOOM triggers <strong>Adaptive Backpressure ("Join the
+          Party")</strong>: geometry workers temporarily swap hats, jump over to the raster side,
+          and help drain backed-up tiles until the free queue refills!
+        </p>
+        <div class="callout humor">
+          <strong class="callout-label">Try the Button!</strong>
+          Hit <strong>"Trigger Backpressure Storm!"</strong> on the 3D stage to watch the peach
+          geometry workers flip into mint raster workers and rescue the queue.
+        </div>
+      </article>
+
+      <!-- STEP 2.3 -->
+      <article class="story-step" data-scene="cache-hierarchy" id="cache-hierarchy">
+        <div class="step-header">
+          <span class="step-tag mint">2.3 &middot; Cache Hierarchy</span>
+        </div>
+        <h2>Keeping Pixels &amp; Textures Out of Slow RAM</h2>
+        <p>
+          Hardware GPUs have dedicated on-chip SRAM tile memory and texture caches. VROOOM builds
+          a four-tier software cache pyramid tailored for CPU L1/L2/L3 caches:
+        </p>
+        <ul>
+          <li><strong>L1 <code>SuperTileCache</code>:</strong> Per-worker quad-linear <code>8&times;8</code> blocks (256 B each = 4 cache lines) so every 2&times;2 quad is 16 contiguous bytes.</li>
+          <li><strong><code>ScreenTileQuarterPool</code> (16 MiB):</strong> A unified 4-quarter planner persists hot Super-Tiles across multiple draw calls (supporting up to 8 MRTs + Depth/Stencil).</li>
+          <li><strong><code>SharedCachePool</code> (16 MiB, 64 KiB chunks):</strong> Handles overflow render targets <em>and</em> caches uncached read-only textures (like Android DMA-BUF gralloc buffers) with <strong>zero-atomic hit fast paths</strong> and <code>MADV_DONTNEED</code> reclamation.</li>
+        </ul>
+      </article>
+
+      <!-- STEP 2.4 -->
+      <article class="story-step" data-scene="hiz-fast-clear" id="hiz-fast-clear">
+        <div class="step-header">
+          <span class="step-tag rose">2.4 &middot; Hi-Z &amp; Fast Clears</span>
+        </div>
+        <h2>The Art of Doing Nothing: Hi-Z &amp; Fast Clears</h2>
+        <p>
+          The fastest pixel shader in the world is the one you never run. VROOOM steals two classic
+          GPU laziness tricks:
+        </p>
+        <ul>
+          <li>
+            <strong>Conservative Hi-Z (<code>HiZTable</code>):</strong> Every <code>8&times;8</code>
+            tile stores its conservative min/max depth bounds (cleverly XOR-encoded so OS
+            demand-zeroed pages decode to <code>(-&infin;, +&infin;)</code> without initialization!).
+            If a new triangle lies completely behind a tile's Hi-Z ceiling, VROOOM rejects the whole
+            tile before shading a single pixel.
+          </li>
+          <li>
+            <strong>Deferred Fast Clears (<code>FastClearPlane</code>):</strong> Calling
+            <code>vkCmdClearAttachments</code> or starting a <code>LOAD_OP_CLEAR</code> render pass
+            doesn't memset megabytes of RAM—it flips a single bit per tile and splats the clear
+            color lazily on first touch (or resolves untouched tiles cleanly at pass end).
+          </li>
+        </ul>
+        <div class="callout humor">
+          <strong class="callout-label">Play with the Controls</strong>
+          Toggle <strong>Hi-Z OFF</strong> on the right to see occluded triangles smash into the
+          tile floor, then click <strong>Sweep Fast Clear</strong> to reset the grid in one flash.
+        </div>
+      </article>
+
+      <!-- STEP 2.5 -->
+      <article class="story-step" data-scene="compute-vs-gs" id="compute-vs-gs">
+        <div class="step-header">
+          <span class="step-tag peach">2.5 &middot; Geometry &amp; Compute Units</span>
+        </div>
+        <h2>Vertex, Geometry &amp; Compute Workgroup Scheduling</h2>
+        <p>
+          Before a single pixel is shaded, <strong><code>ParallelGeomBatch</code></strong> fans
+          chunks of vertices out across worker threads in W-wide SIMD waves. It runs Vertex Shaders,
+          optional Geometry Shaders (including adjacency &amp; Transform Feedback), clips against 6
+          frustum + 8 clip-distance planes (up to 18 output vertices), and buckets survivors into
+          per-shard Super-Tile bins.
+        </p>
+        <p>
+          Meanwhile, compute dispatches run on dedicated per-worker <strong><code>ComputeUnit</code>s</strong>,
+          each armed with <strong>64 KiB of Local Data Share (LDS)</strong> and a <strong>2 MiB
+          coroutine spill slab</strong>. When a compute wave hits <code>OpControlBarrier</code>
+          (<code>barrier()</code> in GLSL), Cranelift cleanly suspends that wave into its spill
+          slot until every wave in the workgroup catches up—while keeping <code>subgroupBarrier()</code>
+          100% inline with zero yield!
+        </p>
+      </article>
+    </div>
+
+    <aside class="stage-col" aria-label="Interactive 3D Stage">
+      <div class="stage-frame">
+        <div id="stageCanvasWrap" class="stage-canvas-wrap"></div>
+        <div id="stageFallback" class="stage-fallback"></div>
+
+        <div class="stage-hud-top">
+          <div class="stage-badge">
+            <div id="stageKicker" class="stage-badge-kicker">SCENE 2.1</div>
+            <div id="stageTitle" class="stage-badge-title">Loading 3D Scene...</div>
+            <div id="stageSub" class="stage-badge-sub"></div>
+          </div>
+          <div class="stage-tools">
+            <button id="playPauseBtn" class="icon-btn" type="button">Pause</button>
+            <button id="resetCamBtn" class="icon-btn" type="button">Reset View</button>
+          </div>
+        </div>
+
+        <div id="sceneDots" class="scene-dots" aria-label="Jump to section"></div>
+
+        <div class="stage-hud-bottom">
+          <div id="stageControls" class="stage-controls"></div>
+          <div class="stage-legend-bar">
+            <div id="stageLegend" class="legend-items"></div>
+            <span class="stage-hint">Drag 3D view to orbit</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="chapter-footer">
+    <a class="footer-nav-card" href="index.html">
+      <span class="footer-nav-dir">&larr; Previous Chapter</span>
+      <span class="footer-nav-title">1. Intro, Waves &amp; Architecture</span>
+      <span class="footer-nav-sub">Threads vs. waves, 2&times;2 quads &amp; big picture</span>
+    </a>
+    <a class="footer-nav-card next" href="raster-and-shaders.html">
+      <span class="footer-nav-dir">Next Chapter &rarr;</span>
+      <span class="footer-nav-title">3. Rasterization &amp; JIT Magic</span>
+      <span class="footer-nav-sub">Edge math, pull barycentrics, Cranelift JIT &amp; SIMD image ops</span>
+    </a>
+  </footer>
+
+  <div class="site-footnote">
+    VROOOM Explainer for Humans &middot; Open Source (Apache 2.0) &middot; Built with Three.js
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"
+          onerror="var s=document.createElement('script');s.src='https://unpkg.com/three@0.147.0/build/three.min.js';document.head.appendChild(s);"></script>
+  <script src="engine.js"></script>
+  <script src="scenes-sched.js"></script>
+</body>
+</html>

@@ -1,0 +1,228 @@
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VROOOM Explainer for Humans — 4. Command Buffers &amp; Direct-Threaded Tail Calls</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark">V</span>
+        <span>VROOOM <span class="brand-sub">Explainer for Humans</span></span>
+      </a>
+      <nav class="nav-chapters" aria-label="Chapters">
+        <a class="nav-link" href="index.html"><span class="nav-num">1</span> Intro &amp; Waves</a>
+        <a class="nav-link" href="scheduling-and-caches.html"><span class="nav-num">2</span> Tiles &amp; Caches</a>
+        <a class="nav-link" href="raster-and-shaders.html"><span class="nav-num">3</span> Raster &amp; JIT</a>
+        <a class="nav-link active" href="command-buffers.html"><span class="nav-num">4</span> Cmds &amp; Tail Calls</a>
+      </nav>
+      <div class="topbar-actions">
+        <button id="themeToggleBtn" class="theme-btn" type="button">Dark Mode</button>
+      </div>
+    </div>
+    <div class="progress-track"><div id="readingProgress" class="progress-fill"></div></div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-card">
+      <div class="hero-eyebrow">Chapter 4 of 4 &middot; Command Streams &amp; CPU Speed</div>
+      <h1>Command Buffers &amp; Direct-Threaded Tail Calls</h1>
+      <p class="hero-lead">
+        Modern games and browsers fire tens of thousands of Vulkan commands every single frame.
+        Here is how VROOOM packs them like Lego bricks into aligned slabs, bakes raw function
+        pointers up front, and replays them using a direct-threaded tail-call trampoline.
+      </p>
+    </div>
+  </section>
+
+  <main class="scrolly-shell">
+    <div class="narrative-col">
+      <!-- STEP 4.1 -->
+      <article class="story-step is-active" data-scene="token-slabs" id="token-slabs">
+        <div class="step-header">
+          <span class="step-tag sky">4.1 &middot; TokenChunk Slabs</span>
+        </div>
+        <h2>Recording Without <code>malloc()</code>: 128 KiB <code>TokenChunk</code> Slabs</h2>
+        <p>
+          In Vulkan, apps record commands into a <code>VkCommandBuffer</code> on any thread, then
+          submit them later to a queue. Allocating a heap object per <code>vkCmdDraw</code> or
+          <code>vkCmdBindPipeline</code> would turn recording into allocator soup.
+        </p>
+        <p>
+          Instead, every command buffer starts with a single pre-allocated, <strong>64-byte-aligned
+          128 KiB <code>AlignedTokenSlab</code></strong> inside a <code>TokenChunk</code>. Each
+          recorded command snaps straight into the slab as:
+        </p>
+        <ul>
+          <li>A compact <strong>16-byte <code>TokenHeader</code></strong> (<code>handler</code>, <code>opcode</code>, <code>flags</code>, <code>byte_len</code>), followed by</li>
+          <li>An 8-byte-aligned <strong>inline POD payload</strong> (like <code>CmdDrawPayload</code> or <code>CmdBindPipelinePayload</code>).</li>
+        </ul>
+        <p>
+          Huge command buffers transparently chain extra 128 KiB slabs—and when you call
+          <code>reset()</code>, those slabs stay warm and ready for the next frame! If host memory
+          ever runs dry, <code>oom_or_overflow</code> latches cleanly so <code>vkEndCommandBuffer</code>
+          returns <code>VK_ERROR_OUT_OF_HOST_MEMORY</code>.
+        </p>
+      </article>
+
+      <!-- STEP 4.2 -->
+      <article class="story-step" data-scene="baked-fnptrs" id="baked-fnptrs">
+        <div class="step-header">
+          <span class="step-tag lavender">4.2 &middot; Baked Function Pointers</span>
+        </div>
+        <h2>Baking <code>CmdFnPtr</code> Once at Record Time</h2>
+        <p>
+          The textbook way to execute a command stream is a giant <code>while</code> loop with a
+          200-arm <code>match opcode</code> switch. That works, but CPUs hate predicting one shared
+          indirect jump for 200 different opcodes—and every command buffer replay pays the decode
+          tax over and over.
+        </p>
+        <p>
+          VROOOM flips the script: during <em>recording</em>, <code>TokenChunk</code> indexes a
+          compile-time static <code>CP_DISPATCH_TABLE[opcode]</code> <strong>once</strong> and
+          stamps the exact Rust handler function pointer (<code>CmdFnPtr</code>) directly into
+          <code>TokenHeader::handler</code>.
+        </p>
+        <div class="callout gpu">
+          <strong class="callout-label">Zero Bounds Checks on Replay</strong>
+          Immediately after the last written token in every slab, VROOOM writes a 16-byte
+          <code>CP_END_SLAB_FN</code> sentinel header. The executor doesn't even check
+          <code>pc &lt; end</code> per token—it just keeps jumping until the sentinel returns
+          <code>null</code>!
+        </div>
+      </article>
+
+      <!-- STEP 4.3 -->
+      <article class="story-step" data-scene="tail-calls" id="tail-calls">
+        <div class="step-header">
+          <span class="step-tag mint">4.3 &middot; Direct-Threaded Tail Calls</span>
+        </div>
+        <h2>Direct-Threaded Execution &amp; the Bounded Trampoline</h2>
+        <p>
+          At replay time, the Command Processor doesn't bounce back to a central switch loop after
+          every command. Instead, each hot handler (<code>cp_cmd_bind_pipeline</code>,
+          <code>cp_cmd_bind_descriptor_sets</code>, <code>cp_cmd_set_viewport</code>,
+          <code>cp_cmd_draw</code>...) computes <code>next_pc = pc + byte_len</code>, reads
+          <code>next_hdr.handler</code>, and <strong>jumps straight into the next handler</strong>!
+        </p>
+        <p>
+          Because each handler has its <em>own</em> indirect call site, the CPU's branch target
+          predictor learns real command sequences (like <em>BindPipeline &rarr; BindDescriptors
+          &rarr; PushConstants &rarr; Draw</em>) with uncanny accuracy.
+        </p>
+        <div class="callout humor">
+          <strong class="callout-label">Why the Trampoline?</strong>
+          Stable Rust doesn't yet guarantee arbitrary tail-call elimination (<code>become</code>),
+          so unbounded chaining could blow the stack on a 50,000-draw command buffer. VROOOM passes
+          a countdown <code>budget</code> (<code>MAX_CP_TAIL_CHAIN</code>): handlers hop directly
+          until <code>budget == 0</code>, then bounce smoothly back to the tiny outer trampoline to
+          reset the stack—relay racers who sensibly reset every lap!
+        </div>
+      </article>
+
+      <!-- STEP 4.4 -->
+      <article class="story-step" data-scene="lockfree-submit" id="lockfree-submit">
+        <div class="step-header">
+          <span class="step-tag butter">4.4 &middot; Zero-Lock Submit &amp; Descriptors</span>
+        </div>
+        <h2>From App Thread to CP Without a Single Lock Traffic Jam</h2>
+        <p>
+          Fast command buffers deserve an equally fast front door. VROOOM pairs its direct-threaded
+          replay with two lock-free speedups on the submission &amp; descriptor path:
+        </p>
+        <ul>
+          <li>
+            <strong><code>ConcurrentSlab</code> Lock-Free Pools:</strong> Hot descriptor pools
+            (<code>buffers</code>, <code>image_views</code>, <code>samplers</code>,
+            <code>desc_sets</code>, <code>desc_update_templates</code>) use a chunked generational
+            slab where lookups take just <strong>two acquire loads</strong> and a 24-bit generation
+            check—zero mutexes in <code>vkUpdateDescriptorSets</code>, templates, or push
+            descriptors!
+          </li>
+          <li>
+            <strong>2048-Slot Submit Ring &amp; Dekker Wakeups:</strong> <code>vkQueueSubmit</code>
+            batches command buffers into a lock-free ring, wakes the CP thread only when
+            <code>cp_sleeping</code> is actually set (with a <code>SeqCst</code> Dekker fence so
+            wakeups are never lost on ARM64), and tracks completion watermarks lock-free.
+          </li>
+        </ul>
+        <div class="callout code-note">
+          <strong class="callout-label">You Made It!</strong>
+          You now know how VROOOM turns everyday Rust + Cranelift into a lock-free, wide-wave,
+          tile-based Vulkan 1.4 GPU. Ready to poke at the real code? Head back to the repository
+          README or jump to any chapter above!
+        </div>
+      </article>
+    </div>
+
+    <aside class="stage-col" aria-label="Interactive 3D Stage">
+      <div class="stage-frame">
+        <div id="stageCanvasWrap" class="stage-canvas-wrap"></div>
+        <div id="stageFallback" class="stage-fallback"></div>
+
+        <div class="stage-hud-top">
+          <div class="stage-badge">
+            <div id="stageKicker" class="stage-badge-kicker">SCENE 4.1</div>
+            <div id="stageTitle" class="stage-badge-title">Loading 3D Scene...</div>
+            <div id="stageSub" class="stage-badge-sub"></div>
+          </div>
+          <div class="stage-tools">
+            <button id="playPauseBtn" class="icon-btn" type="button">Pause</button>
+            <button id="resetCamBtn" class="icon-btn" type="button">Reset View</button>
+          </div>
+        </div>
+
+        <div id="sceneDots" class="scene-dots" aria-label="Jump to section"></div>
+
+        <div class="stage-hud-bottom">
+          <div id="stageControls" class="stage-controls"></div>
+          <div class="stage-legend-bar">
+            <div id="stageLegend" class="legend-items"></div>
+            <span class="stage-hint">Drag 3D view to orbit</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="chapter-footer">
+    <a class="footer-nav-card" href="raster-and-shaders.html">
+      <span class="footer-nav-dir">&larr; Previous Chapter</span>
+      <span class="footer-nav-title">3. Rasterization &amp; JIT Magic</span>
+      <span class="footer-nav-sub">i128 edge math, pull barycentrics, Cranelift JIT &amp; SIMD ops</span>
+    </a>
+    <a class="footer-nav-card next" href="index.html">
+      <span class="footer-nav-dir">Back to Start &rarr;</span>
+      <span class="footer-nav-title">1. Meet VROOOM &amp; GPU Concepts</span>
+      <span class="footer-nav-sub">Revisit waves, 2&times;2 quads &amp; big-picture architecture</span>
+    </a>
+  </footer>
+
+  <div class="site-footnote">
+    VROOOM Explainer for Humans &middot; Open Source (Apache 2.0) &middot; Built with Three.js
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"
+          onerror="var s=document.createElement('script');s.src='https://unpkg.com/three@0.147.0/build/three.min.js';document.head.appendChild(s);"></script>
+  <script src="engine.js"></script>
+  <script src="scenes-cmd.js"></script>
+</body>
+</html>

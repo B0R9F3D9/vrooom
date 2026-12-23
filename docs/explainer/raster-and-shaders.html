@@ -1,0 +1,274 @@
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VROOOM Explainer for Humans — 3. Rasterization, Shading &amp; JIT Magic</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-mark">V</span>
+        <span>VROOOM <span class="brand-sub">Explainer for Humans</span></span>
+      </a>
+      <nav class="nav-chapters" aria-label="Chapters">
+        <a class="nav-link" href="index.html"><span class="nav-num">1</span> Intro &amp; Waves</a>
+        <a class="nav-link" href="scheduling-and-caches.html"><span class="nav-num">2</span> Tiles &amp; Caches</a>
+        <a class="nav-link active" href="raster-and-shaders.html"><span class="nav-num">3</span> Raster &amp; JIT</a>
+        <a class="nav-link" href="command-buffers.html"><span class="nav-num">4</span> Cmds &amp; Tail Calls</a>
+      </nav>
+      <div class="topbar-actions">
+        <button id="themeToggleBtn" class="theme-btn" type="button">Dark Mode</button>
+      </div>
+    </div>
+    <div class="progress-track"><div id="readingProgress" class="progress-fill"></div></div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-card">
+      <div class="hero-eyebrow">Chapter 3 of 4 &middot; Pixels, Math &amp; Machine Code</div>
+      <h1>Rasterization, Shading &amp; JIT Magic</h1>
+      <p class="hero-lead">
+        Once triangles land inside a Super-Tile, it's showtime: exact integer edge math turns
+        triangles into pixel masks, pull-model barycentrics feed Cranelift-compiled wide-wave
+        shaders, and specialized SIMD samplers &amp; ROPs paint the final frame.
+      </p>
+    </div>
+  </section>
+
+  <main class="scrolly-shell">
+    <div class="narrative-col">
+      <!-- STEP 3.1 -->
+      <article class="story-step is-active" data-scene="rasterization" id="rasterization">
+        <div class="step-header">
+          <span class="step-tag peach">3.1 &middot; Half-Space Rasterization</span>
+        </div>
+        <h2>Turning Triangles into Pixels (With <code>i128</code> Precision)</h2>
+        <p>
+          How do you decide whether a pixel center sits inside a triangle? You evaluate three
+          <strong>half-space edge equations</strong>—one per triangle edge. If all three signs agree
+          (with strict top-left tie-breaking so adjacent triangles never double-draw or leave gaps),
+          the pixel is covered!
+        </p>
+        <p>
+          In <code>vrooom-rast</code>, vertex coordinates snap to <strong>8-bit sub-pixel
+          precision</strong> (1/256th of a pixel) and edge determinants are computed in
+          <strong><code>i128</code></strong> so giant off-screen triangles up to &plusmn;32,000 px
+          never suffer integer overflow. The rasterizer is monomorphized into dedicated
+          <code>1&times;</code> and <code>4&times; MSAA</code> loops (including custom
+          <code>VK_EXT_sample_locations</code>) that evaluate an entire <code>8&times;8</code> tile
+          in SIMD!
+        </p>
+        <div class="callout gpu">
+          <strong class="callout-label">Try 4&times; MSAA!</strong>
+          Flip the toggle to <strong>4&times; MSAA Sub-Samples</strong> on the right: edge pixels
+          turn butter-yellow when only 1, 2, or 3 of their four sub-samples fall inside the
+          triangle.
+        </div>
+      </article>
+
+      <!-- STEP 3.2 -->
+      <article class="story-step" data-scene="barycentrics" id="barycentrics">
+        <div class="step-header">
+          <span class="step-tag lavender">3.2 &middot; Barycentrics &amp; Pull Interpolation</span>
+        </div>
+        <h2>Barycentric Weights &amp; Pull-Model Interpolation</h2>
+        <p>
+          Those same three edge equation values give you something magical for free: divide them by
+          the triangle's total signed area and you get <strong>barycentric coordinates</strong>
+          <code>(&lambda;<sub>0</sub>, &lambda;<sub>1</sub>, &lambda;<sub>2</sub>)</code>—literally
+          the area ratios of the three colored sub-triangles in the 3D scene!
+        </p>
+        <p>
+          Rather than pre-interpolating every vertex attribute (UVs, normals, colors, tangents) into
+          giant temporary buffers before running the fragment shader, VROOOM uses
+          <strong>pull-model interpolation</strong> (just like modern AMD/Apple GPUs):
+        </p>
+        <ul>
+          <li>Only the compact perspective-correct weights (using <code>1/w</code>) are handed to the fragment wave.</li>
+          <li>The fragment shader <em>pulls</em> only the attributes it actually reads—skipping dead varyings and respecting <code>Flat</code> (provoking vertex) and <code>NoPerspective</code> qualifiers cleanly.</li>
+        </ul>
+      </article>
+
+      <!-- STEP 3.3 -->
+      <article class="story-step" data-scene="spirv-lowering" id="spirv-lowering">
+        <div class="step-header">
+          <span class="step-tag mint">3.3 &middot; SPIR-V &rarr; Cranelift IR</span>
+        </div>
+        <h2>How SPIR-V Lowers into Wide-Wave Cranelift IR</h2>
+        <p>
+          Vulkan apps hand us portable <strong>SPIR-V</strong> bytecode written as if it ran on one
+          scalar pixel at a time. VROOOM's compiler (<code>vrooom-jit</code>) transforms that scalar
+          program into a wide-wave SIMD machine in four clean stages:
+        </p>
+        <ul>
+          <li>
+            <strong>1. Pre-Lowering SPIR-V Passes:</strong> Before Cranelift ever sees an
+            instruction, VROOOM folds specialization constants, inlines single-exit helper
+            functions, unrolls small constant loops, and builds a <strong><code>WaveTexPlan</code></strong>
+            that batches independent texture samples across all 16 strips into a single wave call.
+          </li>
+          <li>
+            <strong>2. Wave Prologue &amp; Strip Loop (<code>S = W / 4</code>):</strong> Uniform
+            state (workgroup IDs, descriptors, <code>TriangleSetup</code> planes) loads once in the
+            prologue. Then the compiled function loops over <code>W / 4</code> strips of 128-bit
+            <code>F32X4</code>/<code>I32X4</code> vectors—instantly skipping empty strips where
+            <code>(exec_mask &gt;&gt; (strip * 4)) &amp; 0xF == 0</code>. For fully-covered interior
+            <code>8&times;8</code> tiles, VROOOM even emits a specialized
+            <strong><code>entry_fn_full</code></strong> with zero mask checks!
+          </li>
+          <li>
+            <strong>3. Structured CFG, Masks &amp; Two-Phase <code>OpPhi</code>:</strong> Divergent
+            <code>if</code>/<code>else</code> branches and loops carry per-strip
+            <code>exec_mask</code> + <code>fs_killed_mask_var</code> (keeping demoted helper lanes
+            alive across <code>OpFunctionCall</code> for derivatives). Loop-carried
+            <code>OpPhi</code> nodes lower in two phases (snapshot all sources, then commit) so
+            cyclic register swaps like <code>(a, b) = (b, a)</code> never clobber each other.
+          </li>
+          <li>
+            <strong>4. Post-Egraph Splat Sinking &amp; Coroutines:</strong> Under high XMM/NEON
+            register pressure, a custom pass sinks hoisted uniform <code>splat(load)</code>s back
+            into the quad loop so x86-64 folds them into a single <code>vbroadcastss</code>
+            (<code>ld1r</code> on ARM64) with zero stack spills. Compute shaders with
+            <code>OpControlBarrier</code> automatically lower into resumable state-machine
+            coroutines backed by the 2 MiB spill slab!
+          </li>
+        </ul>
+        <div class="callout gpu">
+          <strong class="callout-label">Try the Mode Toggle!</strong>
+          Switch between <strong>Sparse Mask (Edge Tile)</strong>—where empty 2&times;2 strips get
+          skipped—and <strong>Full 8&times;8 Fast Entry</strong> (<code>entry_fn_full</code>) on the
+          3D stage!
+        </div>
+      </article>
+
+      <!-- STEP 3.4 -->
+      <article class="story-step" data-scene="shader-jit" id="shader-jit">
+        <div class="step-header">
+          <span class="step-tag butter">3.4 &middot; Cache &amp; W^X Arena</span>
+        </div>
+        <h2>SHA-256 Caching &amp; Shared W^X <code>JitArenaPool</code></h2>
+        <p>
+          Once Cranelift emits native <code>x86-64</code> (SSE2/AVX2+FMA) or <code>AArch64</code>
+          (NEON) bytes, VROOOM makes sure compilation stays fast and memory stays strictly bounded:
+        </p>
+        <ul>
+          <li><strong>SHA-256 Content-Addressed Cache:</strong> Duplicate pipelines hit the cache instantly by hashing <code>(stage, SPIR-V, entry point, spec constants, binding map, ISA)</code>.</li>
+          <li><strong>Shared W^X <code>JitArenaPool</code>:</strong> Relocated bytes live in segregated <code>RX</code>/<code>RO</code>/<code>RW</code> <code>mmap</code> slabs, and Cranelift's heavy <code>JITModule</code> metadata is dropped immediately (no leaking a module per shader!). Active pipelines hold <code>Arc</code>-refcounted <code>JitCodeLease</code> handles with double-buffered quiescent epoch reclamation.</li>
+        </ul>
+        <div class="callout humor">
+          <strong class="callout-label">Guardrails Included</strong>
+          VROOOM guards <code>INT_MIN / -1</code> and divide-by-zero against <code>SIGFPE</code>,
+          computes true floor-modulus <code>OpSMod</code>, and flushes AArch64 icaches with
+          <code>membarrier</code>—so wild shaders never crash your desktop.
+        </div>
+      </article>
+
+      <!-- STEP 3.5 -->
+      <article class="story-step" data-scene="samplers-and-rops" id="samplers-and-rops">
+        <div class="step-header">
+          <span class="step-tag sky">3.5 &middot; Monomorphized Fetch, JIT Samplers &amp; ROPs</span>
+        </div>
+        <h2>Monomorphized Texture Fetchers, JIT Samplers &amp; SIMD Backend Ops</h2>
+        <p>
+          Fast software rendering needs zero-branch SIMD at <em>both</em> ends of the fragment
+          pipeline—not just backend color/depth writes, but texture and image fetches too!
+        </p>
+        <ul>
+          <li>
+            <strong>Monomorphized Texture &amp; Image Fetch Kernels:</strong> Hot wave fetchers
+            like <code>vrooom_sample_wave_cached_rgba8&lt;BGRA, SRGB, LINEAR, ADDR_MODE&gt;</code>
+            and format decoders (<code>read_texel_fmt&lt;FMT&gt;</code>, <code>RGBA8</code>,
+            <code>BGRA8</code>, <code>SRGB</code>, hardware <code>fcvtl</code> FP16,
+            <code>A2B10G10R10</code>, <code>R8</code>, <code>A8</code>) are <strong>const-generic
+            monomorphized</strong> at Rust compile time. Inside the 64-pixel wave loop there are
+            <em>zero</em> runtime branches on swizzle, sRGB, filter, or repeat/clamp wrap mode!
+          </li>
+          <li>
+            <strong>Specialized Sampler JIT &amp; Rich Formats:</strong> Alongside monomorphized
+            wave fetchers, Cranelift compiles per-site specialized sampler helpers straight into
+            <code>JitArenaPool</code>, paired with <code>SharedCachePool</code> tile-cached hits,
+            seamless 3D cross-face cubemaps, ASTC, ETC2/EAC, and multi-plane YCbCr.
+          </li>
+          <li>
+            <strong>Full AVX2+FMA &harr; ARMv8.0-A NEON Backend Parity:</strong> 8-pixel
+            <code>fx16</code> wave blending (<code>ld4/st4</code> on NEON, AVX2 on x86-64), a
+            16,384-entry sRGB LUT (&le; 1 ULP), <strong><code>TileMsaa4</code> single-sample
+            packing</strong> (compressing identical opaque samples to <code>s0</code> and resolving
+            directly from cache), and exact <code>f64</code>-quantized <code>D16</code>/<code>D24</code>/<code>D32F</code>+<code>S8</code>
+            depth/stencil!
+          </li>
+        </ul>
+      </article>
+    </div>
+
+    <aside class="stage-col" aria-label="Interactive 3D Stage">
+      <div class="stage-frame">
+        <div id="stageCanvasWrap" class="stage-canvas-wrap"></div>
+        <div id="stageFallback" class="stage-fallback"></div>
+
+        <div class="stage-hud-top">
+          <div class="stage-badge">
+            <div id="stageKicker" class="stage-badge-kicker">SCENE 3.1</div>
+            <div id="stageTitle" class="stage-badge-title">Loading 3D Scene...</div>
+            <div id="stageSub" class="stage-badge-sub"></div>
+          </div>
+          <div class="stage-tools">
+            <button id="playPauseBtn" class="icon-btn" type="button">Pause</button>
+            <button id="resetCamBtn" class="icon-btn" type="button">Reset View</button>
+          </div>
+        </div>
+
+        <div id="sceneDots" class="scene-dots" aria-label="Jump to section"></div>
+
+        <div class="stage-hud-bottom">
+          <div id="stageControls" class="stage-controls"></div>
+          <div class="stage-legend-bar">
+            <div id="stageLegend" class="legend-items"></div>
+            <span class="stage-hint">Drag 3D view to orbit</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="chapter-footer">
+    <a class="footer-nav-card" href="scheduling-and-caches.html">
+      <span class="footer-nav-dir">&larr; Previous Chapter</span>
+      <span class="footer-nav-title">2. Scheduling, Queues &amp; Caches</span>
+      <span class="footer-nav-sub">Super-tiles, free queues, Hi-Z &amp; Compute Units</span>
+    </a>
+    <a class="footer-nav-card next" href="command-buffers.html">
+      <span class="footer-nav-dir">Next Chapter &rarr;</span>
+      <span class="footer-nav-title">4. Command Buffers &amp; Tail Calls</span>
+      <span class="footer-nav-sub">TokenChunk slabs, baked function pointers &amp; lock-free rings</span>
+    </a>
+  </footer>
+
+  <div class="site-footnote">
+    VROOOM Explainer for Humans &middot; Open Source (Apache 2.0) &middot; Built with Three.js
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"
+          onerror="var s=document.createElement('script');s.src='https://unpkg.com/three@0.147.0/build/three.min.js';document.head.appendChild(s);"></script>
+  <script src="engine.js"></script>
+  <script src="scenes-raster.js"></script>
+</body>
+</html>

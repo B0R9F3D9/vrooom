@@ -12,7 +12,7 @@
 - **Configurable Wide-Wave SIMD via Cranelift**: Logical wave widths (`W ∈ {4, 16, 64}` — 1 quad, 4×4 half-tile, or full 8×8 tile) lowered to 128-bit Cranelift `F32X4`/`I32X4` vectors, with 4× MSAA, Geometry Shaders, Transform Feedback, ASTC/ETC2/YCbCr, and `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`.
 - **Desktop & Android WSI**: Wayland (`VK_KHR_wayland_surface`, `zwp_linux_dmabuf_v1` + `wl_shm` fallback), X11/XCB (`VK_KHR_xcb_surface`, `MIT-SHM` + `xcb_put_image`), `VK_EXT_headless_surface` for CI/CTS, and Android 18 SP-HAL (`vulkan.vrooom.so`).
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture and milestone roadmap.
+See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture and milestone roadmap, or explore the interactive 3D [**VROOOM Explainer for Humans**](docs/explainer/index.html) (`docs/explainer/index.html` — built with Three.js, light/dark themes, and live GPU pipeline animations).
 
 ## Quick Start (Linux Host)
 
