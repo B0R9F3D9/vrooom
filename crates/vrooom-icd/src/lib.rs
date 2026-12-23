@@ -2292,6 +2292,9 @@ fn apply_drm_modifier_explicit_layout(img: &mut ImageState, layouts: &[sys::VkSu
                 total_end = total_end.max(lp.offset.saturating_add(psz));
             }
         }
+        // Plane 0 is sampled with the mip 0 stride; its offset is already part of plane_ptrs[0].
+        img.mip_strides[0] = img.plane_strides[0];
+        img.layer_stride = img.plane_layer_strides[0];
         img.alloc_size = total_end;
     }
 }
@@ -16568,4 +16571,37 @@ unsafe fn collect_as_build_entries(
         });
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_layout_sets_luma_stride_of_multiplane_image() {
+        let mut info: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
+        info.imageType = sys::VK_IMAGE_TYPE_2D;
+        info.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        info.extent = sys::VkExtent3D { width: 64, height: 32, depth: 1 };
+        info.mipLevels = 1;
+        info.arrayLayers = 1;
+        info.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+        let mut img = ImageState::new(&info);
+
+        let plane = |offset, row_pitch| sys::VkSubresourceLayout {
+            offset,
+            size: 0,
+            rowPitch: row_pitch,
+            arrayPitch: 0,
+            depthPitch: 0,
+        };
+        apply_drm_modifier_explicit_layout(&mut img, &[plane(4096, 256), plane(12288, 256)]);
+
+        assert_eq!(img.plane_offsets[..2], [4096, 12288]);
+        assert_eq!(img.plane_strides[..2], [256, 256]);
+        assert_eq!(img.mip_strides[0], 256);
+        assert_eq!(img.mip_offsets[0], 0);
+        assert_eq!(img.layer_stride, 256 * 32);
+        assert_eq!(img.alloc_size, 12288 + 256 * 16);
+    }
 }
