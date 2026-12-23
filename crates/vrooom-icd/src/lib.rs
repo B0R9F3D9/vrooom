@@ -3231,11 +3231,13 @@ impl VulkanDriver for VrooomDriver {
                 dp.driverID = 0;
                 write_vk_string(&mut dp.driverName, "VROOOM");
                 write_vk_string(&mut dp.driverInfo, &drv_info);
+                // Per Vulkan §4.1, must report 0.0.0.0 until a Khronos conformance
+                // submission is formally approved.
                 dp.conformanceVersion = sys::VkConformanceVersion {
-                    major: 1,
-                    minor: 4,
-                    subminor: 7,
-                    patch: 2,
+                    major: 0,
+                    minor: 0,
+                    subminor: 0,
+                    patch: 0,
                 };
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES => {
@@ -3590,11 +3592,13 @@ impl VulkanDriver for VrooomDriver {
                 p12.driverID = 0;
                 write_vk_string(&mut p12.driverName, "VROOOM");
                 write_vk_string(&mut p12.driverInfo, &drv_info);
+                // Per Vulkan §4.1, must report 0.0.0.0 until a Khronos conformance
+                // submission is formally approved.
                 p12.conformanceVersion = sys::VkConformanceVersion {
-                    major: 1,
-                    minor: 4,
-                    subminor: 7,
-                    patch: 2,
+                    major: 0,
+                    minor: 0,
+                    subminor: 0,
+                    patch: 0,
                 };
                 p12.denormBehaviorIndependence =
                     sys::VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
