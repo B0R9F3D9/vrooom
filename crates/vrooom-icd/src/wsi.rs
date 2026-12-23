@@ -354,8 +354,7 @@ impl SwapchainState {
         let count = requested_count.clamp(2, MAX_SWAPCHAIN_IMAGES as u32);
         let use_vsync = i32::from(
             present_mode == sys::VK_PRESENT_MODE_FIFO_KHR
-                || present_mode == sys::VK_PRESENT_MODE_FIFO_RELAXED_KHR
-                || present_mode == sys::VK_PRESENT_MODE_FIFO_LATEST_READY_EXT,
+                || present_mode == sys::VK_PRESENT_MODE_FIFO_RELAXED_KHR,
         );
         let opaque = i32::from(composite_alpha == sys::VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
         let force_shm = i32::from(
@@ -702,6 +701,11 @@ impl SwapchainState {
         }
     }
 
+    pub fn is_ext_timing_queue_full(&self) -> bool {
+        let t = self.timing.lock().unwrap();
+        t.timing_queue_size == 0 || t.past_ext.len() >= t.timing_queue_size
+    }
+
     pub fn record_present(
         &self,
         present_id: Option<u64>,
@@ -751,10 +755,10 @@ impl SwapchainState {
                 while t.past_ext.len() >= t.timing_queue_size {
                     t.past_ext.pop_front();
                 }
-                let domain = if time_domain_id == 2 {
-                    sys::VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT
-                } else {
-                    sys::VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT
+                let domain = match time_domain_id {
+                    2 => sys::VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT,
+                    3 => sys::VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT,
+                    _ => sys::VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT,
                 };
                 t.past_ext.push_back(PastTimingRecordExt {
                     present_id: present_id.unwrap_or(0),

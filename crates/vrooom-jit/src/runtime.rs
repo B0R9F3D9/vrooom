@@ -699,7 +699,8 @@ pub extern "C" fn vrooom_sinh_f32(x: f32) -> f32 {
     x.sinh()
 }
 pub extern "C" fn vrooom_cosh_f32(x: f32) -> f32 {
-    x.cosh()
+    // Match GLSL spec reference `(exp(x) + exp(-x)) / 2` so `|x| > ln(FLT_MAX)` overflows to +Inf.
+    (x.exp() + (-x).exp()) * 0.5
 }
 pub extern "C" fn vrooom_tanh_f32(x: f32) -> f32 {
     x.tanh()
@@ -711,7 +712,8 @@ pub extern "C" fn vrooom_acosh_f32(x: f32) -> f32 {
     x.acosh()
 }
 pub extern "C" fn vrooom_atanh_f32(x: f32) -> f32 {
-    x.atanh()
+    // Compute in f64 to avoid std `f32::atanh` cancellation error near x = -1 + eps.
+    (x as f64).atanh() as f32
 }
 pub extern "C" fn vrooom_round_f32(x: f32) -> f32 {
     x.round()

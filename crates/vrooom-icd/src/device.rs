@@ -3620,6 +3620,8 @@ struct CpState {
     active_has_uncached_rt: bool,
     active_color_count: usize,
     active_depth: ActiveAttachment,
+    active_depth_enabled: bool,
+    active_stencil_enabled: bool,
     active_depth_resolve: ActiveAttachment,
     active_stencil_resolve: ActiveAttachment,
     active_depth_resolve_mode: sys::VkResolveModeFlagBits,
@@ -6661,6 +6663,37 @@ impl CpTokenSink<'_> {
         } else {
             img.format
         };
+        if img.plane_count > 1 {
+            if let Some(p) = ImageState::plane_index_from_aspect(view.aspect_mask) {
+                let p = p.min((img.plane_count - 1) as usize);
+                let (pw, ph) = img.plane_dims(p);
+                let layer = view.base_layer.min(img.array_layers.saturating_sub(1));
+                let rem = img.array_layers.saturating_sub(layer).max(1);
+                let layer_count = if view.layer_count == u32::MAX || view.layer_count == 0 {
+                    rem
+                } else {
+                    view.layer_count.min(rem)
+                };
+                let layer_off = (layer as u64).saturating_mul(img.plane_layer_strides[p]);
+                let ptr = if img.plane_ptrs[p].is_null() || layer_off >= img.plane_sizes[p] {
+                    core::ptr::null_mut()
+                } else {
+                    unsafe { img.plane_ptrs[p].add(layer_off as usize) }
+                };
+                return ActiveAttachment {
+                    ptr,
+                    width: pw,
+                    height: ph,
+                    row_stride: img.plane_strides[p],
+                    bpp: img.plane_bpps[p].max(1) as u32,
+                    format: fmt,
+                    layer_stride: img.plane_layer_strides[p],
+                    layer_count,
+                    samples: 1,
+                    sample_stride: 0,
+                };
+            }
+        }
         let (mw, mh) = if img.is_block_texel_view(fmt) {
             (
                 ImageState::mip_dim(img.width, mip).div_ceil(img.block_w.max(1) as u32),
@@ -6778,6 +6811,8 @@ impl CpTokenSink<'_> {
         self.state.active_has_uncached_rt = false;
         self.state.active_color_count = 0;
         self.state.active_depth = ActiveAttachment::default();
+        self.state.active_depth_enabled = false;
+        self.state.active_stencil_enabled = false;
         self.state.active_depth_resolve = ActiveAttachment::default();
         self.state.active_stencil_resolve = ActiveAttachment::default();
         self.state.active_depth_resolve_mode = sys::VK_RESOLVE_MODE_NONE;
@@ -6834,6 +6869,8 @@ impl CpTokenSink<'_> {
             if ds_idx < fb.attachment_count {
                 let dv = fb.attachments[ds_idx];
                 self.state.active_depth = self.resolve_image_view(dv);
+                self.state.active_depth_enabled = !self.state.active_depth.ptr.is_null();
+                self.state.active_stencil_enabled = !self.state.active_depth.ptr.is_null();
                 if self
                     .resolve_view_image(dv)
                     .is_some_and(|im| im.is_uncached_external)
@@ -8470,7 +8507,8 @@ impl CpTokenSink<'_> {
                 }
             }
         }
-        self.state.active_depth = if p.has_depth != 0 {
+        let has_ds_view = p.has_depth != 0 || p.has_stencil != 0;
+        self.state.active_depth = if has_ds_view {
             let dvh = GenHandle(p.depth_image_view);
             let att = self.resolve_image_view(dvh);
             max_w = max_w.max(att.width);
@@ -8485,6 +8523,9 @@ impl CpTokenSink<'_> {
         } else {
             ActiveAttachment::default()
         };
+        self.state.active_depth_enabled = p.has_depth != 0 && !self.state.active_depth.ptr.is_null();
+        self.state.active_stencil_enabled =
+            p.has_stencil != 0 && !self.state.active_depth.ptr.is_null();
         self.state.active_depth_resolve = ActiveAttachment::default();
         self.state.active_stencil_resolve = ActiveAttachment::default();
         self.state.active_depth_resolve_mode = sys::VK_RESOLVE_MODE_NONE;
@@ -8526,10 +8567,12 @@ impl CpTokenSink<'_> {
             && p.color_image_views[0] != 0
             && p.color_store_ops[0] == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32;
         self.state.active_depth_discard_on_end = !is_suspending
-            && p.has_depth != 0
-            && (!format_has_depth(self.state.active_depth.format)
+            && has_ds_view
+            && (!self.state.active_depth_enabled
+                || !format_has_depth(self.state.active_depth.format)
                 || p.depth_store_op == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32)
-            && (!format_has_stencil(self.state.active_depth.format)
+            && (!self.state.active_stencil_enabled
+                || !format_has_stencil(self.state.active_depth.format)
                 || p.stencil_store_op == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32);
         let mut dyn_transient_mask = 0u8;
         let mut dyn_clear_mask = 0u8;
@@ -8747,13 +8790,18 @@ impl CpTokenSink<'_> {
                 }
             }
         }
-        if p.has_depth != 0 {
-            let clear_d = !is_resuming && p.depth_load_op == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32;
-            let clear_s =
-                !is_resuming && p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32;
+        if has_ds_view {
+            let clear_d = !is_resuming
+                && p.has_depth != 0
+                && p.depth_load_op == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32;
+            let clear_s = !is_resuming
+                && p.has_stencil != 0
+                && p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32;
             if clear_d || clear_s {
                 let clear_s_eff = clear_s
-                    || (clear_d && p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32);
+                    || (clear_d
+                        && p.has_stencil != 0
+                        && p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32);
                 let cs_eff = if clear_s { p.clear_stencil } else { 0 };
                 let d_ptr = self.state.active_depth.ptr;
                 let d_aliased = !d_ptr.is_null()
@@ -10207,6 +10255,8 @@ impl CpTokenSink<'_> {
         self.state.active_has_uncached_rt = false;
         self.state.active_color_count = 0;
         self.state.active_depth = ActiveAttachment::default();
+        self.state.active_depth_enabled = false;
+        self.state.active_stencil_enabled = false;
         self.state.active_depth_resolve = ActiveAttachment::default();
         self.state.active_stencil_resolve = ActiveAttachment::default();
         self.state.active_depth_resolve_mode = sys::VK_RESOLVE_MODE_NONE;
@@ -11096,10 +11146,12 @@ impl CpTokenSink<'_> {
                     dst_state.line_stipple_factor = eff_stipple_factor.max(1);
                     dst_state.line_stipple_pattern = eff_stipple_pattern;
                     dst_state.logic_op = eff_logic_op;
-                    dst_state.depth_test_enable = eff_depth_test;
-                    dst_state.depth_write_enable = eff_depth_write;
+                    dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
+                    dst_state.depth_write_enable =
+                        eff_depth_write && self.state.active_depth_enabled;
                     dst_state.depth_compare_op = eff_depth_cmp;
-                    dst_state.stencil_test_enable = eff_stencil_test;
+                    dst_state.stencil_test_enable =
+                        eff_stencil_test && self.state.active_stencil_enabled;
                     dst_state.stencil_front = eff_stencil_front;
                     dst_state.stencil_back = eff_stencil_back;
                     dst_state.occlusion_query_counter =
@@ -11135,10 +11187,10 @@ impl CpTokenSink<'_> {
                     dst_state.ds_wave_fn = if !self.state.active_depth.ptr.is_null() {
                         resolve_ds_wave_fn(
                             self.state.active_depth.format,
-                            eff_depth_test,
-                            eff_depth_write,
+                            dst_state.depth_test_enable,
+                            dst_state.depth_write_enable,
                             eff_depth_cmp,
-                            eff_stencil_test,
+                            dst_state.stencil_test_enable,
                         )
                     } else {
                         None
@@ -13865,10 +13917,10 @@ impl CpTokenSink<'_> {
             } else {
                 pipe.logic_op
             };
-            dst_state.depth_test_enable = eff_depth_test;
-            dst_state.depth_write_enable = eff_depth_write;
+            dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
+            dst_state.depth_write_enable = eff_depth_write && self.state.active_depth_enabled;
             dst_state.depth_compare_op = eff_depth_cmp;
-            dst_state.stencil_test_enable = eff_stencil_test;
+            dst_state.stencil_test_enable = eff_stencil_test && self.state.active_stencil_enabled;
             dst_state.stencil_front = eff_stencil_front;
             dst_state.stencil_back = eff_stencil_back;
             let view_ord = self.state.current_view_ord;
@@ -13906,10 +13958,10 @@ impl CpTokenSink<'_> {
             dst_state.ds_wave_fn = if !dst_state.depth_target.ptr.is_null() {
                 resolve_ds_wave_fn(
                     dst_state.depth_target.format,
-                    eff_depth_test,
-                    eff_depth_write,
+                    dst_state.depth_test_enable,
+                    dst_state.depth_write_enable,
                     eff_depth_cmp,
-                    eff_stencil_test,
+                    dst_state.stencil_test_enable,
                 )
             } else {
                 None
@@ -16127,6 +16179,8 @@ impl VrooomDevice {
                     active_has_uncached_rt: false,
                     active_color_count: 0,
                     active_depth: ActiveAttachment::default(),
+                    active_depth_enabled: false,
+                    active_stencil_enabled: false,
                     active_depth_resolve: ActiveAttachment::default(),
                     active_stencil_resolve: ActiveAttachment::default(),
                     active_depth_resolve_mode: sys::VK_RESOLVE_MODE_NONE,

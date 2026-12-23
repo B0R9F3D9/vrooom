@@ -1241,7 +1241,7 @@ unsafe fn read_texel_fmt<const FMT: u32>(p: *const u8) -> [f32; 4] {
         VK_FORMAT_D32_SFLOAT => [core::ptr::read_unaligned(p as *const f32), 0.0, 0.0, 1.0],
         VK_FORMAT_D24_UNORM_S8_UINT => {
             let v = core::ptr::read_unaligned(p as *const u32) & 0x00FF_FFFF;
-            [(v as f32) * (1.0 / 16_777_215.0), 0.0, 0.0, 1.0]
+            [((v as f64) / 16_777_215.0) as f32, 0.0, 0.0, 1.0]
         }
         VK_FORMAT_D16_UNORM => {
             let v = core::ptr::read_unaligned(p as *const u16);
@@ -13192,11 +13192,11 @@ pub extern "C" fn vrooom_image_query_lod_quad(
         let rx = dudx[lane] * dudx[lane] + dvdx[lane] * dvdx[lane] + dwdx[lane] * dwdx[lane];
         let ry = dudy[lane] * dudy[lane] + dvdy[lane] * dvdy[lane] + dwdy[lane] * dwdy[lane];
         let rho_sq = rx.max(ry);
-        let raw_lambda = if rho_sq <= 1e-20 {
-            0.0
+        let raw_lambda = if rho_sq <= 0.0 {
+            f32::NEG_INFINITY
         } else {
-            0.5 * rho_sq.log2()
-        } + samp.mip_lod_bias;
+            0.5 * rho_sq.log2() + samp.mip_lod_bias
+        };
         let clamped = raw_lambda.clamp(samp_min_lod, samp_max_lod).clamp(0.0, max_mip);
         // Vulkan Spec §16.9.2: for VK_SAMPLER_MIPMAP_MODE_NEAREST, OpImageQueryLod.x returns
         // the integer mip level `d_l = clamp(ceil(lambda_prime + 0.5) - 1, 0, max_mip)`.

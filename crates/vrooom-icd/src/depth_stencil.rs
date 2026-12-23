@@ -77,10 +77,15 @@ pub const fn cached_depth_tile_layout(format: sys::VkFormat, samples: u32) -> Op
     }
 }
 
-const D24_MAX: f32 = 16_777_215.0; // (1 << 24) - 1
-const D24_INV: f32 = 1.0 / D24_MAX;
+const D24_MAX_F64: f64 = 16_777_215.0; // (1 << 24) - 1 (not exact in f32!)
+const D24_INV_F64: f64 = 1.0 / D24_MAX_F64;
 const D16_MAX: f32 = 65_535.0;
 const D16_INV: f32 = 1.0 / D16_MAX;
+
+#[inline(always)]
+fn d24_to_f32(raw: u32) -> f32 {
+    (((raw & 0x00FF_FFFF) as f64) * D24_INV_F64) as f32
+}
 
 /// Per-face Vulkan stencil state (`front` or `back`).
 #[derive(Copy, Clone, Debug)]
@@ -163,7 +168,7 @@ pub fn depth_stencil_bpp(fmt: sys::VkFormat) -> Option<u32> {
 
 #[inline]
 pub fn quantize_d24(z: f32) -> u32 {
-    (((z.clamp(0.0, 1.0) as f64) * (D24_MAX as f64) + 0.5) as u32).min(0x00FF_FFFF)
+    (((z.clamp(0.0, 1.0) as f64) * D24_MAX_F64).round_ties_even() as u32).min(0x00FF_FFFF)
 }
 
 #[inline]
@@ -177,7 +182,7 @@ pub fn quantize_d16(z: f32) -> u16 {
 fn quantize_depth_const<const FMT: u32>(z: f32) -> f32 {
     match FMT {
         sys::VK_FORMAT_D24_UNORM_S8_UINT | sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
-            (quantize_d24(z) as f32) * D24_INV
+            d24_to_f32(quantize_d24(z))
         }
         sys::VK_FORMAT_D16_UNORM | sys::VK_FORMAT_D16_UNORM_S8_UINT => {
             (quantize_d16(z) as f32) * D16_INV
@@ -190,7 +195,7 @@ fn quantize_depth_const<const FMT: u32>(z: f32) -> f32 {
 pub fn quantize_depth_for_format(format: sys::VkFormat, z: f32) -> f32 {
     match format {
         sys::VK_FORMAT_D24_UNORM_S8_UINT | sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
-            (quantize_d24(z) as f32) * D24_INV
+            d24_to_f32(quantize_d24(z))
         }
         sys::VK_FORMAT_D16_UNORM | sys::VK_FORMAT_D16_UNORM_S8_UINT => {
             (quantize_d16(z) as f32) * D16_INV
@@ -229,11 +234,11 @@ pub unsafe fn read_depth_stencil_sample(
         // Primary packed 24-bit Z + 8-bit Stencil: [23:0] = D24_UNORM, [31:24] = S8_UINT
         sys::VK_FORMAT_D24_UNORM_S8_UINT => {
             let v = core::ptr::read_unaligned(p as *const u32);
-            (((v & 0x00FF_FFFF) as f32) * D24_INV, (v >> 24) as u8)
+            (d24_to_f32(v), (v >> 24) as u8)
         }
         sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
             let v = core::ptr::read_unaligned(p as *const u32);
-            (((v & 0x00FF_FFFF) as f32) * D24_INV, 0)
+            (d24_to_f32(v), 0)
         }
         sys::VK_FORMAT_D32_SFLOAT => (core::ptr::read_unaligned(p as *const f32), 0),
         sys::VK_FORMAT_D32_SFLOAT_S8_UINT => (core::ptr::read_unaligned(p as *const f32), *p.add(4)),
@@ -998,7 +1003,7 @@ const fn ds_fmt_has_stencil<const FMT: u32>() -> bool {
 unsafe fn read_depth_const<const FMT: u32>(p: *const u8) -> f32 {
     match FMT {
         sys::VK_FORMAT_D24_UNORM_S8_UINT | sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
-            ((core::ptr::read_unaligned(p as *const u32) & 0x00FF_FFFF) as f32) * D24_INV
+            d24_to_f32(core::ptr::read_unaligned(p as *const u32))
         }
         sys::VK_FORMAT_D32_SFLOAT | sys::VK_FORMAT_D32_SFLOAT_S8_UINT => {
             core::ptr::read_unaligned(p as *const f32)
@@ -1042,7 +1047,7 @@ unsafe fn read_ds_const<const FMT: u32>(p: *const u8) -> (f32, u8) {
     match FMT {
         sys::VK_FORMAT_D24_UNORM_S8_UINT => {
             let v = core::ptr::read_unaligned(p as *const u32);
-            (((v & 0x00FF_FFFF) as f32) * D24_INV, (v >> 24) as u8)
+            (d24_to_f32(v), (v >> 24) as u8)
         }
         sys::VK_FORMAT_D32_SFLOAT_S8_UINT => (core::ptr::read_unaligned(p as *const f32), *p.add(4)),
         sys::VK_FORMAT_D16_UNORM_S8_UINT => {
@@ -1826,7 +1831,12 @@ unsafe fn avx2_quantize_d24(z: core::arch::x86_64::__m256) -> core::arch::x86_64
     let zero = _mm256_setzero_ps();
     let one = _mm256_set1_ps(1.0);
     let zc = _mm256_min_ps(_mm256_max_ps(z, zero), one);
-    let q = _mm256_cvtps_epi32(_mm256_mul_ps(zc, _mm256_set1_ps(D24_MAX)));
+    let scale = _mm256_set1_pd(D24_MAX_F64);
+    let lo_f = _mm256_castps256_ps128(zc);
+    let hi_f = _mm256_extractf128_ps::<1>(zc);
+    let lo_q = _mm256_cvtpd_epi32(_mm256_mul_pd(_mm256_cvtps_pd(lo_f), scale));
+    let hi_q = _mm256_cvtpd_epi32(_mm256_mul_pd(_mm256_cvtps_pd(hi_f), scale));
+    let q = _mm256_set_m128i(hi_q, lo_q);
     _mm256_min_epi32(_mm256_max_epi32(q, _mm256_setzero_si256()), _mm256_set1_epi32(0x00FF_FFFF))
 }
 
@@ -1992,7 +2002,12 @@ unsafe fn neon_cmp_u16(
 unsafe fn neon_quantize_d24(z: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::uint32x4_t {
     use core::arch::aarch64::*;
     let zc = vminnmq_f32(vmaxnmq_f32(z, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
-    vminq_u32(vcvtnq_u32_f32(vmulq_n_f32(zc, D24_MAX)), vdupq_n_u32(0x00FF_FFFF))
+    let scale = vdupq_n_f64(D24_MAX_F64);
+    let lo_d = vmulq_f64(vcvt_f64_f32(vget_low_f32(zc)), scale);
+    let hi_d = vmulq_f64(vcvt_f64_f32(vget_high_f32(zc)), scale);
+    let lo_u = vmovn_u64(vcvtnq_u64_f64(lo_d));
+    let hi_u = vmovn_u64(vcvtnq_u64_f64(hi_d));
+    vminq_u32(vcombine_u32(lo_u, hi_u), vdupq_n_u32(0x00FF_FFFF))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2170,8 +2185,8 @@ pub unsafe fn early_z_tile_32(
             (src_z_raw, f32::from_bits(tile.0[tlane]))
         } else {
             (
-                (quantize_d24(src_z_raw) as f32) * D24_INV,
-                ((tile.0[tlane] & 0x00FF_FFFF) as f32) * D24_INV,
+                d24_to_f32(quantize_d24(src_z_raw)),
+                d24_to_f32(tile.0[tlane]),
             )
         };
         if depth_compare(cmp, src_z, dst_z) {
@@ -2988,8 +3003,8 @@ unsafe fn ds_tile_d24_avx2<const PRESERVE_STENCIL: bool>(
             DepthTileSummary {
                 surviving_mask: live_mask,
                 wrote_any_depth: true,
-                written_z_min: (lo as f32) * D24_INV,
-                written_z_max: (hi as f32) * D24_INV,
+                written_z_min: d24_to_f32(lo as u32),
+                written_z_max: d24_to_f32(hi as u32),
                 written_depth_count: write_cnt,
             },
             true,
@@ -3028,7 +3043,7 @@ unsafe fn ds_tile_d24_avx2<const PRESERVE_STENCIL: bool>(
     let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
     let (written_z_min, written_z_max) = if write_cnt > 0 {
         let (lo, hi) = hmin_hmax_256_i32(vmin, vmax);
-        ((lo as f32) * D24_INV, (hi as f32) * D24_INV)
+        (d24_to_f32(lo as u32), d24_to_f32(hi as u32))
     } else {
         (f32::INFINITY, f32::NEG_INFINITY)
     };
@@ -3235,8 +3250,8 @@ unsafe fn ds_tile_d24_neon<const PRESERVE_STENCIL: bool>(
             DepthTileSummary {
                 surviving_mask: live_mask,
                 wrote_any_depth: true,
-                written_z_min: (vminvq_u32(vmin) as f32) * D24_INV,
-                written_z_max: (vmaxvq_u32(vmax) as f32) * D24_INV,
+                written_z_min: d24_to_f32(vminvq_u32(vmin)),
+                written_z_max: d24_to_f32(vmaxvq_u32(vmax)),
                 written_depth_count: write_cnt,
             },
             true,
@@ -3274,7 +3289,7 @@ unsafe fn ds_tile_d24_neon<const PRESERVE_STENCIL: bool>(
     }
     let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
     let (written_z_min, written_z_max) = if write_cnt > 0 {
-        ((vminvq_u32(vmin) as f32) * D24_INV, (vmaxvq_u32(vmax) as f32) * D24_INV)
+        (d24_to_f32(vminvq_u32(vmin)), d24_to_f32(vmaxvq_u32(vmax)))
     } else {
         (f32::INFINITY, f32::NEG_INFINITY)
     };
@@ -3557,7 +3572,7 @@ pub unsafe fn ds_wave_tile_32(
             let src_z = if is_d32 {
                 src_z_raw
             } else {
-                (quantize_d24(src_z_raw) as f32) * D24_INV
+                d24_to_f32(quantize_d24(src_z_raw))
             };
             let slot = &mut tile.0[tlane];
             let pass = if early_z_passed || eff_cmp == sys::VK_COMPARE_OP_ALWAYS {
@@ -3566,7 +3581,7 @@ pub unsafe fn ds_wave_tile_32(
                 let dst_z = if is_d32 {
                     f32::from_bits(*slot)
                 } else {
-                    ((*slot & 0x00FF_FFFF) as f32) * D24_INV
+                    d24_to_f32(*slot)
                 };
                 depth_compare(eff_cmp, src_z, dst_z)
             };
@@ -3663,7 +3678,7 @@ pub unsafe fn ds_wave_tile_32(
         }
         let slot = &mut tile.0[tlane];
         let v = *slot;
-        let dst_z = ((v & 0x00FF_FFFF) as f32) * D24_INV;
+        let dst_z = d24_to_f32(v);
         let dst_s = (v >> 24) as u8;
         let ref_u8 = if let Some(sr) = out_stencil_ref {
             (sr[lane] & 0xFF) as u8
@@ -3681,7 +3696,7 @@ pub unsafe fn ds_wave_tile_32(
         }
         let src_z_raw = out_depth[lane];
         let src_z_d24 = quantize_d24(src_z_raw);
-        let src_z = (src_z_d24 as f32) * D24_INV;
+        let src_z = d24_to_f32(src_z_d24);
         let depth_pass = if depth_test {
             if early_z_passed {
                 true
@@ -4293,8 +4308,8 @@ pub unsafe fn early_z_tile_msaa4(
                 (z_center_clamped, f32::from_bits(tile.0[s0_idx]))
             } else {
                 (
-                    (quantize_d24(z_center_clamped) as f32) * D24_INV,
-                    ((tile.0[s0_idx] & 0x00FF_FFFF) as f32) * D24_INV,
+                    d24_to_f32(quantize_d24(z_center_clamped)),
+                    d24_to_f32(tile.0[s0_idx]),
                 )
             };
             if depth_compare(cmp, src_z, dst_z) {
@@ -4315,8 +4330,8 @@ pub unsafe fn early_z_tile_msaa4(
                 (src_z_raw, f32::from_bits(tile.0[slot_idx]))
             } else {
                 (
-                    (quantize_d24(src_z_raw) as f32) * D24_INV,
-                    ((tile.0[slot_idx] & 0x00FF_FFFF) as f32) * D24_INV,
+                    d24_to_f32(quantize_d24(src_z_raw)),
+                    d24_to_f32(tile.0[slot_idx]),
                 )
             };
             if depth_compare(cmp, src_z, dst_z) {
@@ -4444,7 +4459,7 @@ pub unsafe fn ds_wave_tile_msaa4(
             let z_center = if is_d32 {
                 z_center_clamped
             } else {
-                (quantize_d24(z_center_clamped) as f32) * D24_INV
+                d24_to_f32(quantize_d24(z_center_clamped))
             };
 
             // Fast packed-Z path for full-coverage flat-Z (or FS-written depth) pixels!
@@ -4455,7 +4470,7 @@ pub unsafe fn ds_wave_tile_msaa4(
                     let dst_z = if is_d32 {
                         f32::from_bits(tile.0[s0_idx])
                     } else {
-                        ((tile.0[s0_idx] & 0x00FF_FFFF) as f32) * D24_INV
+                        d24_to_f32(tile.0[s0_idx])
                     };
                     depth_compare(eff_cmp, z_center, dst_z)
                 };
@@ -4514,7 +4529,7 @@ pub unsafe fn ds_wave_tile_msaa4(
                 let src_z = if is_d32 {
                     src_z_raw
                 } else {
-                    (quantize_d24(src_z_raw) as f32) * D24_INV
+                    d24_to_f32(quantize_d24(src_z_raw))
                 };
                 sample_z[s] = src_z;
                 let pass = if early_z_passed || eff_cmp == sys::VK_COMPARE_OP_ALWAYS {
@@ -4524,7 +4539,7 @@ pub unsafe fn ds_wave_tile_msaa4(
                     let dst_z = if is_d32 {
                         f32::from_bits(tile.0[idx])
                     } else {
-                        ((tile.0[idx] & 0x00FF_FFFF) as f32) * D24_INV
+                        d24_to_f32(tile.0[idx])
                     };
                     depth_compare(eff_cmp, src_z, dst_z)
                 };
@@ -4653,7 +4668,7 @@ pub unsafe fn ds_wave_tile_msaa4(
         let z_center = if is_d32 {
             z_center_clamped
         } else {
-            (quantize_d24(z_center_clamped) as f32) * D24_INV
+            d24_to_f32(quantize_d24(z_center_clamped))
         };
 
         // Fast path for depth-fail-preserving stencil writes (`compareOp == ALWAYS`,
@@ -4667,7 +4682,7 @@ pub unsafe fn ds_wave_tile_msaa4(
                     let dst_z = if is_d32 {
                         f32::from_bits(tile.0[s0_idx])
                     } else {
-                        ((tile.0[s0_idx] & 0x00FF_FFFF) as f32) * D24_INV
+                        d24_to_f32(tile.0[s0_idx])
                     };
                     depth_compare(eff_depth_cmp, z_center, dst_z)
                 };
@@ -4739,7 +4754,7 @@ pub unsafe fn ds_wave_tile_msaa4(
                 let src_z = if is_d32 {
                     src_z_raw
                 } else {
-                    (quantize_d24(src_z_raw) as f32) * D24_INV
+                    d24_to_f32(quantize_d24(src_z_raw))
                 };
                 sample_z[s] = src_z;
                 let pass = if early_z_passed || eff_depth_cmp == sys::VK_COMPARE_OP_ALWAYS {
@@ -4749,7 +4764,7 @@ pub unsafe fn ds_wave_tile_msaa4(
                     let dst_z = if is_d32 {
                         f32::from_bits(tile.0[idx])
                     } else {
-                        ((tile.0[idx] & 0x00FF_FFFF) as f32) * D24_INV
+                        d24_to_f32(tile.0[idx])
                     };
                     depth_compare(eff_depth_cmp, src_z, dst_z)
                 };
@@ -4852,7 +4867,7 @@ pub unsafe fn ds_wave_tile_msaa4(
                     stencil_tile.as_deref().map_or(0, |st| st.0[idx]),
                 )
             } else {
-                (((v & 0x00FF_FFFF) as f32) * D24_INV, (v >> 24) as u8)
+                (d24_to_f32(v), (v >> 24) as u8)
             };
             if !stencil_compare(stencil_face.compare_op, ref_u8, dst_s, cmp_mask) {
                 let op_val = apply_stencil_op(stencil_face.fail_op, dst_s, ref_u8);
@@ -4877,7 +4892,7 @@ pub unsafe fn ds_wave_tile_msaa4(
             let src_z = if is_d32 {
                 src_z_raw
             } else {
-                (quantize_d24(src_z_raw) as f32) * D24_INV
+                d24_to_f32(quantize_d24(src_z_raw))
             };
             let depth_pass = if depth_test {
                 if early_z_passed {
@@ -5355,7 +5370,7 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
                         sys::VK_FORMAT_D32_SFLOAT => (f32::from_bits(word), 0u8),
                         sys::VK_FORMAT_D32_SFLOAT_S8_UINT => (f32::from_bits(word), s8),
                         sys::VK_FORMAT_D24_UNORM_S8_UINT => {
-                            (((word & 0x00FF_FFFF) as f32) * D24_INV, (word >> 24) as u8)
+                            (d24_to_f32(word), (word >> 24) as u8)
                         }
                         sys::VK_FORMAT_S8_UINT => (1.0, s8),
                         sys::VK_FORMAT_D16_UNORM => (((word & 0xFFFF) as f32) * D16_INV, 0u8),
@@ -5363,7 +5378,7 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
                             ((word & 0xFFFF) as f32) * D16_INV,
                             ((word >> 16) & 0xFF) as u8,
                         ),
-                        _ => (((word & 0x00FF_FFFF) as f32) * D24_INV, 0u8),
+                        _ => (d24_to_f32(word), 0u8),
                     };
                     write_depth_stencil_sample(dst, ux, uy, 0, do_d, cd, do_s, cs);
                     continue;
@@ -6563,7 +6578,7 @@ mod tests {
                 3 => 1.5,
                 4 => f32::NAN,
                 5 => (k16 as f32) * D16_INV, // exact tie for D16
-                6 => (k24 as f32) * D24_INV, // exact tie for D24
+                6 => d24_to_f32(k24), // exact tie for D24
                 _ => (((63 - i) * 1000) as f32) * D16_INV,
             };
         }
@@ -6677,8 +6692,7 @@ mod tests {
                                 let sq = if src_z[i].is_nan() {
                                     0
                                 } else {
-                                    ((src_z[i].clamp(0.0, 1.0) * D24_MAX).round_ties_even() as u32)
-                                        .min(0x00FF_FFFF)
+                                    quantize_d24(src_z[i])
                                 };
                                 let dq = init_d24s8[i] & 0x00FF_FFFF;
                                 let pass = if cmp == sys::VK_COMPARE_OP_NEVER {
@@ -6686,7 +6700,7 @@ mod tests {
                                 } else if early_z || cmp == sys::VK_COMPARE_OP_ALWAYS {
                                     true
                                 } else {
-                                    depth_compare(cmp, (sq as f32) * D24_INV, (dq as f32) * D24_INV)
+                                    depth_compare(cmp, d24_to_f32(sq), d24_to_f32(dq))
                                 };
                                 if pass {
                                     exp_surv |= 1u64 << i;
@@ -6707,8 +6721,8 @@ mod tests {
                             assert_eq!(sum.written_depth_count, exp_cnt);
                             assert_eq!(tile.0, exp_tile, "D24 tile fmt={fmt} cmp={cmp} wd={write_depth} ez={early_z}");
                             if exp_cnt > 0 {
-                                assert_eq!(sum.written_z_min, (exp_min as f32) * D24_INV);
-                                assert_eq!(sum.written_z_max, (exp_max as f32) * D24_INV);
+                                assert_eq!(sum.written_z_min, d24_to_f32(exp_min));
+                                assert_eq!(sum.written_z_max, d24_to_f32(exp_max));
                             }
                         }
                     }
@@ -6782,8 +6796,8 @@ mod tests {
                     if depth_compare(cmp, (q16 as f32) * D16_INV, (init_d16[lane] as f32) * D16_INV) {
                         exp_d16 |= 1u64 << lane;
                     }
-                    let q24 = ((z * D24_MAX).round_ties_even() as u32).min(0x00FF_FFFF);
-                    if depth_compare(cmp, (q24 as f32) * D24_INV, ((init_d24s8[lane] & 0x00FF_FFFF) as f32) * D24_INV) {
+                    let q24 = quantize_d24(z);
+                    if depth_compare(cmp, d24_to_f32(q24), d24_to_f32(init_d24s8[lane])) {
                         exp_d24 |= 1u64 << lane;
                     }
                 }
