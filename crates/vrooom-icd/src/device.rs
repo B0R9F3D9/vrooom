@@ -3320,6 +3320,7 @@ pub struct SubmitPacket {
     pub signal_sem_count: usize,
     pub extra_signals: Vec<(Arc<SemaphoreState>, u64)>,
     pub fence: Option<Arc<FenceState>>,
+    pub trace_flow_id: u64,
 }
 
 unsafe impl Send for SubmitPacket {}
@@ -3661,6 +3662,9 @@ struct CpState {
     render_area: PixelRect,
     vs_scratch: VsScratch,
     exec_cmd_depth: u32,
+    trace_rp_start_ns: u64,
+    trace_rp_draws: u64,
+    trace_rp_handle: u64,
 }
 
 impl CpState {
@@ -7710,7 +7714,13 @@ impl CpTokenSink<'_> {
         } else {
             None
         };
-        self.shared.wait_all_work_idle();
+        {
+            let _trace_wb = crate::perfetto::scope_frame(
+                crate::perfetto::Category::Cp,
+                crate::perfetto::EventName::WaitBarrier,
+            );
+            self.shared.wait_all_work_idle();
+        }
         if let Some(t0) = prof_t0 {
             crate::stats::PROF
                 .cp_wait_barrier_ns
@@ -7852,6 +7862,15 @@ impl CpTokenSink<'_> {
     }
 
     fn begin_render_pass(&mut self, p: CmdBeginRenderPassPayload, extra: &[u8]) {
+        let _trace_brp = crate::perfetto::scope_frame(
+            crate::perfetto::Category::Cp,
+            crate::perfetto::EventName::BeginRenderPass,
+        );
+        if crate::perfetto::gpu_stages_enabled() || crate::perfetto::level_enabled(crate::perfetto::TraceLevel::Frame) {
+            self.state.trace_rp_start_ns = crate::perfetto::now_ns();
+            self.state.trace_rp_draws = 0;
+            self.state.trace_rp_handle = p.render_pass;
+        }
         crate::stats::STATS.render_passes.fetch_add(1, Ordering::Relaxed);
         self.invalidate_gfx_state_slot();
         self.flush_and_wait_idle();
@@ -8489,6 +8508,15 @@ impl CpTokenSink<'_> {
     }
 
     fn begin_rendering(&mut self, p: CmdBeginRenderingPayload) {
+        let _trace_br = crate::perfetto::scope_frame(
+            crate::perfetto::Category::Cp,
+            crate::perfetto::EventName::BeginRendering,
+        );
+        if crate::perfetto::gpu_stages_enabled() || crate::perfetto::level_enabled(crate::perfetto::TraceLevel::Frame) {
+            self.state.trace_rp_start_ns = crate::perfetto::now_ns();
+            self.state.trace_rp_draws = 0;
+            self.state.trace_rp_handle = 0;
+        }
         self.invalidate_gfx_state_slot();
         self.flush_and_wait_idle();
         let is_suspending = (p.rendering_flags & sys::VK_RENDERING_SUSPENDING_BIT) != 0;
@@ -10106,7 +10134,13 @@ impl CpTokenSink<'_> {
         } else {
             None
         };
-        self.shared.wait_all_work_idle();
+        {
+            let _trace_wb = crate::perfetto::scope_frame(
+                crate::perfetto::Category::Cp,
+                crate::perfetto::EventName::WaitBarrier,
+            );
+            self.shared.wait_all_work_idle();
+        }
         if let Some(t0) = prof_t0 {
             crate::stats::PROF
                 .cp_wait_barrier_ns
@@ -10125,6 +10159,12 @@ impl CpTokenSink<'_> {
     }
 
     fn end_render_pass_or_rendering(&mut self) {
+        let _trace_erp = crate::perfetto::scope_frame_args(
+            crate::perfetto::Category::Cp,
+            crate::perfetto::EventName::EndRenderPass,
+            self.state.trace_rp_draws,
+            0,
+        );
         self.invalidate_gfx_state_slot();
         let has_color0_resolve = self.state.active_color_count > 0
             && !self.state.active_color_resolves[0].ptr.is_null();
@@ -10147,7 +10187,13 @@ impl CpTokenSink<'_> {
             } else {
                 None
             };
-            self.shared.wait_all_work_idle();
+            {
+                let _trace_werp = crate::perfetto::scope_frame(
+                    crate::perfetto::Category::Cp,
+                    crate::perfetto::EventName::WaitEndRp,
+                );
+                self.shared.wait_all_work_idle();
+            }
             if let Some(t0) = prof_t0 {
                 crate::stats::PROF
                     .cp_wait_end_rp_ns
@@ -10234,7 +10280,27 @@ impl CpTokenSink<'_> {
             }
             let prof_res_t0 = if prof_post_t0.is_some() { Some(Instant::now()) } else { None };
             if has_resolves {
+                let res_t0 = if crate::perfetto::gpu_stages_enabled() {
+                    crate::perfetto::now_ns()
+                } else {
+                    0
+                };
+                let _trace_res = crate::perfetto::scope_frame(
+                    crate::perfetto::Category::Cp,
+                    crate::perfetto::EventName::ResolveSubpass,
+                );
                 self.resolve_active_subpass(if direct_resolve_c0 { 1 } else { 0 });
+                if res_t0 != 0 {
+                    crate::perfetto::record_gpu_stage(
+                        crate::perfetto::GpuQueue::Transfer,
+                        crate::perfetto::GpuStage::Resolve,
+                        res_t0,
+                        crate::perfetto::now_ns(),
+                        1,
+                        self.state.epoch as u32,
+                        self.state.trace_rp_handle,
+                    );
+                }
             }
             if let Some(t0) = prof_res_t0 {
                 crate::stats::PROF
@@ -10328,6 +10394,23 @@ impl CpTokenSink<'_> {
         self.state.active_depth_discard_on_end = false;
         self.state.active_color0_direct_resolve_ok = false;
         self.state.active_subpass_inputs_use_dirty_mask = false;
+        if self.state.trace_rp_start_ns != 0 {
+            crate::perfetto::record_gpu_stage(
+                crate::perfetto::GpuQueue::Graphics,
+                crate::perfetto::GpuStage::RenderPass,
+                self.state.trace_rp_start_ns,
+                crate::perfetto::now_ns(),
+                1,
+                self.state.epoch as u32,
+                self.state.trace_rp_handle,
+            );
+            crate::perfetto::record_counter(
+                crate::perfetto::CounterKind::DrawsInRp,
+                self.state.trace_rp_draws as i64,
+            );
+            self.state.trace_rp_start_ns = 0;
+            self.state.trace_rp_draws = 0;
+        }
     }
 
     #[inline]
@@ -10743,6 +10826,13 @@ impl CpTokenSink<'_> {
         if count == 0 || instance_count == 0 {
             return;
         }
+        self.state.trace_rp_draws = self.state.trace_rp_draws.wrapping_add(1);
+        let _trace_draw = crate::perfetto::scope_tile(
+            crate::perfetto::Category::Cp,
+            crate::perfetto::EventName::Draw,
+            (count as u64).saturating_mul(instance_count as u64) / 3,
+            count as u64,
+        );
         let stats_on = crate::stats::enabled();
         if stats_on {
             crate::stats::STATS.draws.fetch_add(1, Ordering::Relaxed);
@@ -15895,6 +15985,12 @@ impl CpTokenSink<'_> {
         let total_wgs = (p.group_count_x as u64)
             .saturating_mul(p.group_count_y as u64)
             .saturating_mul(p.group_count_z as u64);
+        let _trace_cd = crate::perfetto::scope_frame_args(
+            crate::perfetto::Category::Cp,
+            crate::perfetto::EventName::ComputeDispatch,
+            total_wgs,
+            0,
+        );
         if crate::stats::profile_enabled() {
             crate::stats::record_compute_dispatch(
                 shader.entry_fn as usize,
@@ -16171,15 +16267,28 @@ impl VrooomDevice {
             under_pressure: Arc::new(move || gfx_for_pressure.wave_pool_under_pressure()),
             flush_worker_caches: Arc::new(move |worker_id| {
                 gfx_for_flush.flush_worker_caches(worker_id);
+                crate::perfetto::maybe_flush_tls();
             }),
         };
 
         let workers = scheduler.spawn_workers_with_tiles(
             Arc::new(move |worker_id: usize, job: StageJob| match job.stage {
                 PipelineStage::BackendShader => {
+                    let _trace_wg = crate::perfetto::scope_tile(
+                        crate::perfetto::Category::Worker,
+                        crate::perfetto::EventName::ComputeWg,
+                        0,
+                        0,
+                    );
                     arena_for_workers.execute_backend_job(worker_id, job.payload_index);
                 }
                 PipelineStage::Geometry => {
+                    let _trace_gm = crate::perfetto::scope_tile(
+                        crate::perfetto::Category::Worker,
+                        crate::perfetto::EventName::ParGeomShard,
+                        0,
+                        0,
+                    );
                     let pt0 = if crate::stats::profile_enabled() {
                         Some(Instant::now())
                     } else {
@@ -16196,6 +16305,12 @@ impl VrooomDevice {
                     }
                 }
                 PipelineStage::Transfer => {
+                    let _trace_xf = crate::perfetto::scope_tile(
+                        crate::perfetto::Category::Worker,
+                        crate::perfetto::EventName::TransferBand,
+                        0,
+                        0,
+                    );
                     let pt0 = if crate::stats::profile_enabled() {
                         Some(Instant::now())
                     } else {
@@ -16379,6 +16494,9 @@ impl VrooomDevice {
                     render_area: PixelRect::default(),
                     vs_scratch: VsScratch::new(),
                     exec_cmd_depth: 0,
+                    trace_rp_start_ns: 0,
+                    trace_rp_draws: 0,
+                    trace_rp_handle: 0,
                 };
                 let pkt_waits_ready = |pkt: &SubmitPacket| -> bool {
                     for i in 0..pkt.wait_sem_count {
@@ -16443,6 +16561,12 @@ impl VrooomDevice {
                         ready_idx.map(|idx| deferred.remove(idx))
                     };
                     if let Some(pkt) = next_pkt {
+                        let _trace_sub = crate::perfetto::scope_frame_flow(
+                            crate::perfetto::Category::Cp,
+                            crate::perfetto::EventName::SubmitExec,
+                            pkt.trace_flow_id,
+                            true,
+                        );
                         let sub_prof_t0 = if crate::stats::profile_enabled() {
                             Some(Instant::now())
                         } else {
@@ -16598,6 +16722,8 @@ impl VrooomDevice {
                                 cp_clone.idle_cv.notify_all();
                             }
                         }
+                        drop(_trace_sub);
+                        crate::perfetto::flush_current_thread();
                         continue;
                     }
                     let seq = cp_clone.wake_notify.lock.lock().unwrap();

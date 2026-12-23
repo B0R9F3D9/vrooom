@@ -7581,6 +7581,11 @@ impl GraphicsArena {
         } else {
             None
         };
+        let trace_st_t0 = if crate::perfetto::level_enabled(crate::perfetto::TraceLevel::Tile) {
+            crate::perfetto::now_ns()
+        } else {
+            0
+        };
         let (stx, sty) = morton_st_xy(st_idx);
         let st_px = self.st_size.px();
         let tps = self.st_size.tiles_per_side() as i32;
@@ -7807,6 +7812,17 @@ impl GraphicsArena {
 
         if let Some(t0) = prof_t0 {
             crate::stats::prof_record_gfx_claim(t0.elapsed().as_nanos() as u64);
+        }
+        if trace_st_t0 != 0 {
+            crate::perfetto::record_span(
+                crate::perfetto::TraceLevel::Tile,
+                crate::perfetto::Category::Worker,
+                crate::perfetto::EventName::SuperTile,
+                trace_st_t0,
+                crate::perfetto::now_ns(),
+                ((stx as u64) << 32) | (sty as u64),
+                ((ran_blocks as u64) << 32) | stat_waves_enq,
+            );
         }
         if stats_on {
             if stat_tiles > 0 {

@@ -25,6 +25,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 workload-hist = ["vrooom-jit/workload-hist"]
+perfetto = []
 
 [dependencies]
 libc = "0.2"

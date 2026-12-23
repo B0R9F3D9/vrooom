@@ -22,6 +22,7 @@ pub mod android;
 mod depth_stencil;
 mod device;
 mod graphics;
+mod perfetto;
 mod pipeline_bin;
 mod rop;
 mod stats;
@@ -4471,6 +4472,7 @@ impl VulkanDriver for VrooomDriver {
                 _ => {}
             });
         }
+        perfetto::init();
         *p_device = Box::into_raw(dev) as sys::VkDevice;
         sys::VK_SUCCESS
     }
@@ -4483,6 +4485,7 @@ impl VulkanDriver for VrooomDriver {
             let dev = Box::from_raw(device as *mut VrooomDevice);
             stats::dump_now(&dev.pools);
             drop(dev);
+            perfetto::sync_writer();
         }
     }
 
@@ -8767,6 +8770,10 @@ impl VulkanDriver for VrooomDriver {
         }
         let mut overall_res = sys::VK_SUCCESS;
         for i in 0..create_info_count as usize {
+            let _trace_pipe = perfetto::scope_frame(
+                perfetto::Category::Jit,
+                perfetto::EventName::CompileComputePipeline,
+            );
             let t_pipe = Instant::now();
             let ci = &*p_create_infos.add(i);
             let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
@@ -8957,6 +8964,10 @@ impl VulkanDriver for VrooomDriver {
         let mut overall_res = sys::VK_SUCCESS;
 
         for i in 0..create_info_count as usize {
+            let _trace_pipe = perfetto::scope_frame(
+                perfetto::Category::Jit,
+                perfetto::EventName::CompileGraphicsPipeline,
+            );
             let t_one = Instant::now();
             let ci = &*p_create_infos.add(i);
             let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
@@ -14167,6 +14178,17 @@ impl VulkanDriver for VrooomDriver {
         }
         let q = &*(queue as *const VrooomQueue);
         let dev = &*q.device;
+        let submit_flow = if perfetto::level_enabled(perfetto::TraceLevel::Frame) {
+            perfetto::next_flow_id()
+        } else {
+            0
+        };
+        let _trace_sub = perfetto::scope_frame_flow(
+            perfetto::Category::Api,
+            perfetto::EventName::QueueSubmit,
+            submit_flow,
+            false,
+        );
         stats::STATS.submits.fetch_add(submit_count as u64, Ordering::Relaxed);
         stats::maybe_dump(&dev.pools);
 
@@ -14203,6 +14225,7 @@ impl VulkanDriver for VrooomDriver {
                     signal_sem_count: 0,
                     extra_signals: Vec::new(),
                     fence: Some(f),
+                    trace_flow_id: submit_flow,
                 };
                 loop {
                     match dev.cp_shared.submit_ring.try_push(pkt) {
@@ -14336,6 +14359,7 @@ impl VulkanDriver for VrooomDriver {
                 signal_sem_count,
                 extra_signals,
                 fence: if is_last { fence_arc.clone() } else { None },
+                trace_flow_id: if s == 0 { submit_flow } else { 0 },
             };
             if total_cmds > 0 {
                 for i in 0..inline_cmds {
@@ -14375,6 +14399,17 @@ impl VulkanDriver for VrooomDriver {
         }
         let q = &*(queue as *const VrooomQueue);
         let dev = &*q.device;
+        let submit_flow = if perfetto::level_enabled(perfetto::TraceLevel::Frame) {
+            perfetto::next_flow_id()
+        } else {
+            0
+        };
+        let _trace_sub = perfetto::scope_frame_flow(
+            perfetto::Category::Api,
+            perfetto::EventName::QueueSubmit,
+            submit_flow,
+            false,
+        );
         stats::STATS
             .submits
             .fetch_add(submit_count as u64, Ordering::Relaxed);
@@ -14413,6 +14448,7 @@ impl VulkanDriver for VrooomDriver {
                     signal_sem_count: 0,
                     extra_signals: Vec::new(),
                     fence: Some(f),
+                    trace_flow_id: submit_flow,
                 };
                 loop {
                     match dev.cp_shared.submit_ring.try_push(pkt) {
@@ -14525,6 +14561,7 @@ impl VulkanDriver for VrooomDriver {
                 signal_sem_count,
                 extra_signals,
                 fence: if is_last { fence_arc.clone() } else { None },
+                trace_flow_id: if s == 0 { submit_flow } else { 0 },
             };
             if total_cmds > 0 {
                 for i in 0..inline_cmds {
@@ -15655,6 +15692,12 @@ impl VulkanDriver for VrooomDriver {
         let q = &*(queue as *const VrooomQueue);
         let dev = &*q.device;
         let pi = &*p_present_info;
+        perfetto::refresh_atrace();
+        perfetto::maybe_flush_tls();
+        let _trace_pres = perfetto::scope_frame(
+            perfetto::Category::Api,
+            perfetto::EventName::QueuePresent,
+        );
         let pres_t0 = if stats::enabled() || stats::profile_enabled() {
             stats::prof_touch_origin(dev.cp_shared.scheduler.config.worker_threads);
             Some(std::time::Instant::now())
@@ -15664,6 +15707,11 @@ impl VulkanDriver for VrooomDriver {
         stats::STATS.presents.fetch_add(1, Ordering::Relaxed);
 
         // Wait on all wait semaphores first (released by CP after wait_all_work_idle()).
+        {
+        let _trace_sem = perfetto::scope_frame(
+            perfetto::Category::Api,
+            perfetto::EventName::PresentSemWait,
+        );
         if pi.waitSemaphoreCount > 0 && !pi.pWaitSemaphores.is_null() {
             let n = pi.waitSemaphoreCount as usize;
             let mut stack_waits: [Option<Arc<SemaphoreState>>; 8] = Default::default();
@@ -15694,6 +15742,11 @@ impl VulkanDriver for VrooomDriver {
         } else {
             let _ = Self::queue_wait_idle(queue);
         }
+        }
+        let _trace_wsi = perfetto::scope_frame(
+            perfetto::Category::Api,
+            perfetto::EventName::PresentWsi,
+        );
         let wsi_t0 = if let Some(t0) = pres_t0 {
             if stats::profile_enabled() {
                 stats::PROF
@@ -15824,6 +15877,9 @@ impl VulkanDriver for VrooomDriver {
                 .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         stats::maybe_dump(&dev.pools);
+        drop(_trace_wsi);
+        drop(_trace_pres);
+        perfetto::flush_current_thread();
         overall
     }
 
