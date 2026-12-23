@@ -20,8 +20,65 @@
 use core::ffi::c_void;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
+#[cfg(not(target_os = "android"))]
+use std::sync::OnceLock;
 
 use vrooom_vk::{sys, GenHandle};
+
+pub const VK_KHR_XLIB_SURFACE_EXTENSION_NAME: &str = "VK_KHR_xlib_surface";
+pub const VK_KHR_XLIB_SURFACE_SPEC_VERSION: u32 = 6;
+
+/// Bit-exact `VkIcdSurfaceXlib` layout from Khronos `vk_icd.h` (64-bit LP64).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(crate) struct VkIcdSurfaceXlib {
+    pub base: sys::VkIcdSurfaceBase,
+    pub dpy: *mut c_void,
+    pub window: libc::c_ulong,
+}
+
+/// Bit-exact `VkXlibSurfaceCreateInfoKHR` layout from Khronos `vulkan_xlib.h` (64-bit LP64).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(crate) struct VkXlibSurfaceCreateInfoKHR {
+    pub s_type: sys::VkStructureType,
+    pub p_next: *const c_void,
+    pub flags: sys::VkFlags,
+    pub dpy: *mut c_void,
+    pub window: libc::c_ulong,
+}
+
+/// Resolve an Xlib `Display*` to its underlying `xcb_connection_t*` via `XGetXCBConnection`
+/// from `libX11-xcb.so.1` (loaded dynamically so no extra link-time Xlib dependency is required).
+#[cfg(not(target_os = "android"))]
+pub unsafe fn xlib_display_to_xcb(dpy: *mut c_void) -> *mut sys::xcb_connection_t {
+    if dpy.is_null() {
+        return core::ptr::null_mut();
+    }
+    type XGetXcbConnFn = unsafe extern "C" fn(*mut c_void) -> *mut sys::xcb_connection_t;
+    static FN_CACHE: OnceLock<Option<XGetXcbConnFn>> = OnceLock::new();
+    let func = *FN_CACHE.get_or_init(|| {
+        let mut sym = libc::dlsym(libc::RTLD_DEFAULT, c"XGetXCBConnection".as_ptr());
+        if sym.is_null() {
+            let handle = libc::dlopen(
+                c"libX11-xcb.so.1".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if !handle.is_null() {
+                sym = libc::dlsym(handle, c"XGetXCBConnection".as_ptr());
+            }
+        }
+        if sym.is_null() {
+            None
+        } else {
+            Some(core::mem::transmute::<*mut c_void, XGetXcbConnFn>(sym))
+        }
+    });
+    match func {
+        Some(f) => f(dpy),
+        None => core::ptr::null_mut(),
+    }
+}
 
 pub const MAX_SWAPCHAINS: usize = 32;
 pub const MAX_SWAPCHAIN_IMAGES: usize = 8;
@@ -759,5 +816,31 @@ impl SwapchainState {
             }
         }
         let _ = indices;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn xlib_surface_abi_layouts_and_null_display() {
+        assert_eq!(offset_of!(VkIcdSurfaceXlib, base), 0);
+        assert_eq!(offset_of!(VkIcdSurfaceXlib, dpy), 8);
+        assert_eq!(offset_of!(VkIcdSurfaceXlib, window), 16);
+        assert_eq!(size_of::<VkIcdSurfaceXlib>(), 24);
+
+        assert_eq!(offset_of!(VkXlibSurfaceCreateInfoKHR, s_type), 0);
+        assert_eq!(offset_of!(VkXlibSurfaceCreateInfoKHR, p_next), 8);
+        assert_eq!(offset_of!(VkXlibSurfaceCreateInfoKHR, flags), 16);
+        assert_eq!(offset_of!(VkXlibSurfaceCreateInfoKHR, dpy), 24);
+        assert_eq!(offset_of!(VkXlibSurfaceCreateInfoKHR, window), 32);
+        assert_eq!(size_of::<VkXlibSurfaceCreateInfoKHR>(), 40);
+
+        #[cfg(not(target_os = "android"))]
+        unsafe {
+            assert!(xlib_display_to_xcb(core::ptr::null_mut()).is_null());
+        }
     }
 }

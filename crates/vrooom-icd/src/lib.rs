@@ -122,6 +122,8 @@ const INSTANCE_EXTENSIONS: &[&str] = &[
     "VK_KHR_wayland_surface",
     #[cfg(not(target_os = "android"))]
     "VK_KHR_xcb_surface",
+    #[cfg(not(target_os = "android"))]
+    "VK_KHR_xlib_surface",
     "VK_EXT_headless_surface",
     #[cfg(not(target_os = "android"))]
     "VK_KHR_get_surface_capabilities2",
@@ -378,7 +380,63 @@ pub(crate) union VrooomSurface {
     pub(crate) headless: sys::VkIcdSurfaceHeadless,
     pub(crate) wayland: sys::VkIcdSurfaceWayland,
     pub(crate) xcb: sys::VkIcdSurfaceXcb,
+    pub(crate) xlib: wsi::VkIcdSurfaceXlib,
     pub(crate) android: android::VkIcdSurfaceAndroid,
+}
+
+#[cfg(not(target_os = "android"))]
+unsafe extern "system" fn trampoline_vk_create_xlib_surface_khr(
+    _instance: sys::VkInstance,
+    p_create_info: *const wsi::VkXlibSurfaceCreateInfoKHR,
+    _p_allocator: *const sys::VkAllocationCallbacks,
+    p_surface: *mut sys::VkSurfaceKHR,
+) -> sys::VkResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if p_create_info.is_null() || p_surface.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let info = &*p_create_info;
+        if info.dpy.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let surf = Box::new(VrooomSurface {
+            xlib: wsi::VkIcdSurfaceXlib {
+                base: sys::VkIcdSurfaceBase {
+                    platform: sys::VK_ICD_WSI_PLATFORM_XLIB,
+                },
+                dpy: info.dpy,
+                window: info.window,
+            },
+        });
+        *p_surface = Box::into_raw(surf) as sys::VkSurfaceKHR;
+        sys::VK_SUCCESS
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!("[vrooom] PANIC caught at FFI boundary in vkCreateXlibSurfaceKHR");
+        sys::VK_ERROR_UNKNOWN
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+unsafe extern "system" fn trampoline_vk_get_physical_device_xlib_presentation_support_khr(
+    _physical_device: sys::VkPhysicalDevice,
+    queue_family_index: u32,
+    dpy: *mut c_void,
+    _visual_id: libc::c_ulong,
+) -> sys::VkBool32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if queue_family_index == 0 && !wsi::xlib_display_to_xcb(dpy).is_null() {
+            sys::VK_TRUE
+        } else {
+            sys::VK_FALSE
+        }
+    }))
+    .unwrap_or_else(|_| {
+        eprintln!(
+            "[vrooom] PANIC caught at FFI boundary in vkGetPhysicalDeviceXlibPresentationSupportKHR"
+        );
+        sys::VK_FALSE
+    })
 }
 
 // ============================================================================
@@ -417,6 +475,14 @@ pub unsafe extern "system" fn vk_icdGetPhysicalDeviceProcAddr(
         let Ok(name) = CStr::from_ptr(p_name).to_str() else {
             return None;
         };
+        #[cfg(not(target_os = "android"))]
+        if name == "vkGetPhysicalDeviceXlibPresentationSupportKHR"
+            && is_supported_extension(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME)
+        {
+            return core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
+                trampoline_vk_get_physical_device_xlib_presentation_support_khr as *const c_void,
+            );
+        }
         dispatch::lookup_physical_device_proc::<VrooomDriver>(
             name,
             VROOOM_API_VERSION,
@@ -470,6 +536,23 @@ pub unsafe extern "system" fn vk_icdGetInstanceProcAddr(
                 .or_else(|| android::lookup_android_device_proc(name, is_supported_extension))
             {
                 return Some(f);
+            }
+            #[cfg(not(target_os = "android"))]
+            if is_supported_extension(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME) {
+                match name {
+                    "vkCreateXlibSurfaceKHR" => {
+                        return core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
+                            trampoline_vk_create_xlib_surface_khr as *const c_void,
+                        );
+                    }
+                    "vkGetPhysicalDeviceXlibPresentationSupportKHR" => {
+                        return core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
+                            trampoline_vk_get_physical_device_xlib_presentation_support_khr
+                                as *const c_void,
+                        );
+                    }
+                    _ => {}
+                }
             }
             dispatch::lookup_instance_proc::<VrooomDriver>(
                 name,
@@ -1980,6 +2063,10 @@ fn enumerate_extensions(
     for (i, &ext_name) in list.iter().take(count as usize).enumerate() {
         let spec_version = vrooom_vk::extensions::extension_meta(ext_name)
             .map(|m| m.spec_version)
+            .or_else(|| {
+                (ext_name == wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME)
+                    .then_some(wsi::VK_KHR_XLIB_SURFACE_SPEC_VERSION)
+            })
             .or_else(|| android::android_extension_spec_version(ext_name))
             .unwrap_or(1);
         let slot = unsafe { &mut *p_properties.add(i) };
@@ -14685,6 +14772,20 @@ impl VulkanDriver for VrooomDriver {
                     height: u32::MAX,
                 }
             }
+        } else if surf.base.platform == sys::VK_ICD_WSI_PLATFORM_XLIB {
+            let conn = wsi::xlib_display_to_xcb(surf.xlib.dpy);
+            if let Some((w, h)) = wsi::xcb_get_window_size(conn, surf.xlib.window as sys::xcb_window_t)
+            {
+                sys::VkExtent2D {
+                    width: w,
+                    height: h,
+                }
+            } else {
+                sys::VkExtent2D {
+                    width: u32::MAX,
+                    height: u32::MAX,
+                }
+            }
         } else {
             // Per VK_KHR_wayland_surface & VK_EXT_headless_surface, 0xFFFFFFFF lets the
             // application pick its window/xdg_toplevel extent when creating the swapchain.
@@ -15068,6 +15169,19 @@ impl VulkanDriver for VrooomDriver {
                 ci.minImageCount,
                 has_scaling,
             ),
+            #[cfg(not(target_os = "android"))]
+            sys::VK_ICD_WSI_PLATFORM_XLIB => {
+                let conn = wsi::xlib_display_to_xcb(surf.xlib.dpy);
+                SwapchainState::create_xcb(
+                    conn,
+                    surf.xlib.window as sys::xcb_window_t,
+                    ci.imageExtent.width,
+                    ci.imageExtent.height,
+                    ci.imageFormat,
+                    ci.minImageCount,
+                    has_scaling,
+                )
+            }
             #[cfg(target_os = "android")]
             sys::VK_ICD_WSI_PLATFORM_ANDROID => SwapchainState::create_android(
                 surf.android.window,
@@ -15102,7 +15216,7 @@ impl VulkanDriver for VrooomDriver {
                             "wl_shm"
                         }
                     }
-                    sys::VK_ICD_WSI_PLATFORM_XCB => {
+                    sys::VK_ICD_WSI_PLATFORM_XCB | sys::VK_ICD_WSI_PLATFORM_XLIB => {
                         if sc.using_dmabuf {
                             "xcb_shm"
                         } else {
