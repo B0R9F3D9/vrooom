@@ -495,8 +495,10 @@ impl SharedCachePool {
                     spins += 1;
                     if spins < 64 {
                         core::hint::spin_loop();
-                    } else if spins < 1024 {
+                    } else if spins < 256 {
                         std::thread::yield_now();
+                    } else if spins < 512 {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
                     } else {
                         return None;
                     }
@@ -536,8 +538,10 @@ impl SharedCachePool {
                 evict_retries += 1;
                 if evict_retries < 32 {
                     core::hint::spin_loop();
-                } else {
+                } else if evict_retries < 128 {
                     std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
                 }
                 continue;
             };
@@ -559,8 +563,10 @@ impl SharedCachePool {
                 spin += 1;
                 if spin < 64 {
                     core::hint::spin_loop();
-                } else {
+                } else if spin < 256 {
                     std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
                 }
             }
 
