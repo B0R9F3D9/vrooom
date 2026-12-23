@@ -923,6 +923,9 @@ fn border_rgba(border: u32, fmt: u32) -> [f32; 4] {
         4 | 5 => [1.0, 1.0, 1.0, 1.0],
         _ => [0.0, 0.0, 0.0, 1.0],
     };
+    if fmt == VK_FORMAT_A8_UNORM {
+        return [0.0, 0.0, 0.0, raw[3]];
+    }
     let n = match fmt {
         VK_FORMAT_R8_UNORM
         | VK_FORMAT_R32_SFLOAT

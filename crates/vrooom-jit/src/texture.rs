@@ -296,6 +296,33 @@ fn encode_ufloat_n(v: f32, mant_bits: u32) -> u32 {
     (exp << mant_bits) | (mant >> (10 - mant_bits))
 }
 
+#[inline]
+fn encode_e5b9g9r9(r: f32, g: f32, b: f32) -> u32 {
+    const MAX_VAL: f32 = 65408.0; // ((2^9 - 1) / 2^9) * 2^(31 - 15)
+    let rc = if r.is_nan() || r <= 0.0 { 0.0 } else { r.min(MAX_VAL) };
+    let gc = if g.is_nan() || g <= 0.0 { 0.0 } else { g.min(MAX_VAL) };
+    let bc = if b.is_nan() || b <= 0.0 { 0.0 } else { b.min(MAX_VAL) };
+    let max_c = rc.max(gc).max(bc);
+    if max_c == 0.0 {
+        return 0;
+    }
+    let exp_bits = ((max_c.to_bits() >> 23) & 0xFF) as i32;
+    let mut exp_s = if exp_bits == 0 {
+        0
+    } else {
+        (exp_bits - 127 + 16).clamp(0, 31)
+    };
+    let mut denom = f32::from_bits(((exp_s + 103) as u32) << 23);
+    if (max_c / denom + 0.5).floor() >= 512.0 && exp_s < 31 {
+        exp_s += 1;
+        denom = f32::from_bits(((exp_s + 103) as u32) << 23);
+    }
+    let rm = ((rc / denom + 0.5).floor() as u32).min(511);
+    let gm = ((gc / denom + 0.5).floor() as u32).min(511);
+    let bm = ((bc / denom + 0.5).floor() as u32).min(511);
+    ((exp_s as u32) << 27) | (bm << 18) | (gm << 9) | rm
+}
+
 // ============================================================================
 // Exact L1-Resident sRGB Conversion LUTs (0 powf on hot sampling/ROP path)
 // ============================================================================
@@ -557,10 +584,15 @@ fn border_color_for_image(
     // then apply the image view's component swizzle.
     let zero = if is_int { f32::from_bits(0) } else { 0.0 };
     let one = if is_int { f32::from_bits(1) } else { 1.0 };
-    let n = format_channel_count(img.format);
     let mut expanded = [zero, zero, zero, one];
-    for i in 0..n {
-        expanded[i] = raw[i];
+    if img.format == VK_FORMAT_A8_UNORM {
+        // VK_FORMAT_A8_UNORM has only the Alpha channel; R/G/B are missing and default to 0.
+        expanded[3] = raw[3];
+    } else {
+        let n = format_channel_count(img.format);
+        for i in 0..n {
+            expanded[i] = raw[i];
+        }
     }
     apply_swizzle(expanded, img.swizzle, is_int)
 }
@@ -1507,6 +1539,9 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
             let b = encode_ufloat_n(rgba[2], 5) & 0x3FF;
             core::ptr::write_unaligned(p as *mut u32, r | (g << 11) | (b << 22));
         }
+        VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => {
+            core::ptr::write_unaligned(p as *mut u32, encode_e5b9g9r9(rgba[0], rgba[1], rgba[2]));
+        }
         VK_FORMAT_R16_UNORM => core::ptr::write_unaligned(p as *mut u16, f32_to_u16(rgba[0])),
         VK_FORMAT_R16_SNORM => core::ptr::write_unaligned(p as *mut u16, f32_to_snorm16(rgba[0])),
         VK_FORMAT_R16_UINT => core::ptr::write_unaligned(p as *mut u16, rgba[0].to_bits() as u16),
@@ -1631,6 +1666,7 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
             write_texel_fmt::<VK_FORMAT_A2R10G10B10_UINT_PACK32>
         }
         VK_FORMAT_B10G11R11_UFLOAT_PACK32 => write_texel_fmt::<VK_FORMAT_B10G11R11_UFLOAT_PACK32>,
+        VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => write_texel_fmt::<VK_FORMAT_E5B9G9R9_UFLOAT_PACK32>,
         VK_FORMAT_R16_UNORM => write_texel_fmt::<VK_FORMAT_R16_UNORM>,
         VK_FORMAT_R16_SNORM => write_texel_fmt::<VK_FORMAT_R16_SNORM>,
         VK_FORMAT_R16_UINT | VK_FORMAT_R16_SINT => write_texel_fmt::<VK_FORMAT_R16_UINT>,
@@ -11229,6 +11265,7 @@ unsafe fn sample_level_3d(
     w: f32,
     ox: i32,
     oy: i32,
+    oz: i32,
     linear: bool,
 ) -> [f32; 4] {
     let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
@@ -11237,12 +11274,12 @@ unsafe fn sample_level_3d(
     let md = mip_dim(img.depth, abs_mip) as i32;
 
     let (fu, fv, fw) = if samp.unnormalized != 0 {
-        (u + ox as f32, v + oy as f32, w)
+        (u + ox as f32, v + oy as f32, w + oz as f32)
     } else {
         (
             u * (mw as f32) + ox as f32,
             v * (mh as f32) + oy as f32,
-            w * (md as f32),
+            w * (md as f32) + oz as f32,
         )
     };
 
@@ -11445,7 +11482,9 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     let is_explicit = (flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0;
     let is_dref = (flags & SAMPLE_FLAG_DREF) != 0;
     let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
-    let has_offset = (flags & SAMPLE_FLAG_CONST_OFFSET) != 0;
+    let has_const_offset = (flags & SAMPLE_FLAG_CONST_OFFSET) != 0;
+    let has_dyn_offset = (flags & SAMPLE_FLAG_DYN_OFFSET) != 0;
+    let has_offset = has_const_offset || has_dyn_offset;
     let is_arrayed = (flags & SAMPLE_FLAG_ARRAYED) != 0;
     let is_1d = (flags & SAMPLE_FLAG_DIM_1D) != 0
         || img.view_type == VK_IMAGE_VIEW_TYPE_1D
@@ -11526,7 +11565,7 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     if RECORD_HIST {
         crate::hist::record_quad_sample(crate::hist::SamplePath::QuadGeneric, img, samp, flags);
     }
-    let (ox, oy) = if has_offset {
+    let (const_ox, const_oy) = if has_const_offset {
         (
             ((flags >> 16) & 0xFF) as i8 as i32,
             ((flags >> 24) & 0xFF) as i8 as i32,
@@ -11534,6 +11573,10 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     } else {
         (0, 0)
     };
+    let mut ox4 = [const_ox; 4];
+    let mut oy4 = [const_oy; 4];
+    let mut oz4 = [0i32; 4];
+    let mut dref_bias = [0.0f32; 4];
 
     let mut w_coord = [0.0f32; 4];
     let mut aux_lod_or_layer = [0.0f32; 4];
@@ -11560,6 +11603,11 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 min_lod_op[l] = *out_rgba4.add(8 + l);
             }
         }
+        if is_dref && has_bias {
+            for l in 0..4 {
+                dref_bias[l] = *out_rgba4.add(12 + l);
+            }
+        }
         if has_grad {
             for l in 0..4 {
                 grad_dx_u[l] = *out_rgba4.add(16 + l);
@@ -11570,6 +11618,14 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                     grad_dx_w[l] = *out_rgba4.add(44 + l);
                     grad_dy_w[l] = *out_rgba4.add(48 + l);
                 }
+            }
+        }
+        if has_dyn_offset {
+            let i_ptr = out_rgba4 as *const i32;
+            for l in 0..4 {
+                ox4[l] = *i_ptr.add(52 + l);
+                oy4[l] = *i_ptr.add(56 + l);
+                oz4[l] = *i_ptr.add(60 + l);
             }
         }
     }
@@ -12129,6 +12185,16 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     }
 
     for lane in 0..4 {
+        let (ox, oy, oz) = (ox4[lane], oy4[lane], oz4[lane]);
+        let lane_bias = if has_bias {
+            if is_dref {
+                dref_bias[lane]
+            } else {
+                extra[lane]
+            }
+        } else {
+            0.0
+        };
         let mut aniso_n = 1u32;
         let mut aniso_axis = (0.0f32, 0.0f32);
         let raw_lod = if is_explicit && !has_grad {
@@ -12157,8 +12223,7 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             };
             let rho = p_max / eta.max(1.0);
             let base_lambda = if rho <= 1e-20 { 0.0 } else { fast_log2_f32(rho) };
-            let bias = if has_bias { extra[lane] } else { 0.0 };
-            base_lambda + samp.mip_lod_bias + bias
+            base_lambda + samp.mip_lod_bias + lane_bias
         } else {
             let rho_x_sq =
                 du_dx[lane] * du_dx[lane] + dv_dx[lane] * dv_dx[lane] + dw_dx[lane] * dw_dx[lane];
@@ -12170,8 +12235,7 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             } else {
                 0.5 * fast_log2_f32(rho_sq)
             };
-            let bias = if has_bias { extra[lane] } else { 0.0 };
-            base_lambda + samp.mip_lod_bias + bias
+            base_lambda + samp.mip_lod_bias + lane_bias
         };
         let eff_min_lod = if has_min_lod {
             samp_min_lod.max(min_lod_op[lane])
@@ -12227,6 +12291,7 @@ fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                         w_coord[lane],
                         ox,
                         oy,
+                        oz,
                         use_linear,
                     )
                 } else if is_cube {
@@ -12688,27 +12753,110 @@ pub extern "C" fn vrooom_image_query_lod_quad(
     };
     let u = unsafe { core::slice::from_raw_parts(u4, 4) };
     let v = unsafe { core::slice::from_raw_parts(v4, 4) };
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
-    let base_h = mip_dim(img.height, img.base_mip) as f32;
-    let max_mip = (img.mip_count.max(1) - 1) as f32;
-    let min_lod = samp.min_lod.max(0.0);
-    let max_lod = samp.max_lod.min(max_mip).max(min_lod);
+    let mut w = [0.0f32; 4];
+    unsafe {
+        for l in 0..4 {
+            w[l] = *out_xy4.add(l);
+        }
+    }
+    let is_1d = img.view_type == VK_IMAGE_VIEW_TYPE_1D
+        || img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    let is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
+    let is_cube = img.view_type == VK_IMAGE_VIEW_TYPE_CUBE
+        || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
 
-    let dudx = [(u[1] - u[0]) * base_w, (u[1] - u[0]) * base_w, (u[3] - u[2]) * base_w, (u[3] - u[2]) * base_w];
-    let dvdx = [(v[1] - v[0]) * base_h, (v[1] - v[0]) * base_h, (v[3] - v[2]) * base_h, (v[3] - v[2]) * base_h];
-    let dudy = [(u[2] - u[0]) * base_w, (u[3] - u[1]) * base_w, (u[2] - u[0]) * base_w, (u[3] - u[1]) * base_w];
-    let dvdy = [(v[2] - v[0]) * base_h, (v[3] - v[1]) * base_h, (v[2] - v[0]) * base_h, (v[3] - v[1]) * base_h];
+    let base_w = mip_dim(img.width, img.base_mip) as f32;
+    let base_h = if is_1d {
+        0.0
+    } else {
+        mip_dim(img.height, img.base_mip) as f32
+    };
+    let base_d = if is_3d {
+        mip_dim(img.depth, img.base_mip) as f32
+    } else {
+        0.0
+    };
+    let max_mip = (img.mip_count.max(1) - 1) as f32;
+    let samp_min_lod = samp.min_lod;
+    let samp_max_lod = samp.max_lod.max(samp_min_lod);
+
+    let (dudx, dvdx, dwdx, dudy, dvdy, dwdy) = if is_cube {
+        let face_size = base_w.min(base_h);
+        let drx_dx = [u[1] - u[0], u[1] - u[0], u[3] - u[2], u[3] - u[2]];
+        let dry_dx = [v[1] - v[0], v[1] - v[0], v[3] - v[2], v[3] - v[2]];
+        let drz_dx = [w[1] - w[0], w[1] - w[0], w[3] - w[2], w[3] - w[2]];
+        let drx_dy = [u[2] - u[0], u[3] - u[1], u[2] - u[0], u[3] - u[1]];
+        let dry_dy = [v[2] - v[0], v[3] - v[1], v[2] - v[0], v[3] - v[1]];
+        let drz_dy = [w[2] - w[0], w[3] - w[1], w[2] - w[0], w[3] - w[1]];
+        let mut a = [0.0f32; 4];
+        let mut b = [0.0f32; 4];
+        let mut c = [0.0f32; 4];
+        let mut d = [0.0f32; 4];
+        for l in 0..4 {
+            let (face, _, _) = cube_dir_to_face_uv(u[l], v[l], w[l]);
+            let (ux, vx) = cube_uv_derivs_from_3d(
+                face, u[l], v[l], w[l], drx_dx[l], dry_dx[l], drz_dx[l], face_size,
+            );
+            let (uy, vy) = cube_uv_derivs_from_3d(
+                face, u[l], v[l], w[l], drx_dy[l], dry_dy[l], drz_dy[l], face_size,
+            );
+            a[l] = ux;
+            b[l] = vx;
+            c[l] = uy;
+            d[l] = vy;
+        }
+        (a, b, [0.0f32; 4], c, d, [0.0f32; 4])
+    } else {
+        (
+            [
+                (u[1] - u[0]) * base_w,
+                (u[1] - u[0]) * base_w,
+                (u[3] - u[2]) * base_w,
+                (u[3] - u[2]) * base_w,
+            ],
+            [
+                (v[1] - v[0]) * base_h,
+                (v[1] - v[0]) * base_h,
+                (v[3] - v[2]) * base_h,
+                (v[3] - v[2]) * base_h,
+            ],
+            [
+                (w[1] - w[0]) * base_d,
+                (w[1] - w[0]) * base_d,
+                (w[3] - w[2]) * base_d,
+                (w[3] - w[2]) * base_d,
+            ],
+            [
+                (u[2] - u[0]) * base_w,
+                (u[3] - u[1]) * base_w,
+                (u[2] - u[0]) * base_w,
+                (u[3] - u[1]) * base_w,
+            ],
+            [
+                (v[2] - v[0]) * base_h,
+                (v[3] - v[1]) * base_h,
+                (v[2] - v[0]) * base_h,
+                (v[3] - v[1]) * base_h,
+            ],
+            [
+                (w[2] - w[0]) * base_d,
+                (w[3] - w[1]) * base_d,
+                (w[2] - w[0]) * base_d,
+                (w[3] - w[1]) * base_d,
+            ],
+        )
+    };
 
     for lane in 0..4 {
-        let rx = dudx[lane] * dudx[lane] + dvdx[lane] * dvdx[lane];
-        let ry = dudy[lane] * dudy[lane] + dvdy[lane] * dvdy[lane];
+        let rx = dudx[lane] * dudx[lane] + dvdx[lane] * dvdx[lane] + dwdx[lane] * dwdx[lane];
+        let ry = dudy[lane] * dudy[lane] + dvdy[lane] * dvdy[lane] + dwdy[lane] * dwdy[lane];
         let rho_sq = rx.max(ry);
         let raw_lambda = if rho_sq <= 1e-20 {
             0.0
         } else {
             0.5 * rho_sq.log2()
         } + samp.mip_lod_bias;
-        let clamped = raw_lambda.clamp(min_lod, max_lod);
+        let clamped = raw_lambda.clamp(samp_min_lod, samp_max_lod).clamp(0.0, max_mip);
         // Vulkan Spec §16.9.2: for VK_SAMPLER_MIPMAP_MODE_NEAREST, OpImageQueryLod.x returns
         // the integer mip level `d_l = clamp(ceil(lambda_prime + 0.5) - 1, 0, max_mip)`.
         let mip_sel = if samp.mipmap_mode == 0 {
@@ -13785,6 +13933,7 @@ pub extern "C" fn vrooom_image_texel_ptr(
     x: i32,
     y: i32,
     z_or_layer: i32,
+    sample: i32,
     flags: u32,
 ) -> *mut u8 {
     let Some((img, _)) = lookup_img_samp(desc, img_sb, 0) else {
@@ -13796,7 +13945,17 @@ pub extern "C" fn vrooom_image_texel_ptr(
         || img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
     let is_3d = (flags & SAMPLE_FLAG_DIM_3D) != 0 || img.view_type == VK_IMAGE_VIEW_TYPE_3D;
     let is_arrayed = (flags & SAMPLE_FLAG_ARRAYED) != 0;
+    let has_sample = (flags & SAMPLE_FLAG_HAS_SAMPLE) != 0;
     let layer_limit = img.layer_count.max(1);
+
+    let sample_idx = if has_sample || img.samples > 1 {
+        if sample < 0 || (sample as u32) >= img.samples.max(1) {
+            return core::ptr::null_mut();
+        }
+        sample as u32
+    } else {
+        0
+    };
 
     let (ey, layer, ez) = if is_buf {
         (0, 0, 0)
@@ -13823,9 +13982,16 @@ pub extern "C" fn vrooom_image_texel_ptr(
         };
         (y, lyr, 0)
     };
-    let Some(off) = texel_byte_offset(img, 0, layer, x, ey, ez) else {
+    let Some(base_off) = texel_byte_offset(img, 0, layer, x, ey, ez) else {
         return core::ptr::null_mut();
     };
+    let sample_off = (sample_idx as usize).saturating_mul(img.sample_stride as usize);
+    let Some(off) = base_off.checked_add(sample_off) else {
+        return core::ptr::null_mut();
+    };
+    if off.saturating_add(img.bpp.max(1) as usize) > img.size as usize {
+        return core::ptr::null_mut();
+    }
     unsafe { img.ptr.add(off) }
 }
 
@@ -13850,8 +14016,8 @@ pub extern "C" fn vrooom_sample_2d_quad_nu(
         return;
     }
     unsafe {
-        let mut saved_in = [0.0f32; 32];
-        core::ptr::copy_nonoverlapping(out_rgba4, saved_in.as_mut_ptr(), 32);
+        let mut saved_in = [0.0f32; 64];
+        core::ptr::copy_nonoverlapping(out_rgba4, saved_in.as_mut_ptr(), 64);
         let isbs = *(img_sb4 as *const [u32; 4]);
         let ssbs = *(samp_sb4 as *const [u32; 4]);
         let m4 = *(mask4 as *const [i32; 4]);
@@ -13946,6 +14112,8 @@ pub extern "C" fn vrooom_image_query_lod_quad_nu(
         return;
     }
     unsafe {
+        let mut saved_w = [0.0f32; 4];
+        core::ptr::copy_nonoverlapping(out_xy4, saved_w.as_mut_ptr(), 4);
         let isbs = *(img_sb4 as *const [u32; 4]);
         let ssbs = *(samp_sb4 as *const [u32; 4]);
         let m4 = *(mask4 as *const [i32; 4]);
@@ -13965,6 +14133,7 @@ pub extern "C" fn vrooom_image_query_lod_quad_nu(
             }
             done |= sub;
             let mut tmp = [0.0f32; 8];
+            tmp[0..4].copy_from_slice(&saved_w);
             vrooom_image_query_lod_quad(desc, isb, ssb, u4, v4, tmp.as_mut_ptr());
             for k in 0..4usize {
                 if (sub & (1u8 << k)) != 0 {

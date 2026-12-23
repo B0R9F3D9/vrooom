@@ -789,7 +789,11 @@ pub struct CmdResolveImagePayload {
     pub src_offset: [i32; 3],
     pub dst_offset: [i32; 3],
     pub extent: [u32; 3],
-    pub _pad2: u32,
+    pub aspect_mask: u32,
+    pub resolve_mode: u32,
+    pub stencil_resolve_mode: u32,
+    pub resolve_flags: u32,
+    pub _pad3: u32,
 }
 
 #[repr(C)]

@@ -162,6 +162,10 @@ pub struct CompiledVertexShader {
     pub cull_distance_count: usize,
     /// True if this vertex shader references `BuiltIn::InstanceIndex` (`gl_InstanceIndex`).
     pub uses_instance_index: bool,
+    /// Bitmask of declared vertex input attribute locations (`0..32`).
+    pub input_loc_mask: u32,
+    /// Subset of `input_loc_mask` whose scalar element type is integer (default W = `1u32`, not `1.0f32`).
+    pub input_int_loc_mask: u32,
     pub xfb: XfbLayout,
     pub sample_sites: Vec<SampleSiteDesc>,
     pub bound_samplers: Mutex<HashMap<SamplerCacheKey, Arc<CompiledSamplerHelper>>>,
@@ -2972,7 +2976,7 @@ fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> WaveTexPlan
             let mut unsupported_mask = false;
             if ops.len() > mask_idx {
                 let mask = ops[mask_idx];
-                if (mask & (0x0004 | 0x0080)) != 0 {
+                if (mask & (0x0004 | 0x0010 | 0x0080)) != 0 {
                     unsupported_mask = true;
                 }
                 let mut c = mask_idx + 1;
@@ -2989,7 +2993,11 @@ fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> WaveTexPlan
                 }
             }
             let is_cube = dim == 3;
-            if unsupported_mask || (is_dref && is_explicit) || (is_cube && is_arrayed) {
+            if unsupported_mask
+                || (is_dref && (is_explicit || bias_id.is_some()))
+                || (is_cube && is_arrayed)
+                || (dim == 2 && const_off_id.is_some())
+            {
                 continue;
             }
             spirv_inst_input_ids(inst, &mut in_buf);
@@ -3756,6 +3764,8 @@ struct StageCompileOut {
     clip_distance_count: usize,
     cull_distance_count: usize,
     vs_uses_instance_index: bool,
+    vs_input_loc_mask: u32,
+    vs_input_int_loc_mask: u32,
     uses_discard: bool,
     writes_depth: bool,
     fs_uses_frag_coord: bool,
@@ -4886,6 +4896,48 @@ fn compile_stage_internal(
                 .member_builtins
                 .values()
                 .any(|&b| b == BuiltIn::InstanceIndex));
+    let (mut vs_input_loc_mask, mut vs_input_int_loc_mask) = (0u32, 0u32);
+    if stage == CompileStage::Vertex {
+        fn scalar_is_int(spv: &SpirvModule, ty_id: u32) -> bool {
+            match spv.types.get(&ty_id) {
+                Some(SpirvType::Int { .. }) => true,
+                Some(SpirvType::Vector { elem_ty, .. })
+                | Some(SpirvType::Matrix { col_ty: elem_ty, .. })
+                | Some(SpirvType::Array { elem_ty, .. }) => scalar_is_int(spv, *elem_ty),
+                _ => false,
+            }
+        }
+        fn count_locs(spv: &SpirvModule, ty_id: u32) -> u32 {
+            match spv.types.get(&ty_id) {
+                Some(SpirvType::Matrix { col_count, .. }) => *col_count,
+                Some(SpirvType::Array { elem_ty, len_const_id, .. }) => {
+                    let len = match spv.consts.get(len_const_id) {
+                        Some(SpirvConst::Scalar { bits, .. }) => (*bits as u32).min(32),
+                        _ => 1,
+                    };
+                    len.saturating_mul(count_locs(spv, *elem_ty))
+                }
+                _ => 1,
+            }
+        }
+        for g in spv.global_vars.values() {
+            if g.storage_class == StorageClass::Input && g.decorations.builtin.is_none() {
+                if let Some(loc) = g.decorations.location {
+                    let is_int = scalar_is_int(&spv, g.pointee_ty);
+                    let n_locs = count_locs(&spv, g.pointee_ty).max(1);
+                    for k in 0..n_locs {
+                        let l = loc.saturating_add(k);
+                        if l < 32 {
+                            vs_input_loc_mask |= 1u32 << l;
+                            if is_int {
+                                vs_input_int_loc_mask |= 1u32 << l;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut fs_flat_varying_mask = 0u64;
     let mut fs_nopersp_varying_mask = 0u64;
     for &(slot, is_flat, is_nopersp) in &fs_static.pulled_input_slots {
@@ -4916,6 +4968,8 @@ fn compile_stage_internal(
         clip_distance_count: final_clip_dist,
         cull_distance_count: final_cull_dist,
         vs_uses_instance_index,
+        vs_input_loc_mask,
+        vs_input_int_loc_mask,
         uses_discard,
         writes_depth,
         fs_uses_frag_coord: fs_static.uses_frag_coord,
@@ -5081,6 +5135,8 @@ fn compile_vertex_shader_uncached(
         clip_distance_count: out.clip_distance_count,
         cull_distance_count: out.cull_distance_count,
         uses_instance_index: out.vs_uses_instance_index,
+        input_loc_mask: out.vs_input_loc_mask,
+        input_int_loc_mask: out.vs_input_int_loc_mask,
         xfb: out.xfb,
         sample_sites: out.sample_sites,
         bound_samplers: Mutex::new(HashMap::new()),
@@ -5489,9 +5545,10 @@ fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperIds, Compile
     atomic_u64_sig.params.push(AbiParam::new(types::I64));
     atomic_u64_sig.returns.push(AbiParam::new(types::I64));
 
-    // (desc, img_sb, x, y, z_or_layer, flags) -> *mut u8
+    // (desc, img_sb, x, y, z_or_layer, sample, flags) -> *mut u8
     let mut texel_ptr_sig = Signature::new(cc);
     texel_ptr_sig.params.push(AbiParam::new(ptr_ty));
+    texel_ptr_sig.params.push(AbiParam::new(types::I32));
     texel_ptr_sig.params.push(AbiParam::new(types::I32));
     texel_ptr_sig.params.push(AbiParam::new(types::I32));
     texel_ptr_sig.params.push(AbiParam::new(types::I32));
@@ -16450,6 +16507,7 @@ impl<'a> WaveLowerer<'a> {
         let b_comps = self.eval_val(inst.operands[3])?.as_components();
         let is_a64 = !a_comps.is_empty() && self.fb.func.dfg.value_type(a_comps[0]) == types::I64;
         let is_b64 = !b_comps.is_empty() && self.fb.func.dfg.value_type(b_comps[0]) == types::I64;
+        let a_w = self.int_scalar_info(rt).map(|(w, _)| w).unwrap_or(32);
         let out = if is_a64 {
             let n_logical = a_comps.len() / 4;
             let mut res = Vec::with_capacity(a_comps.len());
@@ -16474,7 +16532,19 @@ impl<'a> WaveLowerer<'a> {
             SimdVal::Vector(res)
         } else {
             let mut res = Vec::with_capacity(a_comps.len());
-            for (c, &av) in a_comps.iter().enumerate() {
+            for (c, &av_raw) in a_comps.iter().enumerate() {
+                // Narrow 8/16-bit ints are stored in I32X4: logical right shift must zero-extend
+                // from `a_w` bits (masking sign-extension of i8/i16), while arithmetic right shift
+                // must sign-extend from `a_w` bits (even for unsigned u8/u16).
+                let av = if a_w == 8 || a_w == 16 {
+                    match kind {
+                        1 => self.normalize_small_int_vec(av_raw, a_w, false),
+                        2 => self.normalize_small_int_vec(av_raw, a_w, true),
+                        _ => av_raw,
+                    }
+                } else {
+                    av_raw
+                };
                 let bv = if is_b64 {
                     let base = (c * 4).min(b_comps.len().saturating_sub(4));
                     let mut v = self.splat_i32(0);
@@ -17602,59 +17672,231 @@ impl<'a> WaveLowerer<'a> {
             Op::FunctionCall => self.emit_function_call(inst),
             Op::BitReverse => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                let a = self.eval_val(ops[2])?;
-                let v = self.map_unary(&a, |s, x| s.emit_lane_unary_i32(x, |fb, sx| fb.ins().bitrev(sx)));
-                self.define_ssa(rid, rt, v);
+                let a_comps = self.eval_val(ops[2])?.as_components();
+                let (w, _) = self.int_scalar_info(rt).unwrap_or((32, false));
+                let is_64 =
+                    !a_comps.is_empty() && self.fb.func.dfg.value_type(a_comps[0]) == types::I64;
+                let out = if is_64 {
+                    let res: Vec<Value> = a_comps
+                        .into_iter()
+                        .map(|sx| self.fb.ins().bitrev(sx))
+                        .collect();
+                    SimdVal::Vector(res)
+                } else {
+                    let shift = (32u32.saturating_sub(w)) as i64;
+                    let res: Vec<Value> = a_comps
+                        .into_iter()
+                        .map(|x| {
+                            self.emit_lane_unary_i32(x, |fb, sx| {
+                                let rev = fb.ins().bitrev(sx);
+                                if shift > 0 {
+                                    fb.ins().ushr_imm_u(rev, shift)
+                                } else {
+                                    rev
+                                }
+                            })
+                        })
+                        .collect();
+                    let raw = if res.len() == 1 {
+                        SimdVal::Scalar(res[0])
+                    } else {
+                        SimdVal::Vector(res)
+                    };
+                    self.normalize_int_result(raw, rt)
+                };
+                self.define_ssa(rid, rt, out);
                 Ok(())
             }
             Op::BitCount => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                let a = self.eval_val(ops[2])?;
-                let v = self.map_unary(&a, |s, x| s.emit_lane_unary_i32(x, |fb, sx| fb.ins().popcnt(sx)));
-                self.define_ssa(rid, rt, v);
+                let a_comps = self.eval_val(ops[2])?.as_components();
+                let src_w = self
+                    .value_type_id(ops[2])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .map(|(w, _)| w)
+                    .unwrap_or(32);
+                let (dst_w, _) = self.int_scalar_info(rt).unwrap_or((32, false));
+                let is_a64 =
+                    !a_comps.is_empty() && self.fb.func.dfg.value_type(a_comps[0]) == types::I64;
+                let out = if is_a64 {
+                    let counts64: Vec<Value> = a_comps
+                        .into_iter()
+                        .map(|sx| self.fb.ins().popcnt(sx))
+                        .collect();
+                    if dst_w == 64 {
+                        SimdVal::Vector(counts64)
+                    } else {
+                        let n_logical = counts64.len() / 4;
+                        let mut res = Vec::with_capacity(n_logical);
+                        for c in 0..n_logical {
+                            let mut v = self.splat_i32(0);
+                            for lane in 0..4u8 {
+                                let s = self
+                                    .fb
+                                    .ins()
+                                    .ireduce(types::I32, counts64[c * 4 + lane as usize]);
+                                v = self.fb.ins().insertlane(v, s, lane);
+                            }
+                            res.push(v);
+                        }
+                        let raw = if res.len() == 1 {
+                            SimdVal::Scalar(res[0])
+                        } else {
+                            SimdVal::Vector(res)
+                        };
+                        self.normalize_int_result(raw, rt)
+                    }
+                } else {
+                    let res: Vec<Value> = a_comps
+                        .into_iter()
+                        .map(|x| {
+                            let masked = if src_w == 8 || src_w == 16 {
+                                self.normalize_small_int_vec(x, src_w, false)
+                            } else {
+                                x
+                            };
+                            self.emit_lane_unary_i32(masked, |fb, sx| fb.ins().popcnt(sx))
+                        })
+                        .collect();
+                    if dst_w == 64 {
+                        let mut out64 = Vec::with_capacity(res.len() * 4);
+                        for &v in &res {
+                            for lane in 0..4u8 {
+                                let s = self.fb.ins().extractlane(v, lane);
+                                out64.push(self.fb.ins().uextend(types::I64, s));
+                            }
+                        }
+                        SimdVal::Vector(out64)
+                    } else {
+                        let raw = if res.len() == 1 {
+                            SimdVal::Scalar(res[0])
+                        } else {
+                            SimdVal::Vector(res)
+                        };
+                        self.normalize_int_result(raw, rt)
+                    }
+                };
+                self.define_ssa(rid, rt, out);
                 Ok(())
             }
             Op::BitFieldInsert => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
                 let base = self.eval_val(ops[2])?.as_components();
                 let insert = self.eval_val(ops[3])?.as_components();
-                let offset = self.eval_val(ops[4])?.as_scalar()?;
-                let count = self.eval_val(ops[5])?.as_scalar()?;
-                let mut out = Vec::with_capacity(base.len());
-                for i in 0..base.len() {
-                    let mut res = self.zero_vec(types::I32X4);
+                let offset = self.eval_val(ops[4])?.as_components();
+                let count = self.eval_val(ops[5])?.as_components();
+                let (bw, _) = self.int_scalar_info(rt).unwrap_or((32, false));
+                let is_b64 = !base.is_empty() && self.fb.func.dfg.value_type(base[0]) == types::I64;
+                let is_o64 =
+                    !offset.is_empty() && self.fb.func.dfg.value_type(offset[0]) == types::I64;
+                let is_c64 =
+                    !count.is_empty() && self.fb.func.dfg.value_type(count[0]) == types::I64;
+                let (ow, osigned) = self
+                    .value_type_id(ops[4])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .unwrap_or((if is_o64 { 64 } else { 32 }, true));
+                let (cw, csigned) = self
+                    .value_type_id(ops[5])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .unwrap_or((if is_c64 { 64 } else { 32 }, true));
+                let n_logical = if is_b64 { base.len() / 4 } else { base.len() };
+                let o_logical = if is_o64 { offset.len() / 4 } else { offset.len() };
+                let c_logical = if is_c64 { count.len() / 4 } else { count.len() };
+                let mut out_i32 = Vec::with_capacity(if is_b64 { 0 } else { n_logical });
+                let mut out_i64 = Vec::with_capacity(if is_b64 { base.len() } else { 0 });
+
+                for c in 0..n_logical {
+                    let mut res_v = if is_b64 {
+                        Value::from_u32(0)
+                    } else {
+                        self.zero_vec(types::I32X4)
+                    };
+                    let oc = c.min(o_logical.saturating_sub(1));
+                    let cc = c.min(c_logical.saturating_sub(1));
                     for lane in 0..4u8 {
-                        let sb = self.fb.ins().extractlane(base[i], lane);
-                        let si = self.fb.ins().extractlane(insert[i], lane);
-                        let so = self.fb.ins().extractlane(offset, lane);
-                        let sc = self.fb.ins().extractlane(count, lane);
-                        let b64 = self.fb.ins().uextend(types::I64, sb);
-                        let i64v = self.fb.ins().uextend(types::I64, si);
-                        let o32 = self.fb.ins().band_imm_u(so, 31);
-                        let o64 = self.fb.ins().uextend(types::I64, o32);
-                        let c0 = self.fb.ins().iconst(types::I32, 0);
-                        let c32 = self.fb.ins().iconst(types::I32, 32);
-                        let sc0 = self.fb.ins().smax(sc, c0);
-                        let sc_clamp = self.fb.ins().smin(sc0, c32);
-                        let c64 = self.fb.ins().uextend(types::I64, sc_clamp);
-                        let one64 = self.fb.ins().iconst(types::I64, 1);
-                        let sh1 = self.fb.ins().ishl(one64, c64);
-                        let m_un = self.fb.ins().isub(sh1, one64);
-                        let mask = self.fb.ins().ishl(m_un, o64);
+                        let b64 = if is_b64 {
+                            base[c * 4 + lane as usize]
+                        } else {
+                            let sb = self.fb.ins().extractlane(base[c], lane);
+                            self.fb.ins().uextend(types::I64, sb)
+                        };
+                        let i64v = if is_b64 {
+                            insert[c * 4 + lane as usize]
+                        } else {
+                            let si = self.fb.ins().extractlane(insert[c], lane);
+                            self.fb.ins().uextend(types::I64, si)
+                        };
+                        let o64_raw = if is_o64 {
+                            offset[oc * 4 + lane as usize]
+                        } else {
+                            let ov = if ow == 8 || ow == 16 {
+                                self.normalize_small_int_vec(offset[oc], ow, osigned)
+                            } else {
+                                offset[oc]
+                            };
+                            let so = self.fb.ins().extractlane(ov, lane);
+                            if osigned {
+                                self.fb.ins().sextend(types::I64, so)
+                            } else {
+                                self.fb.ins().uextend(types::I64, so)
+                            }
+                        };
+                        let c64_raw = if is_c64 {
+                            count[cc * 4 + lane as usize]
+                        } else {
+                            let cv = if cw == 8 || cw == 16 {
+                                self.normalize_small_int_vec(count[cc], cw, csigned)
+                            } else {
+                                count[cc]
+                            };
+                            let sc = self.fb.ins().extractlane(cv, lane);
+                            if csigned {
+                                self.fb.ins().sextend(types::I64, sc)
+                            } else {
+                                self.fb.ins().uextend(types::I64, sc)
+                            }
+                        };
+                        let zero64 = self.fb.ins().iconst(types::I64, 0);
+                        let all_ones = self.fb.ins().iconst(types::I64, -1);
+                        let bw64 = self.fb.ins().iconst(types::I64, bw as i64);
+                        let c64_const = self.fb.ins().iconst(types::I64, 64);
+                        let is_noop = {
+                            let c_le_0 = self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, c64_raw, zero64);
+                            let o_ge_w = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, o64_raw, bw64);
+                            self.fb.ins().bor(c_le_0, o_ge_w)
+                        };
+                        let o_safe = self.fb.ins().band_imm_u(o64_raw, 63);
+                        let c_pos = self.fb.ins().smax(c64_raw, zero64);
+                        let c_safe = self.fb.ins().smin(c_pos, bw64);
+                        let sh_m = self.fb.ins().isub(c64_const, c_safe);
+                        let m_un = self.fb.ins().ushr(all_ones, sh_m);
+                        let mask = self.fb.ins().ishl(m_un, o_safe);
                         let not_m = self.fb.ins().bnot(mask);
                         let kept = self.fb.ins().band(b64, not_m);
-                        let ins_sh = self.fb.ins().ishl(i64v, o64);
+                        let ins_sh = self.fb.ins().ishl(i64v, o_safe);
                         let ins_m = self.fb.ins().band(ins_sh, mask);
                         let comb = self.fb.ins().bor(kept, ins_m);
-                        let r32 = self.fb.ins().ireduce(types::I32, comb);
-                        res = self.fb.ins().insertlane(res, r32, lane);
+                        let final64 = self.fb.ins().select(is_noop, b64, comb);
+                        if is_b64 {
+                            out_i64.push(final64);
+                        } else {
+                            let r32 = self.fb.ins().ireduce(types::I32, final64);
+                            res_v = self.fb.ins().insertlane(res_v, r32, lane);
+                        }
                     }
-                    out.push(res);
+                    if !is_b64 {
+                        out_i32.push(res_v);
+                    }
                 }
-                let val = if out.len() == 1 {
-                    SimdVal::Scalar(out[0])
+                let val = if is_b64 {
+                    SimdVal::Vector(out_i64)
                 } else {
-                    SimdVal::Vector(out)
+                    let raw = if out_i32.len() == 1 {
+                        SimdVal::Scalar(out_i32[0])
+                    } else {
+                        SimdVal::Vector(out_i32)
+                    };
+                    self.normalize_int_result(raw, rt)
                 };
                 self.define_ssa(rid, rt, val);
                 Ok(())
@@ -17663,48 +17905,123 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
                 let is_signed = inst.op == Op::BitFieldSExtract;
                 let base = self.eval_val(ops[2])?.as_components();
-                let offset = self.eval_val(ops[3])?.as_scalar()?;
-                let count = self.eval_val(ops[4])?.as_scalar()?;
-                let mut out = Vec::with_capacity(base.len());
-                for i in 0..base.len() {
-                    let mut res = self.zero_vec(types::I32X4);
+                let offset = self.eval_val(ops[3])?.as_components();
+                let count = self.eval_val(ops[4])?.as_components();
+                let (bw, _) = self.int_scalar_info(rt).unwrap_or((32, is_signed));
+                let is_b64 = !base.is_empty() && self.fb.func.dfg.value_type(base[0]) == types::I64;
+                let is_o64 =
+                    !offset.is_empty() && self.fb.func.dfg.value_type(offset[0]) == types::I64;
+                let is_c64 =
+                    !count.is_empty() && self.fb.func.dfg.value_type(count[0]) == types::I64;
+                let (ow, osigned) = self
+                    .value_type_id(ops[3])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .unwrap_or((if is_o64 { 64 } else { 32 }, true));
+                let (cw, csigned) = self
+                    .value_type_id(ops[4])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .unwrap_or((if is_c64 { 64 } else { 32 }, true));
+                let n_logical = if is_b64 { base.len() / 4 } else { base.len() };
+                let o_logical = if is_o64 { offset.len() / 4 } else { offset.len() };
+                let c_logical = if is_c64 { count.len() / 4 } else { count.len() };
+                let mut out_i32 = Vec::with_capacity(if is_b64 { 0 } else { n_logical });
+                let mut out_i64 = Vec::with_capacity(if is_b64 { base.len() } else { 0 });
+
+                for c in 0..n_logical {
+                    let mut res_v = if is_b64 {
+                        Value::from_u32(0)
+                    } else {
+                        self.zero_vec(types::I32X4)
+                    };
+                    let oc = c.min(o_logical.saturating_sub(1));
+                    let cc = c.min(c_logical.saturating_sub(1));
+                    let base_v = if !is_b64 && (bw == 8 || bw == 16) {
+                        self.normalize_small_int_vec(base[c], bw, false)
+                    } else if !is_b64 {
+                        base[c]
+                    } else {
+                        Value::from_u32(0)
+                    };
                     for lane in 0..4u8 {
-                        let sb = self.fb.ins().extractlane(base[i], lane);
-                        let so = self.fb.ins().extractlane(offset, lane);
-                        let sc = self.fb.ins().extractlane(count, lane);
-                        let b64 = self.fb.ins().uextend(types::I64, sb);
-                        let o32 = self.fb.ins().band_imm_u(so, 31);
-                        let o64 = self.fb.ins().uextend(types::I64, o32);
-                        let c0 = self.fb.ins().iconst(types::I32, 0);
-                        let c32 = self.fb.ins().iconst(types::I32, 32);
-                        let sc0 = self.fb.ins().smax(sc, c0);
-                        let sc_clamp = self.fb.ins().smin(sc0, c32);
-                        let c64 = self.fb.ins().uextend(types::I64, sc_clamp);
-                        let one64 = self.fb.ins().iconst(types::I64, 1);
-                        let sh1 = self.fb.ins().ishl(one64, c64);
-                        let mask = self.fb.ins().isub(sh1, one64);
-                        let shifted = self.fb.ins().ushr(b64, o64);
+                        let b64 = if is_b64 {
+                            base[c * 4 + lane as usize]
+                        } else {
+                            let sb = self.fb.ins().extractlane(base_v, lane);
+                            self.fb.ins().uextend(types::I64, sb)
+                        };
+                        let o64_raw = if is_o64 {
+                            offset[oc * 4 + lane as usize]
+                        } else {
+                            let ov = if ow == 8 || ow == 16 {
+                                self.normalize_small_int_vec(offset[oc], ow, osigned)
+                            } else {
+                                offset[oc]
+                            };
+                            let so = self.fb.ins().extractlane(ov, lane);
+                            if osigned {
+                                self.fb.ins().sextend(types::I64, so)
+                            } else {
+                                self.fb.ins().uextend(types::I64, so)
+                            }
+                        };
+                        let c64_raw = if is_c64 {
+                            count[cc * 4 + lane as usize]
+                        } else {
+                            let cv = if cw == 8 || cw == 16 {
+                                self.normalize_small_int_vec(count[cc], cw, csigned)
+                            } else {
+                                count[cc]
+                            };
+                            let sc = self.fb.ins().extractlane(cv, lane);
+                            if csigned {
+                                self.fb.ins().sextend(types::I64, sc)
+                            } else {
+                                self.fb.ins().uextend(types::I64, sc)
+                            }
+                        };
+                        let zero64 = self.fb.ins().iconst(types::I64, 0);
+                        let all_ones = self.fb.ins().iconst(types::I64, -1);
+                        let bw64 = self.fb.ins().iconst(types::I64, bw as i64);
+                        let c64_const = self.fb.ins().iconst(types::I64, 64);
+                        let is_zero = {
+                            let c_le_0 = self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, c64_raw, zero64);
+                            let o_ge_w = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, o64_raw, bw64);
+                            self.fb.ins().bor(c_le_0, o_ge_w)
+                        };
+                        let o_safe = self.fb.ins().band_imm_u(o64_raw, 63);
+                        let c_pos = self.fb.ins().smax(c64_raw, zero64);
+                        let c_safe = self.fb.ins().smin(c_pos, bw64);
+                        let sh_m = self.fb.ins().isub(c64_const, c_safe);
+                        let mask = self.fb.ins().ushr(all_ones, sh_m);
+                        let shifted = self.fb.ins().ushr(b64, o_safe);
                         let u_ext = self.fb.ins().band(shifted, mask);
-                        let r64 = if is_signed {
-                            let is_z = self.fb.ins().icmp_imm_u(IntCC::Equal, sc_clamp, 0);
-                            let c64_const = self.fb.ins().iconst(types::I64, 64);
-                            let sh = self.fb.ins().isub(c64_const, c64);
-                            let up = self.fb.ins().ishl(u_ext, sh);
-                            let sext = self.fb.ins().sshr(up, sh);
-                            let z64 = self.fb.ins().iconst(types::I64, 0);
-                            self.fb.ins().select(is_z, z64, sext)
+                        let extracted = if is_signed {
+                            let up = self.fb.ins().ishl(u_ext, sh_m);
+                            self.fb.ins().sshr(up, sh_m)
                         } else {
                             u_ext
                         };
-                        let r32 = self.fb.ins().ireduce(types::I32, r64);
-                        res = self.fb.ins().insertlane(res, r32, lane);
+                        let final64 = self.fb.ins().select(is_zero, zero64, extracted);
+                        if is_b64 {
+                            out_i64.push(final64);
+                        } else {
+                            let r32 = self.fb.ins().ireduce(types::I32, final64);
+                            res_v = self.fb.ins().insertlane(res_v, r32, lane);
+                        }
                     }
-                    out.push(res);
+                    if !is_b64 {
+                        out_i32.push(res_v);
+                    }
                 }
-                let val = if out.len() == 1 {
-                    SimdVal::Scalar(out[0])
+                let val = if is_b64 {
+                    SimdVal::Vector(out_i64)
                 } else {
-                    SimdVal::Vector(out)
+                    let raw = if out_i32.len() == 1 {
+                        SimdVal::Scalar(out_i32[0])
+                    } else {
+                        SimdVal::Vector(out_i32)
+                    };
+                    self.normalize_int_result(raw, rt)
                 };
                 self.define_ssa(rid, rt, val);
                 Ok(())
@@ -18475,6 +18792,11 @@ impl<'a> WaveLowerer<'a> {
                 let src_comps = self.eval_val(ops[2])?.as_components();
                 let src_is_64 =
                     !src_comps.is_empty() && self.fb.func.dfg.value_type(src_comps[0]) == types::I64;
+                let src_w = self
+                    .value_type_id(ops[2])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .map(|(w, _)| w)
+                    .unwrap_or(if src_is_64 { 64 } else { 32 });
                 let (dst_w, dst_signed) = self.int_scalar_info(rt).unwrap_or((32, signed));
                 let dst_is_64 = dst_w == 64;
 
@@ -18482,7 +18804,14 @@ impl<'a> WaveLowerer<'a> {
                     (true, true) => SimdVal::Vector(src_comps),
                     (false, true) => {
                         let mut res = Vec::with_capacity(src_comps.len() * 4);
-                        for &sv in &src_comps {
+                        for &sv_raw in &src_comps {
+                            // Narrow 8/16-bit sources must be zero-extended (OpUConvert) or
+                            // sign-extended (OpSConvert) from `src_w` before widening to I64.
+                            let sv = if src_w == 8 || src_w == 16 {
+                                self.normalize_small_int_vec(sv_raw, src_w, signed)
+                            } else {
+                                sv_raw
+                            };
                             for lane in 0..4u8 {
                                 let s = self.fb.ins().extractlane(sv, lane);
                                 let ext = if signed {
@@ -18516,7 +18845,14 @@ impl<'a> WaveLowerer<'a> {
                     (false, false) => {
                         let res: Vec<Value> = src_comps
                             .into_iter()
-                            .map(|v| self.normalize_small_int_vec(v, dst_w, dst_signed))
+                            .map(|v| {
+                                let widened = if (src_w == 8 || src_w == 16) && dst_w > src_w {
+                                    self.normalize_small_int_vec(v, src_w, signed)
+                                } else {
+                                    v
+                                };
+                                self.normalize_small_int_vec(widened, dst_w, dst_signed)
+                            })
                             .collect();
                         if res.len() == 1 {
                             SimdVal::Scalar(res[0])
@@ -19372,6 +19708,13 @@ impl<'a> WaveLowerer<'a> {
         )
     }
 
+    fn is_image_ms(&self, image_ty: u32) -> bool {
+        matches!(
+            self.spv.types.get(&image_ty),
+            Some(SpirvType::Image { ms, .. }) if *ms != 0
+        )
+    }
+
     fn image_dim(&self, image_ty: u32) -> u32 {
         match self.spv.types.get(&image_ty) {
             Some(SpirvType::Image { dim, .. }) => *dim,
@@ -19590,6 +19933,7 @@ impl<'a> WaveLowerer<'a> {
         let mut lod_id: Option<u32> = None;
         let mut grad_ids: Option<(u32, u32)> = None;
         let mut const_offset_id: Option<u32> = None;
+        let mut dyn_offset_id: Option<u32> = None;
         let mut min_lod_id: Option<u32> = None;
         if ops.len() > mask_idx {
             let mask = ops[mask_idx];
@@ -19611,6 +19955,7 @@ impl<'a> WaveLowerer<'a> {
                 cursor += 1;
             }
             if (mask & 0x0010) != 0 && cursor < ops.len() {
+                dyn_offset_id = Some(ops[cursor]);
                 cursor += 1;
             }
             if (mask & 0x0020) != 0 && cursor < ops.len() {
@@ -19654,7 +19999,12 @@ impl<'a> WaveLowerer<'a> {
         if min_lod_id.is_some() {
             flags_u32 |= SAMPLE_FLAG_HAS_MIN_LOD;
         }
-        if let Some(cid) = const_offset_id {
+        // Use per-lane dynamic offset scratch slots whenever `Offset` (0x0010) is used, or for
+        // 3D `ConstOffset` (which needs a 3rd Z offset component beyond the 2x i8 flag encoding).
+        let dyn_offset_src = dyn_offset_id.or(if is_3d { const_offset_id } else { None });
+        if dyn_offset_src.is_some() {
+            flags_u32 |= SAMPLE_FLAG_DYN_OFFSET;
+        } else if let Some(cid) = const_offset_id {
             let (ox, oy) = self.decode_const_ivec2(cid);
             flags_u32 |= SAMPLE_FLAG_CONST_OFFSET
                 | ((ox as u8 as u32) << 16)
@@ -19687,6 +20037,7 @@ impl<'a> WaveLowerer<'a> {
             && !is_cube
             && !is_1d
             && const_offset_id.is_none()
+            && dyn_offset_id.is_none()
             && grad_ids.is_none()
             && min_lod_id.is_none()
             && img_dyn_binding.is_none()
@@ -19746,6 +20097,12 @@ impl<'a> WaveLowerer<'a> {
             let mlv = self.eval_val(mlid)?.as_scalar()?;
             self.fb.ins().store(MemFlagsData::new(), mlv, out_ptr, 32);
         }
+        if is_dref {
+            if let Some(bid) = bias_id {
+                let bv = self.eval_val(bid)?.as_scalar()?;
+                self.fb.ins().store(MemFlagsData::new(), bv, out_ptr, 48);
+            }
+        }
         if let Some((dx_id, dy_id)) = grad_ids {
             let dx = self.eval_val(dx_id)?.as_components();
             let dy = self.eval_val(dy_id)?.as_components();
@@ -19763,6 +20120,16 @@ impl<'a> WaveLowerer<'a> {
             // Store 3rd gradient component (Cube / 3D `textureGrad`) past `img_sb4`/`samp_sb4`/`mask4`.
             self.fb.ins().store(MemFlagsData::new(), dx_w, out_ptr, 176);
             self.fb.ins().store(MemFlagsData::new(), dy_w, out_ptr, 192);
+        }
+        if let Some(oid) = dyn_offset_src {
+            let oc = self.eval_val(oid)?.as_components();
+            let zero_i = self.splat_i32(0);
+            let ox_v = oc.first().copied().unwrap_or(zero_i);
+            let oy_v = oc.get(1).copied().unwrap_or(zero_i);
+            let oz_v = oc.get(2).copied().unwrap_or(zero_i);
+            self.fb.ins().store(MemFlagsData::new(), ox_v, out_ptr, 208);
+            self.fb.ins().store(MemFlagsData::new(), oy_v, out_ptr, 224);
+            self.fb.ins().store(MemFlagsData::new(), oz_v, out_ptr, 240);
         }
 
         if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
@@ -19814,7 +20181,7 @@ impl<'a> WaveLowerer<'a> {
                     is_dref,
                     is_arrayed,
                     has_bias: bias_id.is_some(),
-                    has_offset: const_offset_id.is_some(),
+                    has_offset: const_offset_id.is_some() || dyn_offset_id.is_some(),
                     has_grad: grad_ids.is_some(),
                     has_min_lod: min_lod_id.is_some(),
                     dim_kind,
@@ -20145,11 +20512,13 @@ impl<'a> WaveLowerer<'a> {
         let coord = self.eval_val(ops[3])?.as_components();
         let u_v = coord[0];
         let v_v = coord.get(1).copied().unwrap_or_else(|| self.splat_f32(0.0));
+        let w_v = coord.get(2).copied().unwrap_or_else(|| self.splat_f32(0.0));
         let u4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
         let v4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
         let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
         self.fb.ins().store(MemFlagsData::new(), u_v, u4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), v_v, v4_ptr, 0);
+        self.fb.ins().store(MemFlagsData::new(), w_v, out_ptr, 0);
 
         if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
@@ -22857,10 +23226,14 @@ impl<'a> WaveLowerer<'a> {
         };
         let dim = self.image_dim(image_ty);
         let is_arrayed = self.is_image_arrayed(image_ty);
+        let is_ms = self.is_image_ms(image_ty);
         let is_cube = dim == 3;
         let mut flags_u32 = 0u32;
         if is_arrayed || is_cube {
             flags_u32 |= SAMPLE_FLAG_ARRAYED;
+        }
+        if is_ms {
+            flags_u32 |= SAMPLE_FLAG_HAS_SAMPLE;
         }
         if dim == 0 {
             flags_u32 |= SAMPLE_FLAG_DIM_1D;
@@ -22873,6 +23246,11 @@ impl<'a> WaveLowerer<'a> {
         let x_v = coord[0];
         let y_v = coord.get(1).copied().unwrap_or_else(|| self.splat_i32(0));
         let z_v = coord.get(2).copied().unwrap_or_else(|| self.splat_i32(0));
+        let sample_v = if is_ms && ops.len() > 4 {
+            self.eval_val(ops[4])?.as_scalar()?
+        } else {
+            self.splat_i32(0)
+        };
 
         let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
         let flags_v = self.fb.ins().iconst(types::I32, flags_u32 as i64);
@@ -22881,9 +23259,10 @@ impl<'a> WaveLowerer<'a> {
             let xs = self.fb.ins().extractlane(x_v, lane as u8);
             let ys = self.fb.ins().extractlane(y_v, lane as u8);
             let zs = self.fb.ins().extractlane(z_v, lane as u8);
+            let ss = self.fb.ins().extractlane(sample_v, lane as u8);
             let call = self.fb.ins().call(
                 self.math.image_texel_ptr,
-                &[self.desc_table_ptr, sb_s, xs, ys, zs, flags_v],
+                &[self.desc_table_ptr, sb_s, xs, ys, zs, ss, flags_v],
             );
             let ptr_val = self.fb.inst_results(call)[0];
             self.new_opt_tracked_var(types::I64, ptr_val)

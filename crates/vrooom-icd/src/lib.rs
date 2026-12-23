@@ -59,7 +59,7 @@ use graphics::{
     DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT, DYN_SCISSOR,
     DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE,
     DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT,
-    MAX_COLOR_ATTACHMENTS, MAX_FB_ATTACHMENTS, MAX_SUBPASSES,
+    MAX_COLOR_ATTACHMENTS,
 };
 use wsi::SwapchainState;
 use vrooom_cmd::{
@@ -3157,6 +3157,17 @@ impl VulkanDriver for VrooomDriver {
         sys::VK_SUCCESS
     }
 
+    unsafe fn get_physical_device_tool_properties(
+        _physical_device: sys::VkPhysicalDevice,
+        p_tool_count: *mut u32,
+        _p_tool_properties: *mut sys::VkPhysicalDeviceToolProperties,
+    ) -> sys::VkResult {
+        if !p_tool_count.is_null() {
+            *p_tool_count = 0;
+        }
+        sys::VK_SUCCESS
+    }
+
     unsafe fn get_physical_device_properties(
         physical_device: sys::VkPhysicalDevice,
         p_properties: *mut sys::VkPhysicalDeviceProperties,
@@ -5201,14 +5212,25 @@ impl VulkanDriver for VrooomDriver {
         if p_bind_infos.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
+        let mut first_err = sys::VK_SUCCESS;
         for i in 0..bind_info_count as usize {
             let info = &*p_bind_infos.add(i);
+            let mut status_ptr: *mut sys::VkResult = core::ptr::null_mut();
+            walk_pnext(info.pNext, |node| {
+                if (*node).sType == sys::VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS {
+                    let st = &*(node as *const sys::VkBindMemoryStatus);
+                    status_ptr = st.pResult;
+                }
+            });
             let res = Self::bind_buffer_memory(device, info.buffer, info.memory, info.memoryOffset);
-            if res != sys::VK_SUCCESS {
-                return res;
+            if !status_ptr.is_null() {
+                *status_ptr = res;
+            }
+            if res != sys::VK_SUCCESS && first_err == sys::VK_SUCCESS {
+                first_err = res;
             }
         }
-        sys::VK_SUCCESS
+        first_err
     }
 
     // ------------------------------------------------------------------------
@@ -6057,10 +6079,12 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        let mut first_err = sys::VK_SUCCESS;
         for i in 0..bind_info_count as usize {
             let info = &*p_bind_infos.add(i);
             let mut plane_aspect = 0u32;
             let mut native_buf: Option<android::VkNativeBufferANDROID> = None;
+            let mut status_ptr: *mut sys::VkResult = core::ptr::null_mut();
             walk_pnext(info.pNext, |node| match (*node).sType {
                 sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO => {
                     let pi = &*(node as *const sys::VkBindImagePlaneMemoryInfo);
@@ -6069,8 +6093,20 @@ impl VulkanDriver for VrooomDriver {
                 android::VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID => {
                     native_buf = Some(*(node as *const android::VkNativeBufferANDROID));
                 }
+                sys::VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS => {
+                    let st = &*(node as *const sys::VkBindMemoryStatus);
+                    status_ptr = st.pResult;
+                }
                 _ => {}
             });
+            let set_status = |res: sys::VkResult, first_err: &mut sys::VkResult| {
+                if !status_ptr.is_null() {
+                    *status_ptr = res;
+                }
+                if res != sys::VK_SUCCESS && *first_err == sys::VK_SUCCESS {
+                    *first_err = res;
+                }
+            };
             if let Some(nb) = native_buf {
                 if !info.image.is_null() && !nb.handle.is_null() {
                     let img_h = GenHandle::from_raw_handle(info.image);
@@ -6110,28 +6146,33 @@ impl VulkanDriver for VrooomDriver {
                             }
                         }
                     }
+                    set_status(sys::VK_SUCCESS, &mut first_err);
                     continue;
                 }
             }
             if let Some(pl) = ImageState::plane_index_from_aspect(plane_aspect) {
                 if info.image.is_null() || info.memory.is_null() {
-                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
                 }
                 let mem_h = GenHandle::from_raw_handle(info.memory);
                 let (mem_ptr, mem_size) = {
                     let mems = dev.pools.memories.lock().unwrap();
                     let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
-                        return sys::VK_ERROR_INITIALIZATION_FAILED;
+                        set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                        continue;
                     };
                     (m.ptr, m.size as u64)
                 };
                 if info.memoryOffset > mem_size {
-                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
                 }
                 let img_h = GenHandle::from_raw_handle(info.image);
                 let mut imgs = dev.pools.images.lock().unwrap();
                 let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
-                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                    set_status(sys::VK_ERROR_INITIALIZATION_FAILED, &mut first_err);
+                    continue;
                 };
                 if pl < img.plane_count as usize {
                     let p_ptr = mem_ptr.add(info.memoryOffset as usize);
@@ -6144,14 +6185,13 @@ impl VulkanDriver for VrooomDriver {
                     }
                     dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                 }
+                set_status(sys::VK_SUCCESS, &mut first_err);
                 continue;
             }
             let res = Self::bind_image_memory(device, info.image, info.memory, info.memoryOffset);
-            if res != sys::VK_SUCCESS {
-                return res;
-            }
+            set_status(res, &mut first_err);
         }
-        sys::VK_SUCCESS
+        first_err
     }
 
     unsafe fn create_image_view(
@@ -6324,13 +6364,22 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let info = &*p_create_info;
-        let mut rp = RenderPassState::default();
         let att_count = if info.pAttachments.is_null() {
             0
         } else {
-            (info.attachmentCount as usize).min(MAX_FB_ATTACHMENTS)
+            info.attachmentCount as usize
         };
-        rp.attachment_count = att_count;
+        let mut rp = RenderPassState {
+            attachment_count: att_count,
+            attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
+            attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
+            attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
+            attachment_stencil_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
+            attachment_is_depth_stencil: vec![false; att_count],
+            attachment_used: vec![false; att_count],
+            subpass_count: 0,
+            subpasses: Vec::new(),
+        };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);
             rp.attachment_load_ops[i] = att.loadOp;
@@ -6342,8 +6391,9 @@ impl VulkanDriver for VrooomDriver {
                 .unwrap_or(false);
         }
         if info.subpassCount > 0 && !info.pSubpasses.is_null() {
-            let sp_n = (info.subpassCount as usize).min(MAX_SUBPASSES);
+            let sp_n = info.subpassCount as usize;
             rp.subpass_count = sp_n;
+            rp.subpasses.resize(sp_n, SubpassState::default());
             for si in 0..sp_n {
                 let sp = &*info.pSubpasses.add(si);
                 let mut sp_state = SubpassState::default();
@@ -6413,11 +6463,12 @@ impl VulkanDriver for VrooomDriver {
                     sp0.color_count += 1;
                 }
             }
-            rp.subpasses[0] = sp0;
+            rp.subpasses.push(sp0);
         }
+        rp.recompute_used_attachments();
         let dev = &*(device as *const VrooomDevice);
         let mut guard = dev.pools.render_passes.lock().unwrap();
-        let Some((slot, gen)) = guard.insert(rp) else {
+        let Some((slot, gen)) = guard.insert(Arc::new(rp)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
         *p_render_pass = GenHandle::pack(HandleKind::RenderPass, slot, gen).into_raw_handle();
@@ -6434,13 +6485,22 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let info = &*p_create_info;
-        let mut rp = RenderPassState::default();
         let att_count = if info.pAttachments.is_null() {
             0
         } else {
-            (info.attachmentCount as usize).min(MAX_FB_ATTACHMENTS)
+            info.attachmentCount as usize
         };
-        rp.attachment_count = att_count;
+        let mut rp = RenderPassState {
+            attachment_count: att_count,
+            attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
+            attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
+            attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
+            attachment_stencil_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
+            attachment_is_depth_stencil: vec![false; att_count],
+            attachment_used: vec![false; att_count],
+            subpass_count: 0,
+            subpasses: Vec::new(),
+        };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);
             rp.attachment_load_ops[i] = att.loadOp;
@@ -6452,8 +6512,9 @@ impl VulkanDriver for VrooomDriver {
                 .unwrap_or(false);
         }
         if info.subpassCount > 0 && !info.pSubpasses.is_null() {
-            let sp_n = (info.subpassCount as usize).min(MAX_SUBPASSES);
+            let sp_n = info.subpassCount as usize;
             rp.subpass_count = sp_n;
+            rp.subpasses.resize(sp_n, SubpassState::default());
             for si in 0..sp_n {
                 let sp = &*info.pSubpasses.add(si);
                 let mut sp_state = SubpassState::default();
@@ -6531,11 +6592,12 @@ impl VulkanDriver for VrooomDriver {
                     sp0.color_count += 1;
                 }
             }
-            rp.subpasses[0] = sp0;
+            rp.subpasses.push(sp0);
         }
+        rp.recompute_used_attachments();
         let dev = &*(device as *const VrooomDevice);
         let mut guard = dev.pools.render_passes.lock().unwrap();
-        let Some((slot, gen)) = guard.insert(rp) else {
+        let Some((slot, gen)) = guard.insert(Arc::new(rp)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
         *p_render_pass = GenHandle::pack(HandleKind::RenderPass, slot, gen).into_raw_handle();
@@ -6588,31 +6650,32 @@ impl VulkanDriver for VrooomDriver {
         if info.width > MAX_FB_DIM || info.height > MAX_FB_DIM {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        let mut attachments = [GenHandle::NULL; MAX_FB_ATTACHMENTS];
+        let mut attachments = Vec::new();
         let mut attachment_count = 0usize;
         let is_imageless = (info.flags & sys::VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0;
         if is_imageless {
             walk_pnext(info.pNext, |node| {
                 if (*node).sType == sys::VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO {
                     let faci = &*(node as *const sys::VkFramebufferAttachmentsCreateInfo);
-                    attachment_count =
-                        (faci.attachmentImageInfoCount as usize).min(MAX_FB_ATTACHMENTS);
+                    attachment_count = faci.attachmentImageInfoCount as usize;
                 }
             });
+            attachments.resize(attachment_count, GenHandle::NULL);
         } else if !info.pAttachments.is_null() {
-            attachment_count = (info.attachmentCount as usize).min(MAX_FB_ATTACHMENTS);
+            attachment_count = info.attachmentCount as usize;
+            attachments.reserve_exact(attachment_count);
             for i in 0..attachment_count {
-                attachments[i] = GenHandle::from_raw_handle(*info.pAttachments.add(i));
+                attachments.push(GenHandle::from_raw_handle(*info.pAttachments.add(i)));
             }
         }
         let mut guard = dev.pools.framebuffers.lock().unwrap();
-        let Some((slot, gen)) = guard.insert(FramebufferState {
+        let Some((slot, gen)) = guard.insert(Arc::new(FramebufferState {
             width: info.width,
             height: info.height,
             layers: info.layers.max(1),
             attachment_count,
             attachments,
-        }) else {
+        })) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
         *p_framebuffer = GenHandle::pack(HandleKind::Framebuffer, slot, gen).into_raw_handle();
@@ -10631,12 +10694,13 @@ impl VulkanDriver for VrooomDriver {
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         let bi = &*p_render_pass_begin;
         let mut clear_values = [[0u32; 4]; 16];
-        let clear_value_count = if bi.pClearValues.is_null() {
+        let total_clear_count = if bi.pClearValues.is_null() {
             0
         } else {
-            (bi.clearValueCount as usize).min(16)
+            bi.clearValueCount as usize
         };
-        for i in 0..clear_value_count {
+        let inline_clear_count = total_clear_count.min(16);
+        for i in 0..inline_clear_count {
             clear_values[i] = (*bi.pClearValues.add(i)).color.uint32;
         }
         let mut has_subpass_sample_locations = 0u32;
@@ -10645,6 +10709,7 @@ impl VulkanDriver for VrooomDriver {
         let mut subpass_sample_locs = [[[0.5f32; 2]; 4]; 8];
         let mut override_attachment_count = 0u32;
         let mut override_attachments = [0u64; 16];
+        let mut extra_override_attachments: Vec<u64> = Vec::new();
         walk_pnext(bi.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT
             {
@@ -10673,37 +10738,60 @@ impl VulkanDriver for VrooomDriver {
             } else if (*node).sType == sys::VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO {
                 let abi = &*(node as *const sys::VkRenderPassAttachmentBeginInfo);
                 if !abi.pAttachments.is_null() && abi.attachmentCount > 0 {
-                    let cnt = (abi.attachmentCount as usize).min(16);
+                    let cnt = abi.attachmentCount as usize;
                     override_attachment_count = cnt as u32;
-                    for k in 0..cnt {
+                    for k in 0..cnt.min(16) {
                         override_attachments[k] =
                             GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0;
+                    }
+                    if cnt > 16 {
+                        extra_override_attachments.clear();
+                        extra_override_attachments.reserve(cnt - 16);
+                        for k in 16..cnt {
+                            extra_override_attachments
+                                .push(GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0);
+                        }
                     }
                 }
             }
         });
-        let _ = cb.tokens.push_pod(
-            CmdOpcode::BeginRenderPass,
-            0,
-            &CmdBeginRenderPassPayload {
-                render_pass: GenHandle::from_raw_handle(bi.renderPass).0,
-                framebuffer: GenHandle::from_raw_handle(bi.framebuffer).0,
-                render_area: [
-                    bi.renderArea.offset.x,
-                    bi.renderArea.offset.y,
-                    bi.renderArea.extent.width as i32,
-                    bi.renderArea.extent.height as i32,
-                ],
-                clear_value_count: clear_value_count as u32,
-                has_subpass_sample_locations,
-                clear_values,
-                subpass_sample_loc_mask,
-                override_attachment_count,
-                override_attachments,
-                subpass_sample_locs_count,
-                subpass_sample_locs,
-            },
-        );
+        let payload = CmdBeginRenderPassPayload {
+            render_pass: GenHandle::from_raw_handle(bi.renderPass).0,
+            framebuffer: GenHandle::from_raw_handle(bi.framebuffer).0,
+            render_area: [
+                bi.renderArea.offset.x,
+                bi.renderArea.offset.y,
+                bi.renderArea.extent.width as i32,
+                bi.renderArea.extent.height as i32,
+            ],
+            clear_value_count: total_clear_count as u32,
+            has_subpass_sample_locations,
+            clear_values,
+            subpass_sample_loc_mask,
+            override_attachment_count,
+            override_attachments,
+            subpass_sample_locs_count,
+            subpass_sample_locs,
+        };
+        if total_clear_count > 16 || !extra_override_attachments.is_empty() {
+            let extra_cv = total_clear_count.saturating_sub(16);
+            let mut extra_bytes =
+                Vec::with_capacity(extra_cv * 16 + extra_override_attachments.len() * 8);
+            for i in 16..total_clear_count {
+                let u = (*bi.pClearValues.add(i)).color.uint32;
+                for word in u {
+                    extra_bytes.extend_from_slice(&word.to_ne_bytes());
+                }
+            }
+            for h in &extra_override_attachments {
+                extra_bytes.extend_from_slice(&h.to_ne_bytes());
+            }
+            let _ = cb
+                .tokens
+                .push_pod_with_bytes(CmdOpcode::BeginRenderPass, 1, &payload, &extra_bytes);
+        } else {
+            let _ = cb.tokens.push_pod(CmdOpcode::BeginRenderPass, 0, &payload);
+        }
     }
 
     unsafe fn cmd_begin_render_pass2(
@@ -11818,7 +11906,11 @@ impl VulkanDriver for VrooomDriver {
                     src_offset: [r.srcOffset.x, r.srcOffset.y, r.srcOffset.z],
                     dst_offset: [r.dstOffset.x, r.dstOffset.y, r.dstOffset.z],
                     extent: [r.extent.width, r.extent.height, r.extent.depth],
-                    _pad2: 0,
+                    aspect_mask: r.srcSubresource.aspectMask,
+                    resolve_mode: 0,
+                    stencil_resolve_mode: 0,
+                    resolve_flags: 0,
+                    _pad3: 0,
                 },
             );
         }
@@ -11835,6 +11927,17 @@ impl VulkanDriver for VrooomDriver {
         if info.pRegions.is_null() {
             return;
         }
+        let mut resolve_mode = 0u32;
+        let mut stencil_resolve_mode = 0u32;
+        let mut resolve_flags = 0u32;
+        walk_pnext(info.pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO_KHR {
+                let mi = &*(node as *const sys::VkResolveImageModeInfoKHR);
+                resolve_mode = mi.resolveMode as u32;
+                stencil_resolve_mode = mi.stencilResolveMode as u32;
+                resolve_flags = mi.flags;
+            }
+        });
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         let src_h = GenHandle::from_raw_handle(info.srcImage).0;
         let dst_h = GenHandle::from_raw_handle(info.dstImage).0;
@@ -11855,7 +11958,11 @@ impl VulkanDriver for VrooomDriver {
                     src_offset: [r.srcOffset.x, r.srcOffset.y, r.srcOffset.z],
                     dst_offset: [r.dstOffset.x, r.dstOffset.y, r.dstOffset.z],
                     extent: [r.extent.width, r.extent.height, r.extent.depth],
-                    _pad2: 0,
+                    aspect_mask: r.srcSubresource.aspectMask,
+                    resolve_mode,
+                    stencil_resolve_mode,
+                    resolve_flags,
+                    _pad3: 0,
                 },
             );
         }

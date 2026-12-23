@@ -54,7 +54,7 @@ use vrooom_jit::{
 };
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{
-    clip_and_expand_line_vulkan_mode, clip_outcode_opts, clip_triangle_vulkan_with_interp,
+    clip_and_expand_line_vulkan_mode, clip_outcode_opts, clip_triangle_vulkan_guard_band,
     evaluate_supertile_conservative, expand_point_vulkan, precheck_triangle,
     precheck_triangle_from_wave, pretransform_wave_soa, ClipVertex, CullMode, ExpandedQuadVerts,
     FrontFace, PixelRect, PretransformedWave, RasterOptions, SampleLocations, SuperTileCover,
@@ -71,13 +71,13 @@ use vrooom_vk::handles::HandleKind;
 use vrooom_vk::{sys, DispatchableHeader, GenHandle};
 
 use crate::depth_stencil::{
-    clear_depth_stencil_attachment, format_has_depth, format_has_stencil,
-    resolve_depth_stencil_attachment_msaa4, resolve_ds_wave_fn, resolve_early_z_fn,
-    StencilFaceState,
+    clear_depth_stencil_attachment, depth_stencil_bpp, format_has_depth, format_has_stencil,
+    read_depth_stencil_sample, resolve_depth_stencil_attachment_msaa4, resolve_ds_wave_fn,
+    resolve_early_z_fn, write_depth_stencil_sample, StencilFaceState,
 };
 use crate::rop::{
-    is_cached_color_32_format, resolve_color_attachment_msaa4, resolve_image_region_msaa4,
-    resolve_rt_tile_fn, resolve_rt_wave_fn,
+    is_cached_color_32_format, read_color_pixel_fast, resolve_color_attachment_msaa4,
+    resolve_image_region_msaa4, resolve_rt_tile_fn, resolve_rt_wave_fn, write_color_pixel_fast,
 };
 use crate::graphics::{
     blit_image, clear_color_attachment, clear_color_image, clear_depth_stencil_image,
@@ -97,7 +97,7 @@ use crate::graphics::{
     DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK,
     DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, GEOM_MACRO_CHUNK_TRIS,
     GRAPHICS_STATE_RING_CAP,
-    MAX_COLOR_ATTACHMENTS, MAX_FB_ATTACHMENTS, MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS,
+    MAX_COLOR_ATTACHMENTS, MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS,
     MAX_IMAGES,
     MAX_RENDER_PASSES, MAX_SUBPASSES, NUM_BIN_BUCKETS, TRI_POOL_CAP,
 };
@@ -2826,8 +2826,8 @@ pub struct DevicePools {
     pub buffer_views: ConcurrentSlab<BufferViewState, 8, 512>,
     pub images: Mutex<SlotPool<ImageState, MAX_IMAGES>>,
     pub image_views: ConcurrentSlab<ImageViewState, 8, 512>,
-    pub render_passes: Mutex<SlotPool<RenderPassState, MAX_RENDER_PASSES>>,
-    pub framebuffers: Mutex<SlotPool<FramebufferState, MAX_FRAMEBUFFERS>>,
+    pub render_passes: Mutex<SlotPool<Arc<RenderPassState>, MAX_RENDER_PASSES>>,
+    pub framebuffers: Mutex<SlotPool<Arc<FramebufferState>, MAX_FRAMEBUFFERS>>,
     pub shader_modules: Mutex<SlotPool<ShaderModuleState, MAX_SHADER_MODULES>>,
     pub desc_set_layouts: Mutex<SlotPool<DescriptorSetLayoutState, MAX_DESC_SET_LAYOUTS>>,
     pub pipeline_layouts: Mutex<SlotPool<PipelineLayoutState, MAX_PIPELINE_LAYOUTS>>,
@@ -3624,8 +3624,8 @@ struct CpState {
     active_stencil_resolve: ActiveAttachment,
     active_depth_resolve_mode: sys::VkResolveModeFlagBits,
     active_stencil_resolve_mode: sys::VkResolveModeFlagBits,
-    active_rp: Option<RenderPassState>,
-    active_fb: Option<FramebufferState>,
+    active_rp: Option<Arc<RenderPassState>>,
+    active_fb: Option<Arc<FramebufferState>>,
     active_fb_layers: u32,
     active_view_mask: u32,
     current_view_index: u32,
@@ -4769,7 +4769,13 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::BeginRenderPass | CmdOpcode::BeginRenderPass2 => {
                 let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
                 if let Some(p) = unsafe { packet.read_pod::<CmdBeginRenderPassPayload>() } {
-                    self.begin_render_pass(p);
+                    let pod_sz = core::mem::size_of::<CmdBeginRenderPassPayload>();
+                    let extra = if packet.payload.len() > pod_sz {
+                        &packet.payload[pod_sz..]
+                    } else {
+                        &[]
+                    };
+                    self.begin_render_pass(p, extra);
                 }
                 if let Some(t0) = prof_t0 {
                     crate::stats::PROF.cp_begin_rp_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -6144,8 +6150,19 @@ unsafe fn cp_cmd_begin_render_pass(
     } else {
         None
     };
+    let hdr = core::ptr::read_unaligned(pc as *const TokenHeader);
+    let total_payload = (hdr.byte_len as usize).saturating_sub(core::mem::size_of::<TokenHeader>());
+    let pod_sz = core::mem::size_of::<CmdBeginRenderPassPayload>();
     let p = cp_read_pod::<CmdBeginRenderPassPayload>(pc);
-    sink.begin_render_pass(p);
+    let extra = if hdr.flags != 0 && total_payload > pod_sz {
+        core::slice::from_raw_parts(
+            pc.add(core::mem::size_of::<TokenHeader>() + pod_sz),
+            total_payload - pod_sz,
+        )
+    } else {
+        &[]
+    };
+    sink.begin_render_pass(p, extra);
     if let Some(t0) = prof_t0 {
         crate::stats::PROF
             .cp_begin_rp_ns
@@ -6440,6 +6457,11 @@ impl CpTokenSink<'_> {
             max_x: copy_w as i32,
             max_y: copy_h as i32,
         };
+        let is_ds = depth_stencil_bpp(src.format).is_some() && depth_stencil_bpp(dst.format).is_some();
+        let custom_color_mode = !is_ds
+            && p.resolve_mode != 0
+            && p.resolve_mode != sys::VK_RESOLVE_MODE_AVERAGE_BIT as u32;
+        let n_samples = src.samples.clamp(1, 4) as usize;
         for l in 0..layers {
             let s_base = src.subresource_offset(src_mip, p.src_base_layer + l) as usize;
             let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
@@ -6447,6 +6469,147 @@ impl CpTokenSink<'_> {
                 let s_slice = s_base + (sz + z) * s_slice_stride;
                 let d_slice = d_base + (dz + z) * d_slice_stride;
                 if s_slice >= src.bound_size as usize || d_slice >= dst.bound_size as usize {
+                    continue;
+                }
+                if is_ds {
+                    let has_d = (p.aspect_mask == 0
+                        || (p.aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0)
+                        && format_has_depth(src.format)
+                        && format_has_depth(dst.format);
+                    let has_s = (p.aspect_mask == 0
+                        || (p.aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0)
+                        && format_has_stencil(src.format)
+                        && format_has_stencil(dst.format);
+                    let d_mode = if has_d {
+                        if p.resolve_mode != 0 {
+                            p.resolve_mode as sys::VkResolveModeFlagBits
+                        } else {
+                            sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                        }
+                    } else {
+                        sys::VK_RESOLVE_MODE_NONE
+                    };
+                    let s_mode = if has_s {
+                        if p.stencil_resolve_mode != 0 {
+                            p.stencil_resolve_mode as sys::VkResolveModeFlagBits
+                        } else {
+                            sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                        }
+                    } else {
+                        sys::VK_RESOLVE_MODE_NONE
+                    };
+                    let do_d = d_mode != sys::VK_RESOLVE_MODE_NONE;
+                    let do_s = s_mode != sys::VK_RESOLVE_MODE_NONE;
+                    if !do_d && !do_s {
+                        continue;
+                    }
+                    let src_att = ActiveAttachment {
+                        ptr: unsafe { src.bound_ptr.add(s_slice) },
+                        width: sw as u32,
+                        height: sh as u32,
+                        row_stride: s_stride as u32,
+                        bpp: src.bpp,
+                        format: src.format,
+                        samples: src.samples,
+                        sample_stride: src.sample_stride,
+                        ..ActiveAttachment::default()
+                    };
+                    let dst_att = ActiveAttachment {
+                        ptr: unsafe { dst.bound_ptr.add(d_slice) },
+                        width: dw as u32,
+                        height: dh as u32,
+                        row_stride: d_stride as u32,
+                        bpp: dst.bpp,
+                        format: dst.format,
+                        samples: 1,
+                        sample_stride: 0,
+                        ..ActiveAttachment::default()
+                    };
+                    unsafe {
+                        for ry in 0..copy_h {
+                            let sy_u = (sy + ry) as u32;
+                            let dy_u = (dy + ry) as u32;
+                            for rx in 0..copy_w {
+                                let sx_u = (sx + rx) as u32;
+                                let dx_u = (dx + rx) as u32;
+                                let (d0, s0) = read_depth_stencil_sample(&src_att, sx_u, sy_u, 0);
+                                let mut out_d = d0;
+                                let mut out_s = s0;
+                                if n_samples > 1 {
+                                    if do_d && d_mode != sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+                                        let mut sum = d0;
+                                        let mut mn = d0;
+                                        let mut mx = d0;
+                                        for s in 1..n_samples {
+                                            let (ds, _) =
+                                                read_depth_stencil_sample(&src_att, sx_u, sy_u, s);
+                                            sum += ds;
+                                            mn = mn.min(ds);
+                                            mx = mx.max(ds);
+                                        }
+                                        out_d = match d_mode {
+                                            sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+                                                sum / (n_samples as f32)
+                                            }
+                                            sys::VK_RESOLVE_MODE_MIN_BIT => mn,
+                                            sys::VK_RESOLVE_MODE_MAX_BIT => mx,
+                                            _ => d0,
+                                        };
+                                    }
+                                    if do_s && s_mode != sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+                                        let mut mn = s0;
+                                        let mut mx = s0;
+                                        for s in 1..n_samples {
+                                            let (_, ss) =
+                                                read_depth_stencil_sample(&src_att, sx_u, sy_u, s);
+                                            mn = mn.min(ss);
+                                            mx = mx.max(ss);
+                                        }
+                                        out_s = match s_mode {
+                                            sys::VK_RESOLVE_MODE_MIN_BIT => mn,
+                                            sys::VK_RESOLVE_MODE_MAX_BIT => mx,
+                                            _ => s0,
+                                        };
+                                    }
+                                }
+                                write_depth_stencil_sample(
+                                    &dst_att, dx_u, dy_u, 0, do_d, out_d, do_s, out_s,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if custom_color_mode {
+                    let s_ptr = unsafe { src.bound_ptr.add(s_slice) };
+                    let d_ptr = unsafe { dst.bound_ptr.add(d_slice) };
+                    let mode = p.resolve_mode as sys::VkResolveModeFlagBits;
+                    let s_ss = src.sample_stride as usize;
+                    unsafe {
+                        for ry in 0..copy_h {
+                            for rx in 0..copy_w {
+                                let soff = (sy + ry) * s_stride + (sx + rx) * (src.bpp as usize);
+                                let doff = (dy + ry) * d_stride + (dx + rx) * (dst.bpp as usize);
+                                let mut acc = read_color_pixel_fast(s_ptr.add(soff), src.format);
+                                if n_samples > 1 && mode != sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+                                    for s in 1..n_samples {
+                                        let c = read_color_pixel_fast(
+                                            s_ptr.add(s * s_ss + soff),
+                                            src.format,
+                                        );
+                                        for k in 0..4 {
+                                            acc[k] = match mode {
+                                                sys::VK_RESOLVE_MODE_MIN_BIT => acc[k].min(c[k]),
+                                                sys::VK_RESOLVE_MODE_MAX_BIT => acc[k].max(c[k]),
+                                                _ => acc[k],
+                                            };
+                                        }
+                                    }
+                                }
+                                write_color_pixel_fast(d_ptr.add(doff), dst.format, acc);
+                            }
+                        }
+                    }
                     continue;
                 }
                 self.dispatch_parallel_transfer(
@@ -6493,8 +6656,22 @@ impl CpTokenSink<'_> {
             return ActiveAttachment::default();
         };
         let mip = view.base_mip.min(img.mip_levels.saturating_sub(1));
-        let mw = ImageState::mip_dim(img.width, mip);
-        let mh = ImageState::mip_dim(img.height, mip);
+        let fmt = if view.format != sys::VK_FORMAT_UNDEFINED {
+            view.format
+        } else {
+            img.format
+        };
+        let (mw, mh) = if img.is_block_texel_view(fmt) {
+            (
+                ImageState::mip_dim(img.width, mip).div_ceil(img.block_w.max(1) as u32),
+                ImageState::mip_dim(img.height, mip).div_ceil(img.block_h.max(1) as u32),
+            )
+        } else {
+            (
+                ImageState::mip_dim(img.width, mip),
+                ImageState::mip_dim(img.height, mip),
+            )
+        };
         let row_stride = img.mip_stride(mip);
         let (sub_off, layer_stride, layer_count) =
             if img.depth > 1 || view.view_type == sys::VK_IMAGE_VIEW_TYPE_3D {
@@ -6536,11 +6713,7 @@ impl CpTokenSink<'_> {
             height: mh,
             row_stride,
             bpp: img.bpp,
-            format: if view.format != sys::VK_FORMAT_UNDEFINED {
-                view.format
-            } else {
-                img.format
-            },
+            format: fmt,
             layer_stride,
             layer_count,
             samples: img.samples,
@@ -7497,7 +7670,8 @@ impl CpTokenSink<'_> {
         }
         self.state.gpu_work_dirty = false;
         self.state.async_mem_write_dirty = false;
-        let (Some(rp), Some(fb)) = (self.state.active_rp, self.state.active_fb) else {
+        let (Some(rp), Some(fb)) = (self.state.active_rp.clone(), self.state.active_fb.clone())
+        else {
             return;
         };
         let next = self.state.active_subpass + 1;
@@ -7611,7 +7785,7 @@ impl CpTokenSink<'_> {
         }
     }
 
-    fn begin_render_pass(&mut self, p: CmdBeginRenderPassPayload) {
+    fn begin_render_pass(&mut self, p: CmdBeginRenderPassPayload, extra: &[u8]) {
         crate::stats::STATS.render_passes.fetch_add(1, Ordering::Relaxed);
         self.invalidate_gfx_state_slot();
         self.flush_and_wait_idle();
@@ -7620,22 +7794,55 @@ impl CpTokenSink<'_> {
         let fb_h = GenHandle(p.framebuffer);
         let rp = {
             let rps = self.shared.pools.render_passes.lock().unwrap();
-            rps.get(rp_h.slot(), rp_h.generation()).copied()
+            rps.get(rp_h.slot(), rp_h.generation()).cloned()
         };
-        let fb = {
+        let fb_orig = {
             let fbs = self.shared.pools.framebuffers.lock().unwrap();
-            fbs.get(fb_h.slot(), fb_h.generation()).copied()
+            fbs.get(fb_h.slot(), fb_h.generation()).cloned()
         };
-        let (Some(rp), Some(mut fb)) = (rp, fb) else {
+        let (Some(rp), Some(fb_orig)) = (rp, fb_orig) else {
             return;
         };
-        if p.override_attachment_count > 0 {
-            let cnt = (p.override_attachment_count as usize).min(MAX_FB_ATTACHMENTS);
-            fb.attachment_count = cnt;
-            for i in 0..cnt {
-                fb.attachments[i] = GenHandle(p.override_attachments[i]);
+        let fb = if p.override_attachment_count > 0 {
+            let cnt = p.override_attachment_count as usize;
+            let mut fb_mod = (*fb_orig).clone();
+            fb_mod.attachment_count = cnt;
+            fb_mod.attachments.resize(cnt, GenHandle::NULL);
+            for i in 0..cnt.min(16) {
+                fb_mod.attachments[i] = GenHandle(p.override_attachments[i]);
             }
-        }
+            if cnt > 16 {
+                let base_off = (p.clear_value_count as usize).saturating_sub(16) * 16;
+                for i in 16..cnt {
+                    let off = base_off + (i - 16) * 8;
+                    if off + 8 <= extra.len() {
+                        fb_mod.attachments[i] = GenHandle(u64::from_ne_bytes(
+                            extra[off..off + 8].try_into().unwrap(),
+                        ));
+                    }
+                }
+            }
+            Arc::new(fb_mod)
+        } else {
+            fb_orig
+        };
+        let read_clear_val = |idx: usize| -> [u32; 4] {
+            if idx < 16 {
+                p.clear_values[idx]
+            } else {
+                let off = (idx - 16) * 16;
+                if off + 16 <= extra.len() {
+                    [
+                        u32::from_ne_bytes(extra[off..off + 4].try_into().unwrap()),
+                        u32::from_ne_bytes(extra[off + 4..off + 8].try_into().unwrap()),
+                        u32::from_ne_bytes(extra[off + 8..off + 12].try_into().unwrap()),
+                        u32::from_ne_bytes(extra[off + 12..off + 16].try_into().unwrap()),
+                    ]
+                } else {
+                    [0; 4]
+                }
+            }
+        };
 
         let area = PixelRect {
             min_x: p.render_area[0],
@@ -7691,6 +7898,9 @@ impl CpTokenSink<'_> {
         let mut new_dirty_group = [TrackedCleanColor::default(); 4];
         let mut new_dirty_count = 0usize;
         for att_idx in 0..att_n {
+            if !rp.attachment_used[att_idx] {
+                continue;
+            }
             let has_cv = att_idx < (p.clear_value_count as usize);
             if rp.attachment_is_depth_stencil[att_idx] {
                 let clear_d =
@@ -7700,7 +7910,7 @@ impl CpTokenSink<'_> {
                     && has_cv;
                 if clear_d || clear_s {
                     let att = self.resolve_image_view(fb.attachments[att_idx]);
-                    let raw = p.clear_values[att_idx];
+                    let raw = read_clear_val(att_idx);
                     let (cd, cs) = (f32::from_bits(raw[0]), raw[1]);
                     let clear_s_eff = clear_s
                         || (clear_d
@@ -7894,7 +8104,7 @@ impl CpTokenSink<'_> {
                     .graphics_arena
                     .stencil_dirty
                     .invalidate_ptr(att.ptr);
-                let raw = p.clear_values[att_idx];
+                let raw = read_clear_val(att_idx);
                 let cc = [
                     f32::from_bits(raw[0]),
                     f32::from_bits(raw[1]),
@@ -8033,8 +8243,8 @@ impl CpTokenSink<'_> {
             }
         }
 
-        self.state.active_rp = Some(rp);
-        self.state.active_fb = Some(fb);
+        self.state.active_rp = Some(Arc::clone(&rp));
+        self.state.active_fb = Some(Arc::clone(&fb));
         self.state.active_subpass = 0;
         self.state.subpass_sample_locations = [None; MAX_SUBPASSES];
         if p.has_subpass_sample_locations != 0 {
@@ -9605,7 +9815,8 @@ impl CpTokenSink<'_> {
             && !self.state.active_color_resolves[0].ptr.is_null();
         let has_resolves = (0..self.state.active_color_count)
             .any(|i| !self.state.active_color_resolves[i].ptr.is_null())
-            || !self.state.active_depth_resolve.ptr.is_null();
+            || !self.state.active_depth_resolve.ptr.is_null()
+            || !self.state.active_stencil_resolve.ptr.is_null();
         if self.state.gpu_work_dirty
             || self.state.cp_dirty_count > 0
             || self.state.cp_published_since_wake > 0
@@ -9681,7 +9892,8 @@ impl CpTokenSink<'_> {
                     core::ptr::null_mut()
                 },
                 discard_depth: self.state.active_depth_discard_on_end
-                    && self.state.active_depth_resolve.ptr.is_null(),
+                    && self.state.active_depth_resolve.ptr.is_null()
+                    && self.state.active_stencil_resolve.ptr.is_null(),
                 depth_ptr: self.state.active_depth.ptr,
                 direct_resolve_color0: direct_resolve_c0,
                 resolve_color0_dst: if direct_resolve_c0 {
@@ -11489,6 +11701,8 @@ impl CpTokenSink<'_> {
                     first_instance,
                     cur_inst,
                     !per_vertex_ready,
+                    pipe.vs.input_loc_mask,
+                    pipe.vs.input_int_loc_mask,
                     &mut self.state.vs_scratch.in_attrs.0,
                 );
                 per_vertex_ready = true;
@@ -11654,7 +11868,7 @@ impl CpTokenSink<'_> {
                                 c1.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l1];
                                 c2.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l2];
                             }
-                            let poly_n = clip_triangle_vulkan_with_interp(
+                            let poly_n = clip_triangle_vulkan_guard_band(
                                 &c0,
                                 &c1,
                                 &c2,
@@ -11825,6 +12039,8 @@ impl CpTokenSink<'_> {
                                 3,
                                 first_instance,
                                 inst_off,
+                                pipe.vs.input_loc_mask,
+                                pipe.vs.input_int_loc_mask,
                                 &mut self.state.vs_scratch.in_attrs.0,
                             );
                             let mut vs_ctx = VertexWaveContext {
@@ -11879,7 +12095,7 @@ impl CpTokenSink<'_> {
                                 viewport_index: 0,
                             };
                             prim_id = prim_id.wrapping_add(1);
-                            let poly_n = clip_triangle_vulkan_with_interp(
+                            let poly_n = clip_triangle_vulkan_guard_band(
                                 &cvs[a],
                                 &cvs[b],
                                 &cvs[c_idx],
@@ -11987,6 +12203,8 @@ impl CpTokenSink<'_> {
                             miss_count,
                             first_instance,
                             inst_off,
+                            pipe.vs.input_loc_mask,
+                            pipe.vs.input_int_loc_mask,
                             &mut self.state.vs_scratch.in_attrs.0,
                         );
                         let mut vs_ctx = VertexWaveContext {
@@ -12150,7 +12368,7 @@ impl CpTokenSink<'_> {
                             cv2_val.varyings[..active_varyings]
                                 .copy_from_slice(&vc.varyings[s2][..active_varyings]);
                         }
-                        let poly_n = clip_triangle_vulkan_with_interp(
+                        let poly_n = clip_triangle_vulkan_guard_band(
                             &cv0_val,
                             &cv1_val,
                             &cv2_val,
@@ -12282,6 +12500,8 @@ impl CpTokenSink<'_> {
                         lanes,
                         first_instance,
                         inst_off,
+                        pipe.vs.input_loc_mask,
+                        pipe.vs.input_int_loc_mask,
                         &mut self.state.vs_scratch.in_attrs.0,
                     );
                     let exec_mask = if lanes == 64 {
@@ -12444,7 +12664,7 @@ impl CpTokenSink<'_> {
                                     c1.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l1];
                                     c2.varyings[c] = self.state.vs_scratch.out_attrs.0[c * 64 + l2];
                                 }
-                                let poly_n = clip_triangle_vulkan_with_interp(
+                                let poly_n = clip_triangle_vulkan_guard_band(
                                     &c0,
                                     &c1,
                                     &c2,
@@ -12616,6 +12836,8 @@ impl CpTokenSink<'_> {
                     lanes,
                     first_instance,
                     inst_off,
+                    pipe.vs.input_loc_mask,
+                    pipe.vs.input_int_loc_mask,
                     &mut self.state.vs_scratch.in_attrs.0,
                 );
 
@@ -13152,7 +13374,7 @@ impl CpTokenSink<'_> {
                                             .fetch_add(1, Ordering::Relaxed);
                                     }
                                 } else {
-                                    let poly_n = clip_triangle_vulkan_with_interp(
+                                    let poly_n = clip_triangle_vulkan_guard_band(
                                         tv0,
                                         tv1,
                                         tv2,
@@ -13709,7 +13931,7 @@ impl CpTokenSink<'_> {
             .as_ref()
             .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
             .unwrap_or((0, 0));
-        let poly_n = clip_triangle_vulkan_with_interp(
+        let poly_n = clip_triangle_vulkan_guard_band(
             tv0,
             tv1,
             tv2,
@@ -14859,6 +15081,8 @@ impl CpTokenSink<'_> {
                     lanes,
                     first_instance,
                     inst_off,
+                    pipe.vs.input_loc_mask,
+                    pipe.vs.input_int_loc_mask,
                     &mut self.state.vs_scratch.in_attrs.0,
                 );
 

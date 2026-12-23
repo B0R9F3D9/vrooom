@@ -3093,6 +3093,78 @@ pub fn clip_triangle_vulkan_full(
     )
 }
 
+/// Guard-band triangle clipper: passes triangles strictly inside Z/W clip planes and user
+/// clip/cull distances through unsplit whenever all 3 vertices lie within an 8× XY guard band
+/// (`|x| <= 8*w`, `|y| <= 8*w`). Because the rasterizer always intersects `clip_rect` with
+/// `viewport.pixel_rect()`, skipping XY frustum splitting avoids synthetic internal diagonal edges
+/// on oversized/fullscreen triangles (preserving exact MSAA single-coverage feedback loops).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_triangle_vulkan_guard_band(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    depth_clamp: bool,
+    negative_one_to_one: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    flat_mask: u64,
+    nopersp_mask: u64,
+    out_poly: &mut [ClipVertex],
+) -> usize {
+    if out_poly.len() < 3 {
+        return 0;
+    }
+    let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
+    for k in 0..n_cull {
+        if v0.cull_dist[k] < 0.0 && v1.cull_dist[k] < 0.0 && v2.cull_dist[k] < 0.0 {
+            return 0;
+        }
+    }
+    let oc0 = clip_outcode_opts(v0.pos, depth_clamp, negative_one_to_one);
+    let oc1 = clip_outcode_opts(v1.pos, depth_clamp, negative_one_to_one);
+    let oc2 = clip_outcode_opts(v2.pos, depth_clamp, negative_one_to_one);
+    if (oc0 & oc1 & oc2) != 0 {
+        return 0;
+    }
+    let oc_or = oc0 | oc1 | oc2;
+    if (oc_or & !0x0F) == 0 {
+        let in_gb = |v: &ClipVertex| -> bool {
+            let lim = 8.0 * v.pos[3];
+            v.pos[0].abs() <= lim && v.pos[1].abs() <= lim
+        };
+        if in_gb(v0) && in_gb(v1) && in_gb(v2) {
+            let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
+            let mut all_clip_in = true;
+            for k in 0..n_clip {
+                if !(v0.clip_dist[k] >= 0.0 && v1.clip_dist[k] >= 0.0 && v2.clip_dist[k] >= 0.0) {
+                    all_clip_in = false;
+                    break;
+                }
+            }
+            if all_clip_in {
+                out_poly[0] = *v0;
+                out_poly[1] = *v1;
+                out_poly[2] = *v2;
+                return 3;
+            }
+        }
+    }
+    clip_triangle_vulkan_with_interp(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        depth_clamp,
+        negative_one_to_one,
+        clip_dist_count,
+        cull_dist_count,
+        flat_mask,
+        nopersp_mask,
+        out_poly,
+    )
+}
+
 /// Full Vulkan clip-space triangle clipper preserving `flat` provoking-vertex bit patterns
 /// (`flat_mask`) and screen-space `noperspective` interpolation (`nopersp_mask`).
 #[allow(clippy::too_many_arguments)]

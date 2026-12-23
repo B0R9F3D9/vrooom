@@ -1731,6 +1731,33 @@ fn encode_ufloat_n(v: f32, mant_bits: u32) -> u32 {
 }
 
 #[inline(always)]
+fn encode_e5b9g9r9(r: f32, g: f32, b: f32) -> u32 {
+    const MAX_VAL: f32 = 65408.0; // ((2^9 - 1) / 2^9) * 2^(31 - 15)
+    let rc = if r.is_nan() || r <= 0.0 { 0.0 } else { r.min(MAX_VAL) };
+    let gc = if g.is_nan() || g <= 0.0 { 0.0 } else { g.min(MAX_VAL) };
+    let bc = if b.is_nan() || b <= 0.0 { 0.0 } else { b.min(MAX_VAL) };
+    let max_c = rc.max(gc).max(bc);
+    if max_c == 0.0 {
+        return 0;
+    }
+    let exp_bits = ((max_c.to_bits() >> 23) & 0xFF) as i32;
+    let mut exp_s = if exp_bits == 0 {
+        0
+    } else {
+        (exp_bits - 127 + 16).clamp(0, 31)
+    };
+    let mut denom = f32::from_bits(((exp_s + 103) as u32) << 23);
+    if (max_c / denom + 0.5).floor() >= 512.0 && exp_s < 31 {
+        exp_s += 1;
+        denom = f32::from_bits(((exp_s + 103) as u32) << 23);
+    }
+    let rm = ((rc / denom + 0.5).floor() as u32).min(511);
+    let gm = ((gc / denom + 0.5).floor() as u32).min(511);
+    let bm = ((bc / denom + 0.5).floor() as u32).min(511);
+    ((exp_s as u32) << 27) | (bm << 18) | (gm << 9) | rm
+}
+
+#[inline(always)]
 const fn rt_fmt_bpp<const FMT: u32>() -> usize {
     match FMT {
         sys::VK_FORMAT_R8_UNORM
@@ -2063,6 +2090,17 @@ unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
                 decode_ufloat_11(v & 0x7FF),
                 decode_ufloat_11((v >> 11) & 0x7FF),
                 decode_ufloat_10((v >> 22) & 0x3FF),
+                1.0,
+            ]
+        }
+        sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => {
+            let v = core::ptr::read_unaligned(ptr as *const u32);
+            let exp = ((v >> 27) & 0x1F) as i32 - 24;
+            let scale = f32::from_bits(((exp + 127) as u32) << 23);
+            [
+                (v & 0x1FF) as f32 * scale,
+                ((v >> 9) & 0x1FF) as f32 * scale,
+                ((v >> 18) & 0x1FF) as f32 * scale,
                 1.0,
             ]
         }
@@ -2443,6 +2481,9 @@ unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]) {
             let g = encode_ufloat_n(rgba[1], 6) & 0x7FF;
             let b = encode_ufloat_n(rgba[2], 5) & 0x3FF;
             core::ptr::write_unaligned(ptr as *mut u32, r | (g << 11) | (b << 22));
+        }
+        sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => {
+            core::ptr::write_unaligned(ptr as *mut u32, encode_e5b9g9r9(rgba[0], rgba[1], rgba[2]));
         }
         sys::VK_FORMAT_R16_UNORM => {
             core::ptr::write_unaligned(ptr as *mut u16, f32_to_u16_unorm(rgba[0]));
@@ -5972,6 +6013,9 @@ pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4
             sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 => {
                 write_rt_const::<{ sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 }>(ptr, rgba)
             }
+            sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => {
+                write_rt_const::<{ sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 }>(ptr, rgba)
+            }
             sys::VK_FORMAT_R16_UNORM => write_rt_const::<{ sys::VK_FORMAT_R16_UNORM }>(ptr, rgba),
             sys::VK_FORMAT_R16G16_UNORM => {
                 write_rt_const::<{ sys::VK_FORMAT_R16G16_UNORM }>(ptr, rgba)
@@ -6126,6 +6170,9 @@ pub fn read_color_pixel_fast(ptr: *const u8, format: sys::VkFormat) -> [f32; 4] 
             }
             sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 => {
                 read_rt_const::<{ sys::VK_FORMAT_B10G11R11_UFLOAT_PACK32 }>(ptr)
+            }
+            sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => {
+                read_rt_const::<{ sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 }>(ptr)
             }
             sys::VK_FORMAT_R16_UNORM => read_rt_const::<{ sys::VK_FORMAT_R16_UNORM }>(ptr),
             sys::VK_FORMAT_R16G16_UNORM => read_rt_const::<{ sys::VK_FORMAT_R16G16_UNORM }>(ptr),

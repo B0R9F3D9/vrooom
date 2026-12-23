@@ -40,7 +40,7 @@ use vrooom_jit::{
     Z_QUAD_F32_LUT,
 };
 use vrooom_rast::{
-    clip_outcode_opts, clip_triangle_vulkan_with_interp, evaluate_supertile_conservative,
+    clip_outcode_opts, clip_triangle_vulkan_guard_band, evaluate_supertile_conservative,
     evaluate_supertile_generic, evaluate_tile_8x8, evaluate_tile_8x8_msaa4,
     evaluate_tile_8x8_subpixel, precheck_triangle, precheck_triangle_from_wave,
     pretransform_wave_soa, ClipVertex, CullMode, FrontFace, PixelRect, PretransformedWave,
@@ -3777,6 +3777,21 @@ impl ImageState {
         self.mip_strides[(mip as usize).min(MAX_MIP_LEVELS - 1)]
     }
 
+    /// True when viewing a block-compressed image (ASTC/ETC2/EAC) through an uncompressed
+    /// texel-compatible format (`VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT`), where
+    /// each texel of the view maps 1:1 to a compressed block in memory.
+    #[inline]
+    pub fn is_block_texel_view(&self, view_format: sys::VkFormat) -> bool {
+        let fmt = if view_format != sys::VK_FORMAT_UNDEFINED {
+            view_format
+        } else {
+            self.format
+        } as u32;
+        (self.layout_kind == IMG_LAYOUT_ASTC_LDR || self.layout_kind == IMG_LAYOUT_ETC2_EAC)
+            && !etc2::is_etc2_eac_format(fmt)
+            && !astc::is_astc_ldr_format(fmt)
+    }
+
     pub fn to_descriptor_binding(&self, view: &ImageViewState) -> DescriptorImageBinding {
         let fmt = if view.format != sys::VK_FORMAT_UNDEFINED {
             view.format
@@ -3873,8 +3888,56 @@ impl ImageState {
         } else {
             (self.bound_ptr, self.bound_size)
         };
+        let is_block_texel = self.is_block_texel_view(fmt);
+        let (
+            bind_width,
+            bind_height,
+            bind_depth,
+            bind_base_mip,
+            bind_mip_count,
+            bind_mip_offsets,
+            bind_mip_strides,
+            bind_block_w,
+            bind_block_h,
+            bind_layout_kind,
+        ) = if is_block_texel {
+            let mw = Self::mip_dim(self.width, base_mip);
+            let mh = Self::mip_dim(self.height, base_mip);
+            let md = Self::mip_dim(self.depth, base_mip);
+            let bx = mw.div_ceil(self.block_w.max(1) as u32);
+            let by = mh.div_ceil(self.block_h.max(1) as u32);
+            let mut m_off = [0u64; MAX_MIP_LEVELS];
+            let mut m_str = [0u32; MAX_MIP_LEVELS];
+            m_off[0] = self.mip_offsets[base_mip as usize];
+            m_str[0] = self.mip_strides[base_mip as usize];
+            (
+                bx,
+                by,
+                if is_2d_view_of_3d { 1 } else { md },
+                0u32,
+                1u32,
+                m_off,
+                m_str,
+                1u8,
+                1u8,
+                IMG_LAYOUT_LINEAR,
+            )
+        } else {
+            (
+                self.width,
+                self.height,
+                depth,
+                base_mip,
+                mip_count,
+                self.mip_offsets,
+                self.mip_strides,
+                self.block_w,
+                self.block_h,
+                self.layout_kind,
+            )
+        };
         let uncached_ro = self.is_uncached_external
-            && self.layout_kind == IMG_LAYOUT_LINEAR
+            && bind_layout_kind == IMG_LAYOUT_LINEAR
             && self.plane_count <= 1
             && self.samples <= 1
             && SharedCachePool::is_tex_cache_enabled();
@@ -3885,27 +3948,27 @@ impl ImageState {
         DescriptorImageBinding {
             ptr,
             size,
-            width: self.width,
-            height: self.height,
-            depth,
+            width: bind_width,
+            height: bind_height,
+            depth: bind_depth,
             format: fmt_u32,
             bpp: self.bpp,
-            base_mip,
-            mip_count,
+            base_mip: bind_base_mip,
+            mip_count: bind_mip_count,
             base_layer,
             layer_count,
             view_type: view.view_type as u32,
             swizzle: view.swizzle,
             aspect_mask: view.aspect_mask,
             layer_stride,
-            mip_offsets: self.mip_offsets,
-            mip_strides: self.mip_strides,
+            mip_offsets: bind_mip_offsets,
+            mip_strides: bind_mip_strides,
             read_texel_fn: Some(resolve_texel_read_fn_with_aspect(fmt_u32, view.aspect_mask)),
             write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
             samples: self.samples,
-            block_w: self.block_w,
-            block_h: self.block_h,
-            layout_kind: self.layout_kind,
+            block_w: bind_block_w,
+            block_h: bind_block_h,
+            layout_kind: bind_layout_kind,
             chroma_flags,
             sample_stride: self.sample_stride,
             plane_ptrs: [self.plane_ptrs[1], self.plane_ptrs[2]],
@@ -3993,7 +4056,6 @@ impl BufferViewState {
 }
 
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
-pub const MAX_FB_ATTACHMENTS: usize = 16;
 pub const MAX_SUBPASSES: usize = 32;
 
 #[derive(Copy, Clone)]
@@ -4027,40 +4089,53 @@ impl Default for SubpassState {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone, Default)]
 pub struct RenderPassState {
     pub attachment_count: usize,
-    pub attachment_load_ops: [sys::VkAttachmentLoadOp; MAX_FB_ATTACHMENTS],
-    pub attachment_store_ops: [sys::VkAttachmentStoreOp; MAX_FB_ATTACHMENTS],
-    pub attachment_stencil_load_ops: [sys::VkAttachmentLoadOp; MAX_FB_ATTACHMENTS],
-    pub attachment_stencil_store_ops: [sys::VkAttachmentStoreOp; MAX_FB_ATTACHMENTS],
-    pub attachment_is_depth_stencil: [bool; MAX_FB_ATTACHMENTS],
+    pub attachment_load_ops: Vec<sys::VkAttachmentLoadOp>,
+    pub attachment_store_ops: Vec<sys::VkAttachmentStoreOp>,
+    pub attachment_stencil_load_ops: Vec<sys::VkAttachmentLoadOp>,
+    pub attachment_stencil_store_ops: Vec<sys::VkAttachmentStoreOp>,
+    pub attachment_is_depth_stencil: Vec<bool>,
+    pub attachment_used: Vec<bool>,
     pub subpass_count: usize,
-    pub subpasses: [SubpassState; MAX_SUBPASSES],
+    pub subpasses: Vec<SubpassState>,
 }
 
-impl Default for RenderPassState {
-    fn default() -> Self {
-        Self {
-            attachment_count: 0,
-            attachment_load_ops: [sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; MAX_FB_ATTACHMENTS],
-            attachment_store_ops: [sys::VK_ATTACHMENT_STORE_OP_STORE; MAX_FB_ATTACHMENTS],
-            attachment_stencil_load_ops: [sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; MAX_FB_ATTACHMENTS],
-            attachment_stencil_store_ops: [sys::VK_ATTACHMENT_STORE_OP_STORE; MAX_FB_ATTACHMENTS],
-            attachment_is_depth_stencil: [false; MAX_FB_ATTACHMENTS],
-            subpass_count: 0,
-            subpasses: [SubpassState::default(); MAX_SUBPASSES],
+impl RenderPassState {
+    pub fn recompute_used_attachments(&mut self) {
+        self.attachment_used.clear();
+        self.attachment_used.resize(self.attachment_count, false);
+        let mark = |used: &mut [bool], idx: u32| {
+            if idx != sys::VK_ATTACHMENT_UNUSED as u32 && (idx as usize) < used.len() {
+                used[idx as usize] = true;
+            }
+        };
+        for sp in &self.subpasses[..self.subpass_count.min(self.subpasses.len())] {
+            for loc in 0..sp.color_count.min(MAX_COLOR_ATTACHMENTS) {
+                mark(&mut self.attachment_used, sp.color_attachment_indices[loc]);
+                mark(&mut self.attachment_used, sp.resolve_attachment_indices[loc]);
+            }
+            for loc in 0..sp.input_count.min(MAX_COLOR_ATTACHMENTS) {
+                mark(&mut self.attachment_used, sp.input_attachment_indices[loc]);
+            }
+            if let Some(d) = sp.depth_attachment_index {
+                mark(&mut self.attachment_used, d);
+            }
+            if let Some(dr) = sp.depth_resolve_attachment_index {
+                mark(&mut self.attachment_used, dr);
+            }
         }
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone, Default)]
 pub struct FramebufferState {
     pub width: u32,
     pub height: u32,
     pub layers: u32,
     pub attachment_count: usize,
-    pub attachments: [GenHandle; MAX_FB_ATTACHMENTS],
+    pub attachments: Vec<GenHandle>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -5949,6 +6024,8 @@ impl GraphicsArena {
                             params.first_instance,
                             cur_inst,
                             !per_vertex_ready,
+                            pipe.vs.input_loc_mask,
+                            pipe.vs.input_int_loc_mask,
                             &mut scratch.in_attrs.0,
                         );
                         per_vertex_ready = true;
@@ -6101,7 +6178,7 @@ impl GraphicsArena {
                                             c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
                                             c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
                                         }
-                                        let poly_n = clip_triangle_vulkan_with_interp(
+                                        let poly_n = clip_triangle_vulkan_guard_band(
                                             &c0,
                                             &c1,
                                             &c2,
@@ -6188,6 +6265,8 @@ impl GraphicsArena {
                             lanes,
                             params.first_instance,
                             inst_off,
+                            pipe.vs.input_loc_mask,
+                            pipe.vs.input_int_loc_mask,
                             &mut scratch.in_attrs.0,
                         );
                         let mut vs_ctx = VertexWaveContext {
@@ -6339,7 +6418,7 @@ impl GraphicsArena {
                                         c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
                                         c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
                                     }
-                                    let poly_n = clip_triangle_vulkan_with_interp(
+                                    let poly_n = clip_triangle_vulkan_guard_band(
                                         &c0, &c1, &c2, active_varyings, depth_clamp, neg1_to_1, 0,
                                         0, flat_mask, nopersp_mask, clip_poly,
                                     );
@@ -6484,6 +6563,8 @@ impl GraphicsArena {
                                 3,
                                 params.first_instance,
                                 params.inst_offset,
+                                pipe.vs.input_loc_mask,
+                                pipe.vs.input_int_loc_mask,
                                 &mut scratch.in_attrs.0,
                             );
                             let mut vs_ctx = VertexWaveContext {
@@ -6542,7 +6623,7 @@ impl GraphicsArena {
                                 layer: 0,
                                 viewport_index: 0,
                             };
-                            let poly_n = clip_triangle_vulkan_with_interp(
+                            let poly_n = clip_triangle_vulkan_guard_band(
                                 &cvs[a],
                                 &cvs[b],
                                 &cvs[c_idx],
@@ -6648,6 +6729,8 @@ impl GraphicsArena {
                             miss_count,
                             params.first_instance,
                             params.inst_offset,
+                            pipe.vs.input_loc_mask,
+                            pipe.vs.input_int_loc_mask,
                             &mut scratch.in_attrs.0,
                         );
                         let mut vs_ctx = VertexWaveContext {
@@ -6759,7 +6842,7 @@ impl GraphicsArena {
                                 .copy_from_slice(&scratch.vc_varyings[s1][..active_varyings]);
                             c2.varyings[..active_varyings]
                                 .copy_from_slice(&scratch.vc_varyings[s2][..active_varyings]);
-                            let poly_n = clip_triangle_vulkan_with_interp(
+                            let poly_n = clip_triangle_vulkan_guard_band(
                                 &c0,
                                 &c1,
                                 &c2,
@@ -6880,6 +6963,8 @@ impl GraphicsArena {
                         lanes,
                         params.first_instance,
                         params.inst_offset,
+                        pipe.vs.input_loc_mask,
+                        pipe.vs.input_int_loc_mask,
                         &mut scratch.in_attrs.0,
                     );
                     let mut vs_ctx = VertexWaveContext {
@@ -7017,7 +7102,7 @@ impl GraphicsArena {
                                     c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
                                     c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
                                 }
-                                let poly_n = clip_triangle_vulkan_with_interp(
+                                let poly_n = clip_triangle_vulkan_guard_band(
                                     &c0,
                                     &c1,
                                     &c2,
@@ -7097,6 +7182,8 @@ impl GraphicsArena {
                         lanes,
                         params.first_instance,
                         params.inst_offset,
+                        pipe.vs.input_loc_mask,
+                        pipe.vs.input_int_loc_mask,
                         &mut scratch.in_attrs.0,
                     );
                     let mut vs_ctx = VertexWaveContext {
@@ -7232,7 +7319,7 @@ impl GraphicsArena {
                                 c1.varyings[c] = scratch.out_attrs.0[c * 64 + l1];
                                 c2.varyings[c] = scratch.out_attrs.0[c * 64 + l2];
                             }
-                            let poly_n = clip_triangle_vulkan_with_interp(
+                            let poly_n = clip_triangle_vulkan_guard_band(
                                 &c0,
                                 &c1,
                                 &c2,
@@ -10820,6 +10907,21 @@ pub fn copy_buffer_to_image(
     }
 }
 
+#[inline]
+fn image_aspect_byte_slice(format: sys::VkFormat, aspect_mask: u32, bpp: usize) -> (usize, usize) {
+    let is_depth = (aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    let is_stencil = (aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    match (format, is_depth, is_stencil) {
+        (sys::VK_FORMAT_D16_UNORM_S8_UINT, true, false) => (0, 2),
+        (sys::VK_FORMAT_D16_UNORM_S8_UINT, false, true) => (2, 1),
+        (sys::VK_FORMAT_D24_UNORM_S8_UINT, true, false) => (0, 3),
+        (sys::VK_FORMAT_D24_UNORM_S8_UINT, false, true) => (3, 1),
+        (sys::VK_FORMAT_D32_SFLOAT_S8_UINT, true, false) => (0, 4),
+        (sys::VK_FORMAT_D32_SFLOAT_S8_UINT, false, true) => (4, 1),
+        _ => (0, bpp),
+    }
+}
+
 pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
     // Handle whole multi-plane <-> multi-plane copy when COLOR_BIT (not specific PLANE_n_BIT) is given.
     let src_pl_opt = ImageState::plane_index_from_aspect(p.src_aspect_mask as u32);
@@ -10939,17 +11041,43 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
         .min(sh - sy)
         .div_ceil(s_bh)
         .min((dh.div_ceil(d_bh)).saturating_sub(d_by));
+    let (s_asp_off, s_asp_len) =
+        image_aspect_byte_slice(src.format, p.src_aspect_mask as u32, s_bpp);
+    let (d_asp_off, d_asp_len) =
+        image_aspect_byte_slice(dst.format, p.dst_aspect_mask as u32, d_bpp);
+    let whole_pixel_copy =
+        s_asp_off == 0 && d_asp_off == 0 && s_asp_len == s_bpp && d_asp_len == d_bpp && s_bpp == d_bpp;
+    let elem_bytes = s_asp_len.min(d_asp_len);
     let bpp = s_bpp.min(d_bpp);
     let row_bytes = copy_bx * bpp;
     let s_slice_stride = sh.div_ceil(s_bh) * s_stride;
     let d_slice_stride = dh.div_ceil(d_bh) * d_stride;
-    let contiguous_copy =
-        s_bx == 0 && d_bx == 0 && s_stride == d_stride && row_bytes == s_stride && s_bpp == d_bpp;
+    let contiguous_copy = whole_pixel_copy
+        && s_bx == 0
+        && d_bx == 0
+        && s_stride == d_stride
+        && row_bytes == s_stride;
     let copy_samples = src.samples.min(dst.samples).max(1) as usize;
     let s_sample_stride = src.sample_stride as usize;
     let d_sample_stride = dst.sample_stride as usize;
 
     let copy_2d_slice = |s_slice: usize, d_slice: usize| {
+        if !whole_pixel_copy {
+            for row in 0..copy_by {
+                let s_row = s_slice + (s_by + row) * s_stride;
+                let d_row = d_slice + (d_by + row) * d_stride;
+                for col in 0..copy_bx {
+                    let s_off = s_row + (s_bx + col) * s_bpp + s_asp_off;
+                    let d_off = d_row + (d_bx + col) * d_bpp + d_asp_off;
+                    if s_off + elem_bytes <= s_size && d_off + elem_bytes <= d_size {
+                        unsafe {
+                            core::ptr::copy(s_ptr.add(s_off), d_ptr.add(d_off), elem_bytes);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if contiguous_copy && copy_by > 0 {
             let s_off = s_slice + s_by * s_stride;
             let d_off = d_slice + d_by * d_stride;
@@ -11681,11 +11809,63 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
 
                     let d_off = d_slice_off + (dy as usize) * d_stride + (dx as usize) * (dst.bpp as usize);
                     if d_off + (dst.bpp as usize) <= dst.bound_size as usize {
-                        write_color_pixel(unsafe { dst.bound_ptr.add(d_off) }, dst.format, rgba);
+                        let out_rgba = clamp_int_for_blit(dst.format, rgba);
+                        write_color_pixel(unsafe { dst.bound_ptr.add(d_off) }, dst.format, out_rgba);
                     }
                 }
             }
         }
+    }
+}
+
+/// Clamp integer channels to the destination format's representable range per Vulkan §19.5
+/// (`vkCmdBlitImage`). Non-integer and 32-bit integer formats pass through unchanged.
+#[inline(always)]
+fn clamp_int_for_blit(dst_format: sys::VkFormat, rgba: [f32; 4]) -> [f32; 4] {
+    match dst_format {
+        sys::VK_FORMAT_R8_UINT
+        | sys::VK_FORMAT_R8G8_UINT
+        | sys::VK_FORMAT_R8G8B8A8_UINT
+        | sys::VK_FORMAT_A8B8G8R8_UINT_PACK32
+        | sys::VK_FORMAT_B8G8R8A8_UINT => [
+            f32::from_bits(rgba[0].to_bits().min(255)),
+            f32::from_bits(rgba[1].to_bits().min(255)),
+            f32::from_bits(rgba[2].to_bits().min(255)),
+            f32::from_bits(rgba[3].to_bits().min(255)),
+        ],
+        sys::VK_FORMAT_R8_SINT
+        | sys::VK_FORMAT_R8G8_SINT
+        | sys::VK_FORMAT_R8G8B8A8_SINT
+        | sys::VK_FORMAT_A8B8G8R8_SINT_PACK32
+        | sys::VK_FORMAT_B8G8R8A8_SINT => [
+            f32::from_bits((rgba[0].to_bits() as i32).clamp(-128, 127) as u32),
+            f32::from_bits((rgba[1].to_bits() as i32).clamp(-128, 127) as u32),
+            f32::from_bits((rgba[2].to_bits() as i32).clamp(-128, 127) as u32),
+            f32::from_bits((rgba[3].to_bits() as i32).clamp(-128, 127) as u32),
+        ],
+        sys::VK_FORMAT_R16_UINT
+        | sys::VK_FORMAT_R16G16_UINT
+        | sys::VK_FORMAT_R16G16B16A16_UINT => [
+            f32::from_bits(rgba[0].to_bits().min(65_535)),
+            f32::from_bits(rgba[1].to_bits().min(65_535)),
+            f32::from_bits(rgba[2].to_bits().min(65_535)),
+            f32::from_bits(rgba[3].to_bits().min(65_535)),
+        ],
+        sys::VK_FORMAT_R16_SINT
+        | sys::VK_FORMAT_R16G16_SINT
+        | sys::VK_FORMAT_R16G16B16A16_SINT => [
+            f32::from_bits((rgba[0].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+            f32::from_bits((rgba[1].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+            f32::from_bits((rgba[2].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+            f32::from_bits((rgba[3].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+        ],
+        sys::VK_FORMAT_A2B10G10R10_UINT_PACK32 | sys::VK_FORMAT_A2R10G10B10_UINT_PACK32 => [
+            f32::from_bits(rgba[0].to_bits().min(1023)),
+            f32::from_bits(rgba[1].to_bits().min(1023)),
+            f32::from_bits(rgba[2].to_bits().min(1023)),
+            f32::from_bits(rgba[3].to_bits().min(3)),
+        ],
+        _ => rgba,
     }
 }
 
@@ -11880,8 +12060,44 @@ pub fn gather_vertex_inputs_soa(
         lanes,
         instance_idx,
         0,
+        pipe.vs.input_loc_mask,
+        pipe.vs.input_int_loc_mask,
         in_attrs,
     );
+}
+
+/// Fill any declared vertex shader input location that has no bound `VkVertexInputAttributeDescription`
+/// with the Vulkan `VK_KHR_maintenance9` default `(0, 0, 0, 1)` value (`1.0` for float, `1u32` for int).
+#[inline(always)]
+fn fill_unbound_vertex_attrs(
+    vs_input_loc_mask: u32,
+    vs_input_int_loc_mask: u32,
+    bound_mask: u32,
+    lanes: usize,
+    in_attrs: &mut [f32; MAX_VARYING_SCALARS * 64],
+) {
+    let mut unbound = vs_input_loc_mask & !bound_mask;
+    while unbound != 0 {
+        let loc = unbound.trailing_zeros() as usize;
+        unbound &= unbound - 1;
+        let base_slot = loc * 4;
+        if base_slot + 4 > MAX_VARYING_SCALARS {
+            break;
+        }
+        let w_val = if ((vs_input_int_loc_mask >> loc) & 1) != 0 {
+            f32::from_bits(1)
+        } else {
+            1.0
+        };
+        let s0 = base_slot * 64;
+        let s1 = (base_slot + 1) * 64;
+        let s2 = (base_slot + 2) * 64;
+        let s3 = (base_slot + 3) * 64;
+        in_attrs[s0..s0 + lanes].fill(0.0);
+        in_attrs[s1..s1 + lanes].fill(0.0);
+        in_attrs[s2..s2 + lanes].fill(0.0);
+        in_attrs[s3..s3 + lanes].fill(w_val);
+    }
 }
 
 /// Gather vertex input attributes using explicit binding/attribute descriptor tables
@@ -11907,8 +12123,11 @@ pub fn gather_vertex_inputs_soa_descs_multi_inst(
     first_instance: u32,
     base_inst_off: u32,
     gather_per_vertex: bool,
+    vs_input_loc_mask: u32,
+    vs_input_int_loc_mask: u32,
     in_attrs: &mut [f32; MAX_VARYING_SCALARS * 64],
 ) {
+    let mut bound_mask = 0u32;
     for attr_opt in &vertex_attrs[..vertex_attr_count] {
         let Some(attr) = *attr_opt else {
             continue;
@@ -11920,6 +12139,9 @@ pub fn gather_vertex_inputs_soa_descs_multi_inst(
         let Some(b_desc) = vertex_bindings[b_idx] else {
             continue;
         };
+        if attr.location < 32 {
+            bound_mask |= 1u32 << attr.location;
+        }
         let vb = vbs[b_idx];
         let base_slot = (attr.location as usize) * 4;
         if base_slot + 4 > MAX_VARYING_SCALARS {
@@ -11976,8 +12198,18 @@ pub fn gather_vertex_inputs_soa_descs_multi_inst(
             }
         }
     }
+    if gather_per_vertex && (vs_input_loc_mask & !bound_mask) != 0 {
+        fill_unbound_vertex_attrs(
+            vs_input_loc_mask,
+            vs_input_int_loc_mask,
+            bound_mask,
+            (rep_insts * vpi).min(64),
+            in_attrs,
+        );
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn gather_vertex_inputs_soa_descs(
     vertex_bindings: &[Option<VertexBindingDesc>; 16],
     vertex_attrs: &[Option<VertexAttrDesc>; 16],
@@ -11987,8 +12219,11 @@ pub fn gather_vertex_inputs_soa_descs(
     lanes: usize,
     first_instance: u32,
     inst_offset: u32,
+    vs_input_loc_mask: u32,
+    vs_input_int_loc_mask: u32,
     in_attrs: &mut [f32; MAX_VARYING_SCALARS * 64],
 ) {
+    let mut bound_mask = 0u32;
     for attr_opt in &vertex_attrs[..vertex_attr_count] {
         let Some(attr) = *attr_opt else {
             continue;
@@ -12000,6 +12235,9 @@ pub fn gather_vertex_inputs_soa_descs(
         let Some(b_desc) = vertex_bindings[b_idx] else {
             continue;
         };
+        if attr.location < 32 {
+            bound_mask |= 1u32 << attr.location;
+        }
         let vb = vbs[b_idx];
         let base_slot = (attr.location as usize) * 4;
         if base_slot + 4 > MAX_VARYING_SCALARS {
@@ -12166,6 +12404,15 @@ pub fn gather_vertex_inputs_soa_descs(
             in_attrs[s2 + lane] = vals[2];
             in_attrs[s3 + lane] = vals[3];
         }
+    }
+    if (vs_input_loc_mask & !bound_mask) != 0 {
+        fill_unbound_vertex_attrs(
+            vs_input_loc_mask,
+            vs_input_int_loc_mask,
+            bound_mask,
+            lanes,
+            in_attrs,
+        );
     }
 }
 
