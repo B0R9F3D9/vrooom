@@ -1791,9 +1791,18 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const IS_ASTC: bool, const 
     out
 }
 
-/// Fast wave sampler for 2D compressed ASTC sRGB (`<= 8x8`) and ETC2 8-bit textures.
-pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const IS_ASTC: bool, const SRGB: bool>(
+/// Shared wave-level driver for 2D block-compressed textures (ASTC sRGB/UNORM & ETC2 8-bit).
+#[inline(always)]
+unsafe fn sample_wave_compressed_impl(
     req: *mut TexWaveRequest,
+    mut sample_quad: impl FnMut(
+        &DescriptorImageBinding,
+        &DescriptorSamplerBinding,
+        u32,
+        &[f32; 4],
+        &[f32; 4],
+        bool,
+    ) -> [[f32; 4]; 4],
 ) {
     if kill_tex_enabled() {
         fill_wave_rgba(req, 0.5, 0.5, 0.5, 1.0);
@@ -1864,22 +1873,16 @@ pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const IS_ASTC: bool,
             };
             let q_soa = if max_mip_idx == 0 || !mip_lin {
                 let m = ((lod + 0.5) as u32).min(max_mip_idx);
-                sample_quad_compressed_8bit_soa::<IS_ASTC, SRGB>(img, samp, m, 0, &u, &v, use_linear)
+                sample_quad(img, samp, m, &u, &v, use_linear)
             } else {
                 let m0 = (lod as u32).min(max_mip_idx);
                 let m1 = (m0 + 1).min(max_mip_idx);
                 let frac = (lod - m0 as f32).clamp(0.0, 1.0);
                 if m0 == m1 || frac <= 1e-5 {
-                    sample_quad_compressed_8bit_soa::<IS_ASTC, SRGB>(
-                        img, samp, m0, 0, &u, &v, use_linear,
-                    )
+                    sample_quad(img, samp, m0, &u, &v, use_linear)
                 } else {
-                    let c0 = sample_quad_compressed_8bit_soa::<IS_ASTC, SRGB>(
-                        img, samp, m0, 0, &u, &v, use_linear,
-                    );
-                    let c1 = sample_quad_compressed_8bit_soa::<IS_ASTC, SRGB>(
-                        img, samp, m1, 0, &u, &v, use_linear,
-                    );
+                    let c0 = sample_quad(img, samp, m0, &u, &v, use_linear);
+                    let c1 = sample_quad(img, samp, m1, &u, &v, use_linear);
                     lerp_soa_quad(&c0, &c1, frac)
                 }
             };
@@ -1892,6 +1895,15 @@ pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const IS_ASTC: bool,
         }
         qmask >>= 1;
     }
+}
+
+/// Fast wave sampler for 2D compressed ASTC sRGB (`<= 8x8`) and ETC2 8-bit textures.
+pub unsafe extern "C" fn vrooom_sample_wave_compressed_8bit<const IS_ASTC: bool, const SRGB: bool>(
+    req: *mut TexWaveRequest,
+) {
+    sample_wave_compressed_impl(req, |img, samp, mip, u, v, linear| {
+        sample_quad_compressed_8bit_soa::<IS_ASTC, SRGB>(img, samp, mip, 0, u, v, linear)
+    });
 }
 
 /// Fast 4-lane (2x2 quad) ASTC LDR UNORM block-cached mip level sampler.
@@ -2018,97 +2030,9 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
 
 /// Fast wave sampler for 2D compressed ASTC UNORM textures (`4x4`..=`12x12`).
 pub unsafe extern "C" fn vrooom_sample_wave_astc_unorm(req: *mut TexWaveRequest) {
-    if kill_tex_enabled() {
-        fill_wave_rgba(req, 0.5, 0.5, 0.5, 1.0);
-        return;
-    }
-    let r = &mut *req;
-    if r.img.is_null() || r.samp.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
-        return;
-    }
-    let img = &*r.img;
-    let samp = &*r.samp;
-    if img.ptr.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
-        return;
-    }
-    let flags = r.flags;
-    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveCompressed);
-    let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
-    let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
-    let base_h = mip_dim(img.height, img.base_mip) as f32;
-    let max_mip_idx = img.mip_count.max(1) - 1;
-    let max_mip_f = max_mip_idx as f32;
-    let samp_min_lod = samp.min_lod;
-    let samp_max_lod = samp.max_lod.max(samp_min_lod);
-    let mag_lin = samp.mag_filter == VK_FILTER_LINEAR;
-    let min_lin = samp.min_filter == VK_FILTER_LINEAR;
-    let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
-
-    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
-    let mut qmask = r.active_quad_mask;
-    for q in 0..n_quads {
-        if (qmask & 1) != 0 {
-            let base = q * 4;
-            let u = [
-                r.data[0][base],
-                r.data[0][base + 1],
-                r.data[0][base + 2],
-                r.data[0][base + 3],
-            ];
-            let v = [
-                r.data[1][base],
-                r.data[1][base + 1],
-                r.data[1][base + 2],
-                r.data[1][base + 3],
-            ];
-            let (lod, use_linear) = if max_mip_idx == 0 && mag_lin == min_lin && !has_bias {
-                (0.0f32, mag_lin)
-            } else {
-                let dudx = (u[1] - u[0]) * base_w;
-                let dvdx = (v[1] - v[0]) * base_h;
-                let dudy = (u[2] - u[0]) * base_w;
-                let dvdy = (v[2] - v[0]) * base_h;
-                let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
-                let base_lambda = if rho_sq <= 1e-20 {
-                    0.0
-                } else {
-                    0.5 * fast_log2_f32(rho_sq)
-                };
-                let bias = if has_bias {
-                    if uniform_lod { r.lod_offset } else { r.data[3][base] }
-                } else {
-                    0.0
-                };
-                let lambda_prime = (base_lambda + samp.mip_lod_bias + bias).clamp(samp_min_lod, samp_max_lod);
-                (lambda_prime.clamp(0.0, max_mip_f), if lambda_prime <= 0.0 { mag_lin } else { min_lin })
-            };
-            let q_soa = if max_mip_idx == 0 || !mip_lin {
-                let m = ((lod + 0.5) as u32).min(max_mip_idx);
-                sample_quad_astc_unorm_soa(img, samp, m, 0, &u, &v, use_linear)
-            } else {
-                let m0 = (lod as u32).min(max_mip_idx);
-                let m1 = (m0 + 1).min(max_mip_idx);
-                let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                if m0 == m1 || frac <= 1e-5 {
-                    sample_quad_astc_unorm_soa(img, samp, m0, 0, &u, &v, use_linear)
-                } else {
-                    let c0 = sample_quad_astc_unorm_soa(img, samp, m0, 0, &u, &v, use_linear);
-                    let c1 = sample_quad_astc_unorm_soa(img, samp, m1, 0, &u, &v, use_linear);
-                    lerp_soa_quad(&c0, &c1, frac)
-                }
-            };
-            for c in 0..4 {
-                r.data[c][base] = q_soa[c][0];
-                r.data[c][base + 1] = q_soa[c][1];
-                r.data[c][base + 2] = q_soa[c][2];
-                r.data[c][base + 3] = q_soa[c][3];
-            }
-        }
-        qmask >>= 1;
-    }
+    sample_wave_compressed_impl(req, |img, samp, mip, u, v, linear| {
+        sample_quad_astc_unorm_soa(img, samp, mip, 0, u, v, linear)
+    });
 }
 
 pub fn select_wave_compressed_8bit(is_astc: bool, srgb: bool) -> crate::abi::WaveSampleFn {

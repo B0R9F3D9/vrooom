@@ -22,6 +22,7 @@
 //! - [`depth_stencil`]: Depth/stencil format helpers, quantized D16/D24/D32F/S8 wave tests,
 //!   MSAA4 depth/stencil execution & resolve, and hierarchical-Z (`HiZTable`).
 
+pub mod blit;
 pub mod depth_stencil;
 pub mod rop;
 pub mod types;

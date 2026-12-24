@@ -273,84 +273,109 @@ unsafe fn rt_wave_impl<const FMT: u32, const MODE: u8>(
             rt_color_soa[128 + lane],
             rt_color_soa[192 + lane],
         ];
+        apply_rt_pixel_const::<FMT, MODE>(
+            dst_ptr,
+            src,
+            src1_color_soa,
+            lane,
+            blend,
+            blend_constants,
+            logic_op,
+            write_mask,
+        );
+    }
+}
 
-        match MODE {
-            MODE_OPAQUE_FULL => {
-                write_rt_const::<FMT>(dst_ptr, src);
-            }
-            MODE_OPAQUE_MASKED => {
-                let dst = read_rt_const::<FMT>(dst_ptr);
-                let out = [
-                    if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                    if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                    if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                    if (write_mask & 8) != 0 { src[3] } else { dst[3] },
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_ALPHA_OVER => {
-                let src = clamp_blend_rgba::<FMT>(src);
-                let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
-                let sa = src[3];
-                let inv_sa = 1.0 - sa;
-                let out = [
-                    src[0] * sa + dst[0] * inv_sa,
-                    src[1] * sa + dst[1] * inv_sa,
-                    src[2] * sa + dst[2] * inv_sa,
-                    sa + dst[3] * inv_sa,
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_PREMUL_OVER => {
-                let src = clamp_blend_rgba::<FMT>(src);
-                let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
-                let inv_sa = 1.0 - src[3];
-                let out = [
-                    src[0] + dst[0] * inv_sa,
-                    src[1] + dst[1] * inv_sa,
-                    src[2] + dst[2] * inv_sa,
-                    src[3] + dst[3] * inv_sa,
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_ADDITIVE => {
-                let src = clamp_blend_rgba::<FMT>(src);
-                let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
-                let out = [
-                    src[0] + dst[0],
-                    src[1] + dst[1],
-                    src[2] + dst[2],
-                    src[3] + dst[3],
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_GENERIC_BLEND => {
-                let dst = read_rt_const::<FMT>(dst_ptr);
-                let mut out = if rt_fmt_is_integer::<FMT>() {
-                    src
-                } else {
-                    let src1 = load_src1_lane(src1_color_soa, lane, blend);
-                    blend_rgba_full::<FMT>(src, src1, dst, blend, blend_constants)
-                };
-                if (write_mask & 1) == 0 {
-                    out[0] = dst[0];
-                }
-                if (write_mask & 2) == 0 {
-                    out[1] = dst[1];
-                }
-                if (write_mask & 4) == 0 {
-                    out[2] = dst[2];
-                }
-                if (write_mask & 8) == 0 {
-                    out[3] = dst[3];
-                }
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_LOGIC_OP => {
-                apply_logic_op_pixel_const::<FMT>(dst_ptr, src, logic_op, write_mask);
-            }
-            _ => unreachable!(),
+/// Shared const-generic single-pixel ROP writer for linear (`rt_wave_impl`) and quad-linear
+/// cached tile (`rt_tile_const_impl`) targets.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_rt_pixel_const<const FMT: u32, const MODE: u8>(
+    dst_ptr: *mut u8,
+    src: [f32; 4],
+    src1_color_soa: *const f32,
+    lane: usize,
+    blend: &ColorBlendState,
+    blend_constants: [f32; 4],
+    logic_op: u32,
+    write_mask: u32,
+) {
+    match MODE {
+        MODE_OPAQUE_FULL => {
+            write_rt_const::<FMT>(dst_ptr, src);
         }
+        MODE_OPAQUE_MASKED => {
+            let dst = read_rt_const::<FMT>(dst_ptr);
+            let out = [
+                if (write_mask & 1) != 0 { src[0] } else { dst[0] },
+                if (write_mask & 2) != 0 { src[1] } else { dst[1] },
+                if (write_mask & 4) != 0 { src[2] } else { dst[2] },
+                if (write_mask & 8) != 0 { src[3] } else { dst[3] },
+            ];
+            write_rt_const::<FMT>(dst_ptr, out);
+        }
+        MODE_ALPHA_OVER => {
+            let src = clamp_blend_rgba::<FMT>(src);
+            let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
+            let sa = src[3];
+            let inv_sa = 1.0 - sa;
+            let out = [
+                src[0] * sa + dst[0] * inv_sa,
+                src[1] * sa + dst[1] * inv_sa,
+                src[2] * sa + dst[2] * inv_sa,
+                sa + dst[3] * inv_sa,
+            ];
+            write_rt_const::<FMT>(dst_ptr, out);
+        }
+        MODE_PREMUL_OVER => {
+            let src = clamp_blend_rgba::<FMT>(src);
+            let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
+            let inv_sa = 1.0 - src[3];
+            let out = [
+                src[0] + dst[0] * inv_sa,
+                src[1] + dst[1] * inv_sa,
+                src[2] + dst[2] * inv_sa,
+                src[3] + dst[3] * inv_sa,
+            ];
+            write_rt_const::<FMT>(dst_ptr, out);
+        }
+        MODE_ADDITIVE => {
+            let src = clamp_blend_rgba::<FMT>(src);
+            let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
+            let out = [
+                src[0] + dst[0],
+                src[1] + dst[1],
+                src[2] + dst[2],
+                src[3] + dst[3],
+            ];
+            write_rt_const::<FMT>(dst_ptr, out);
+        }
+        MODE_GENERIC_BLEND => {
+            let dst = read_rt_const::<FMT>(dst_ptr);
+            let mut out = if rt_fmt_is_integer::<FMT>() {
+                src
+            } else {
+                let src1 = load_src1_lane(src1_color_soa, lane, blend);
+                blend_rgba_full::<FMT>(src, src1, dst, blend, blend_constants)
+            };
+            if (write_mask & 1) == 0 {
+                out[0] = dst[0];
+            }
+            if (write_mask & 2) == 0 {
+                out[1] = dst[1];
+            }
+            if (write_mask & 4) == 0 {
+                out[2] = dst[2];
+            }
+            if (write_mask & 8) == 0 {
+                out[3] = dst[3];
+            }
+            write_rt_const::<FMT>(dst_ptr, out);
+        }
+        MODE_LOGIC_OP => {
+            apply_logic_op_pixel_const::<FMT>(dst_ptr, src, logic_op, write_mask);
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -1735,83 +1760,16 @@ unsafe fn rt_tile_const_impl<const FMT: u32, const MODE: u8>(
         }
         let dst_ptr = tile_ptr.add(tlane * bpp);
         let src = [soa[lane], soa[64 + lane], soa[128 + lane], soa[192 + lane]];
-        match MODE {
-            MODE_OPAQUE_FULL => {
-                write_rt_const::<FMT>(dst_ptr, src);
-            }
-            MODE_OPAQUE_MASKED => {
-                let dst = read_rt_const::<FMT>(dst_ptr);
-                let out = [
-                    if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                    if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                    if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                    if (write_mask & 8) != 0 { src[3] } else { dst[3] },
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_ALPHA_OVER => {
-                let src = clamp_blend_rgba::<FMT>(src);
-                let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
-                let sa = src[3];
-                let inv_sa = 1.0 - sa;
-                let out = [
-                    src[0] * sa + dst[0] * inv_sa,
-                    src[1] * sa + dst[1] * inv_sa,
-                    src[2] * sa + dst[2] * inv_sa,
-                    sa + dst[3] * inv_sa,
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_PREMUL_OVER => {
-                let src = clamp_blend_rgba::<FMT>(src);
-                let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
-                let inv_sa = 1.0 - src[3];
-                let out = [
-                    src[0] + dst[0] * inv_sa,
-                    src[1] + dst[1] * inv_sa,
-                    src[2] + dst[2] * inv_sa,
-                    src[3] + dst[3] * inv_sa,
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_ADDITIVE => {
-                let src = clamp_blend_rgba::<FMT>(src);
-                let dst = clamp_blend_rgba::<FMT>(read_rt_const::<FMT>(dst_ptr));
-                let out = [
-                    src[0] + dst[0],
-                    src[1] + dst[1],
-                    src[2] + dst[2],
-                    src[3] + dst[3],
-                ];
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_GENERIC_BLEND => {
-                let dst = read_rt_const::<FMT>(dst_ptr);
-                let mut out = if rt_fmt_is_integer::<FMT>() {
-                    src
-                } else {
-                    let src1 = load_src1_lane(src1_color_soa, lane, blend);
-                    blend_rgba_full::<FMT>(src, src1, dst, blend, blend_constants)
-                };
-                if (write_mask & 1) == 0 {
-                    out[0] = dst[0];
-                }
-                if (write_mask & 2) == 0 {
-                    out[1] = dst[1];
-                }
-                if (write_mask & 4) == 0 {
-                    out[2] = dst[2];
-                }
-                if (write_mask & 8) == 0 {
-                    out[3] = dst[3];
-                }
-                write_rt_const::<FMT>(dst_ptr, out);
-            }
-            MODE_LOGIC_OP => {
-                apply_logic_op_pixel_const::<FMT>(dst_ptr, src, logic_op, write_mask);
-            }
-            _ => unreachable!(),
-        }
+        apply_rt_pixel_const::<FMT, MODE>(
+            dst_ptr,
+            src,
+            src1_color_soa,
+            lane,
+            blend,
+            blend_constants,
+            logic_op,
+            write_mask,
+        );
     }
 }
 

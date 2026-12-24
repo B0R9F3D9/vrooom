@@ -2971,6 +2971,58 @@ pub extern "C" fn vrooom_image_texel_ptr(
 // `quadDivergentImplicitLod = VK_TRUE` and skips inactive/partially-bound lanes)
 // ============================================================================
 
+/// Shared 4-lane non-uniform descriptor waterfall driver: groups active lanes sharing the
+/// same `(img_sb, samp_sb)` pair, replays the quad op with saved in/out scratch buffers, and
+/// scatters `OUT_CH` output channels back per active lane.
+#[inline(always)]
+unsafe fn waterfall_quad_nu<const SAVED_N: usize, const TMP_N: usize, const OUT_CH: usize>(
+    img_sb4: *const u32,
+    samp_sb4: Option<*const u32>,
+    mask4: *const i32,
+    out_ptr: *mut f32,
+    mut run: impl FnMut(u32, u32, *mut f32),
+) {
+    if out_ptr.is_null() || img_sb4.is_null() || mask4.is_null() {
+        return;
+    }
+    let ssbs = match samp_sb4 {
+        Some(p) if p.is_null() => return,
+        Some(p) => *(p as *const [u32; 4]),
+        None => [0u32; 4],
+    };
+    let mut saved_in = [0.0f32; SAVED_N];
+    core::ptr::copy_nonoverlapping(out_ptr, saved_in.as_mut_ptr(), SAVED_N);
+    let isbs = *(img_sb4 as *const [u32; 4]);
+    let m4 = *(mask4 as *const [i32; 4]);
+    let mut acc = [0.0f32; 16];
+    let mut done = 0u8;
+    for l in 0..4usize {
+        if m4[l] == 0 || (done & (1u8 << l)) != 0 {
+            continue;
+        }
+        let isb = isbs[l];
+        let ssb = ssbs[l];
+        let mut sub = 0u8;
+        for k in l..4usize {
+            if m4[k] != 0 && isbs[k] == isb && ssbs[k] == ssb {
+                sub |= 1u8 << k;
+            }
+        }
+        done |= sub;
+        let mut tmp = [0.0f32; TMP_N];
+        tmp[..SAVED_N].copy_from_slice(&saved_in);
+        run(isb, ssb, tmp.as_mut_ptr());
+        for k in 0..4usize {
+            if (sub & (1u8 << k)) != 0 {
+                for c in 0..OUT_CH {
+                    acc[c * 4 + k] = tmp[c * 4 + k];
+                }
+            }
+        }
+    }
+    core::ptr::copy_nonoverlapping(acc.as_ptr(), out_ptr, OUT_CH * 4);
+}
+
 pub extern "C" fn vrooom_sample_2d_quad_nu(
     desc: *const DescriptorTable,
     img_sb4: *const u32,
@@ -2982,41 +3034,10 @@ pub extern "C" fn vrooom_sample_2d_quad_nu(
     flags: u32,
     out_rgba4: *mut f32,
 ) {
-    if out_rgba4.is_null() || img_sb4.is_null() || samp_sb4.is_null() || mask4.is_null() {
-        return;
-    }
     unsafe {
-        let mut saved_in = [0.0f32; 64];
-        core::ptr::copy_nonoverlapping(out_rgba4, saved_in.as_mut_ptr(), 64);
-        let isbs = *(img_sb4 as *const [u32; 4]);
-        let ssbs = *(samp_sb4 as *const [u32; 4]);
-        let m4 = *(mask4 as *const [i32; 4]);
-        let mut acc = [0.0f32; 16];
-        let mut done = 0u8;
-        for l in 0..4usize {
-            if m4[l] == 0 || (done & (1u8 << l)) != 0 {
-                continue;
-            }
-            let isb = isbs[l];
-            let ssb = ssbs[l];
-            let mut sub = 0u8;
-            for k in l..4usize {
-                if m4[k] != 0 && isbs[k] == isb && ssbs[k] == ssb {
-                    sub |= 1u8 << k;
-                }
-            }
-            done |= sub;
-            let mut tmp = saved_in;
-            vrooom_sample_2d_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp.as_mut_ptr());
-            for k in 0..4usize {
-                if (sub & (1u8 << k)) != 0 {
-                    for c in 0..4usize {
-                        acc[c * 4 + k] = tmp[c * 4 + k];
-                    }
-                }
-            }
-        }
-        core::ptr::copy_nonoverlapping(acc.as_ptr(), out_rgba4, 16);
+        waterfall_quad_nu::<64, 64, 4>(img_sb4, Some(samp_sb4), mask4, out_rgba4, |isb, ssb, tmp| {
+            vrooom_sample_2d_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp);
+        });
     }
 }
 
@@ -3031,41 +3052,10 @@ pub extern "C" fn vrooom_image_gather_quad_nu(
     flags: u32,
     out_rgba4: *mut f32,
 ) {
-    if out_rgba4.is_null() || img_sb4.is_null() || samp_sb4.is_null() || mask4.is_null() {
-        return;
-    }
     unsafe {
-        let mut saved_in = [0.0f32; 16];
-        core::ptr::copy_nonoverlapping(out_rgba4, saved_in.as_mut_ptr(), 16);
-        let isbs = *(img_sb4 as *const [u32; 4]);
-        let ssbs = *(samp_sb4 as *const [u32; 4]);
-        let m4 = *(mask4 as *const [i32; 4]);
-        let mut acc = [0.0f32; 16];
-        let mut done = 0u8;
-        for l in 0..4usize {
-            if m4[l] == 0 || (done & (1u8 << l)) != 0 {
-                continue;
-            }
-            let isb = isbs[l];
-            let ssb = ssbs[l];
-            let mut sub = 0u8;
-            for k in l..4usize {
-                if m4[k] != 0 && isbs[k] == isb && ssbs[k] == ssb {
-                    sub |= 1u8 << k;
-                }
-            }
-            done |= sub;
-            let mut tmp = saved_in;
-            vrooom_image_gather_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp.as_mut_ptr());
-            for k in 0..4usize {
-                if (sub & (1u8 << k)) != 0 {
-                    for c in 0..4usize {
-                        acc[c * 4 + k] = tmp[c * 4 + k];
-                    }
-                }
-            }
-        }
-        core::ptr::copy_nonoverlapping(acc.as_ptr(), out_rgba4, 16);
+        waterfall_quad_nu::<16, 16, 4>(img_sb4, Some(samp_sb4), mask4, out_rgba4, |isb, ssb, tmp| {
+            vrooom_image_gather_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp);
+        });
     }
 }
 
@@ -3078,41 +3068,10 @@ pub extern "C" fn vrooom_image_query_lod_quad_nu(
     v4: *const f32,
     out_xy4: *mut f32,
 ) {
-    if out_xy4.is_null() || img_sb4.is_null() || samp_sb4.is_null() || mask4.is_null() {
-        return;
-    }
     unsafe {
-        let mut saved_w = [0.0f32; 4];
-        core::ptr::copy_nonoverlapping(out_xy4, saved_w.as_mut_ptr(), 4);
-        let isbs = *(img_sb4 as *const [u32; 4]);
-        let ssbs = *(samp_sb4 as *const [u32; 4]);
-        let m4 = *(mask4 as *const [i32; 4]);
-        let mut acc = [0.0f32; 8];
-        let mut done = 0u8;
-        for l in 0..4usize {
-            if m4[l] == 0 || (done & (1u8 << l)) != 0 {
-                continue;
-            }
-            let isb = isbs[l];
-            let ssb = ssbs[l];
-            let mut sub = 0u8;
-            for k in l..4usize {
-                if m4[k] != 0 && isbs[k] == isb && ssbs[k] == ssb {
-                    sub |= 1u8 << k;
-                }
-            }
-            done |= sub;
-            let mut tmp = [0.0f32; 8];
-            tmp[0..4].copy_from_slice(&saved_w);
-            vrooom_image_query_lod_quad(desc, isb, ssb, u4, v4, tmp.as_mut_ptr());
-            for k in 0..4usize {
-                if (sub & (1u8 << k)) != 0 {
-                    acc[k] = tmp[k];
-                    acc[4 + k] = tmp[4 + k];
-                }
-            }
-        }
-        core::ptr::copy_nonoverlapping(acc.as_ptr(), out_xy4, 8);
+        waterfall_quad_nu::<4, 8, 2>(img_sb4, Some(samp_sb4), mask4, out_xy4, |isb, ssb, tmp| {
+            vrooom_image_query_lod_quad(desc, isb, ssb, u4, v4, tmp);
+        });
     }
 }
 
@@ -3126,39 +3085,10 @@ pub extern "C" fn vrooom_image_fetch_quad_nu(
     flags: u32,
     out_rgba4: *mut f32,
 ) {
-    if out_rgba4.is_null() || img_sb4.is_null() || mask4.is_null() {
-        return;
-    }
     unsafe {
-        let mut saved_in = [0.0f32; 16];
-        core::ptr::copy_nonoverlapping(out_rgba4, saved_in.as_mut_ptr(), 16);
-        let isbs = *(img_sb4 as *const [u32; 4]);
-        let m4 = *(mask4 as *const [i32; 4]);
-        let mut acc = [0.0f32; 16];
-        let mut done = 0u8;
-        for l in 0..4usize {
-            if m4[l] == 0 || (done & (1u8 << l)) != 0 {
-                continue;
-            }
-            let isb = isbs[l];
-            let mut sub = 0u8;
-            for k in l..4usize {
-                if m4[k] != 0 && isbs[k] == isb {
-                    sub |= 1u8 << k;
-                }
-            }
-            done |= sub;
-            let mut tmp = saved_in;
-            vrooom_image_fetch_quad(desc, isb, x4, y4, lod_or_layer4, flags, tmp.as_mut_ptr());
-            for k in 0..4usize {
-                if (sub & (1u8 << k)) != 0 {
-                    for c in 0..4usize {
-                        acc[c * 4 + k] = tmp[c * 4 + k];
-                    }
-                }
-            }
-        }
-        core::ptr::copy_nonoverlapping(acc.as_ptr(), out_rgba4, 16);
+        waterfall_quad_nu::<16, 16, 4>(img_sb4, None, mask4, out_rgba4, |isb, _ssb, tmp| {
+            vrooom_image_fetch_quad(desc, isb, x4, y4, lod_or_layer4, flags, tmp);
+        });
     }
 }
 

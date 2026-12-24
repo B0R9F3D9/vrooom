@@ -11058,62 +11058,10 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
     }
 }
 
-/// Fast RGBA8 <-> BGRA8 row swizzle with runtime AVX2 (`vpshufb`, 8 px/insn),
-/// AArch64 NEON (`vqtbl1q_u8`, 4 px/insn), and scalar tail.
+/// Fast RGBA8 <-> BGRA8 row swizzle (delegated to `vrooom-rop`'s portable `fearless_simd` kernel).
 #[inline]
 unsafe fn swap_rb_row_u32(src: *const u8, dst: *mut u8, count_px: usize) {
-    let mut x = 0usize;
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::sync::atomic::AtomicU8;
-        static AVX2_FLAG: AtomicU8 = AtomicU8::new(0);
-        let has_avx2 = match AVX2_FLAG.load(Ordering::Relaxed) {
-            2 => true,
-            1 => false,
-            _ => {
-                let h = std::is_x86_feature_detected!("avx2");
-                AVX2_FLAG.store(if h { 2 } else { 1 }, Ordering::Relaxed);
-                h
-            }
-        };
-        if has_avx2 && count_px >= 8 {
-            #[target_feature(enable = "avx2")]
-            unsafe fn swap_avx2(src: *const u8, dst: *mut u8, count_px: usize) -> usize {
-                use core::arch::x86_64::*;
-                let mask = _mm256_setr_epi8(
-                    2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
-                    2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
-                );
-                let mut i = 0usize;
-                while i + 8 <= count_px {
-                    let v = _mm256_loadu_si256(src.add(i * 4) as *const __m256i);
-                    let swz = _mm256_shuffle_epi8(v, mask);
-                    _mm256_storeu_si256(dst.add(i * 4) as *mut __m256i, swz);
-                    i += 8;
-                }
-                i
-            }
-            x = swap_avx2(src, dst, count_px);
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        use core::arch::aarch64::*;
-        let idx = vld1q_u8([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15].as_ptr());
-        while x + 4 <= count_px {
-            let v = vld1q_u8(src.add(x * 4));
-            vst1q_u8(dst.add(x * 4), vqtbl1q_u8(v, idx));
-            x += 4;
-        }
-    }
-    let s32 = src as *const u32;
-    let d32 = dst as *mut u32;
-    while x < count_px {
-        let px = core::ptr::read_unaligned(s32.add(x));
-        let swz = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
-        core::ptr::write_unaligned(d32.add(x), swz);
-        x += 1;
-    }
+    vrooom_rop::blit::swap_rb_row_u32(src, dst, count_px);
 }
 
 pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
@@ -11326,129 +11274,6 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         let sy_base = p.src_offsets[0][1] as usize;
         let out_w = dst_dx as usize;
         let out_h = dst_dy as usize;
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = "avx2")]
-        unsafe fn downsample_2x2_row_avx2(
-            r0: *const u32,
-            r1: *const u32,
-            dst: *mut u32,
-            count: usize,
-            swap_rb: bool,
-        ) {
-            use core::arch::x86_64::*;
-            let mask_rb = _mm256_set1_epi32(0x00FF_00FFu32 as i32);
-            let two = _mm256_set1_epi16(2);
-            let perm = _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0);
-            let swap_shuf = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
-            let mut x = 0usize;
-            while x + 4 <= count {
-                let a = _mm256_loadu_si256(r0.add(x * 2) as *const __m256i);
-                let b = _mm256_loadu_si256(r1.add(x * 2) as *const __m256i);
-                let a_rb = _mm256_and_si256(a, mask_rb);
-                let b_rb = _mm256_and_si256(b, mask_rb);
-                let a_ga = _mm256_srli_epi16(a, 8);
-                let b_ga = _mm256_srli_epi16(b, 8);
-                let v_rb = _mm256_add_epi16(a_rb, b_rb);
-                let v_ga = _mm256_add_epi16(a_ga, b_ga);
-                let h_rb = _mm256_add_epi16(v_rb, _mm256_srli_epi64(v_rb, 32));
-                let h_ga = _mm256_add_epi16(v_ga, _mm256_srli_epi64(v_ga, 32));
-                let avg_rb = _mm256_srli_epi16(_mm256_add_epi16(h_rb, two), 2);
-                let avg_ga = _mm256_srli_epi16(_mm256_add_epi16(h_ga, two), 2);
-                let packed = _mm256_or_si256(avg_rb, _mm256_slli_epi16(avg_ga, 8));
-                let mut out128 = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(packed, perm));
-                if swap_rb {
-                    out128 = _mm_shuffle_epi8(out128, swap_shuf);
-                }
-                _mm_storeu_si128(dst.add(x) as *mut __m128i, out128);
-                x += 4;
-            }
-            while x < count {
-                let p00 = core::ptr::read_unaligned(r0.add(x * 2));
-                let p10 = core::ptr::read_unaligned(r0.add(x * 2 + 1));
-                let p01 = core::ptr::read_unaligned(r1.add(x * 2));
-                let p11 = core::ptr::read_unaligned(r1.add(x * 2 + 1));
-                let rb = ((p00 & 0x00FF_00FF)
-                    + (p10 & 0x00FF_00FF)
-                    + (p01 & 0x00FF_00FF)
-                    + (p11 & 0x00FF_00FF)
-                    + 0x0002_0002)
-                    >> 2;
-                let ga = (((p00 >> 8) & 0x00FF_00FF)
-                    + ((p10 >> 8) & 0x00FF_00FF)
-                    + ((p01 >> 8) & 0x00FF_00FF)
-                    + ((p11 >> 8) & 0x00FF_00FF)
-                    + 0x0002_0002)
-                    >> 2;
-                let mut px = (rb & 0x00FF_00FF) | ((ga & 0x00FF_00FF) << 8);
-                if swap_rb {
-                    px = (px & 0xFF00_FF00)
-                        | ((px & 0x00FF_0000) >> 16)
-                        | ((px & 0x0000_00FF) << 16);
-                }
-                core::ptr::write_unaligned(dst.add(x), px);
-                x += 1;
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        unsafe fn downsample_2x2_row_neon(
-            r0: *const u32,
-            r1: *const u32,
-            dst: *mut u32,
-            count: usize,
-            swap_rb: bool,
-        ) {
-            use core::arch::aarch64::*;
-            const SWAP_IDX: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
-            let swap_shuf = vld1q_u8(SWAP_IDX.as_ptr());
-            let mut x = 0usize;
-            while x + 4 <= count {
-                let row0 = vld2q_u32(r0.add(x * 2));
-                let row1 = vld2q_u32(r1.add(x * 2));
-                let a0 = vreinterpretq_u8_u32(row0.0);
-                let a1 = vreinterpretq_u8_u32(row0.1);
-                let b0 = vreinterpretq_u8_u32(row1.0);
-                let b1 = vreinterpretq_u8_u32(row1.1);
-                let lo = vaddq_u16(
-                    vaddl_u8(vget_low_u8(a0), vget_low_u8(a1)),
-                    vaddl_u8(vget_low_u8(b0), vget_low_u8(b1)),
-                );
-                let hi = vaddq_u16(vaddl_high_u8(a0, a1), vaddl_high_u8(b0, b1));
-                let mut out = vrshrn_high_n_u16::<2>(vrshrn_n_u16::<2>(lo), hi);
-                if swap_rb {
-                    out = vqtbl1q_u8(out, swap_shuf);
-                }
-                vst1q_u8(dst.add(x) as *mut u8, out);
-                x += 4;
-            }
-            while x < count {
-                let p00 = core::ptr::read_unaligned(r0.add(x * 2));
-                let p10 = core::ptr::read_unaligned(r0.add(x * 2 + 1));
-                let p01 = core::ptr::read_unaligned(r1.add(x * 2));
-                let p11 = core::ptr::read_unaligned(r1.add(x * 2 + 1));
-                let rb = ((p00 & 0x00FF_00FF)
-                    + (p10 & 0x00FF_00FF)
-                    + (p01 & 0x00FF_00FF)
-                    + (p11 & 0x00FF_00FF)
-                    + 0x0002_0002)
-                    >> 2;
-                let ga = (((p00 >> 8) & 0x00FF_00FF)
-                    + ((p10 >> 8) & 0x00FF_00FF)
-                    + ((p01 >> 8) & 0x00FF_00FF)
-                    + ((p11 >> 8) & 0x00FF_00FF)
-                    + 0x0002_0002)
-                    >> 2;
-                let mut px = (rb & 0x00FF_00FF) | ((ga & 0x00FF_00FF) << 8);
-                if swap_rb {
-                    px = (px & 0xFF00_FF00)
-                        | ((px & 0x00FF_0000) >> 16)
-                        | ((px & 0x0000_00FF) << 16);
-                }
-                core::ptr::write_unaligned(dst.add(x), px);
-                x += 1;
-            }
-        }
         for l in 0..layers {
             let s_base = src.subresource_offset(src_mip, p.src_base_layer + l) as usize;
             let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
@@ -11467,47 +11292,10 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 let s_ptr = src.bound_ptr.add(s_base);
                 let d_ptr = dst.bound_ptr.add(d_base);
                 for r in 0..out_h {
-                    let r0 = (s_ptr.add((sy_base + r * 2) * s_stride) as *const u32).add(sx_base);
-                    let r1 =
-                        (s_ptr.add((sy_base + r * 2 + 1) * s_stride) as *const u32).add(sx_base);
-                    let dp = (d_ptr.add(((d_min_y as usize) + r) * d_stride) as *mut u32)
-                        .add(d_min_x as usize);
-                    #[cfg(target_arch = "x86_64")]
-                    if use_avx2 {
-                        downsample_2x2_row_avx2(r0, r1, dp, out_w, swap_rb);
-                        continue;
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        downsample_2x2_row_neon(r0, r1, dp, out_w, swap_rb);
-                        continue;
-                    }
-                    #[allow(unreachable_code)]
-                    for x in 0..out_w {
-                        let p00 = core::ptr::read_unaligned(r0.add(x * 2));
-                        let p10 = core::ptr::read_unaligned(r0.add(x * 2 + 1));
-                        let p01 = core::ptr::read_unaligned(r1.add(x * 2));
-                        let p11 = core::ptr::read_unaligned(r1.add(x * 2 + 1));
-                        let rb = ((p00 & 0x00FF_00FF)
-                            + (p10 & 0x00FF_00FF)
-                            + (p01 & 0x00FF_00FF)
-                            + (p11 & 0x00FF_00FF)
-                            + 0x0002_0002)
-                            >> 2;
-                        let ga = (((p00 >> 8) & 0x00FF_00FF)
-                            + ((p10 >> 8) & 0x00FF_00FF)
-                            + ((p01 >> 8) & 0x00FF_00FF)
-                            + ((p11 >> 8) & 0x00FF_00FF)
-                            + 0x0002_0002)
-                            >> 2;
-                        let mut px = (rb & 0x00FF_00FF) | ((ga & 0x00FF_00FF) << 8);
-                        if swap_rb {
-                            px = (px & 0xFF00_FF00)
-                                | ((px & 0x00FF_0000) >> 16)
-                                | ((px & 0x0000_00FF) << 16);
-                        }
-                        core::ptr::write_unaligned(dp.add(x), px);
-                    }
+                    let r0 = s_ptr.add((sy_base + r * 2) * s_stride + sx_base * 4);
+                    let r1 = s_ptr.add((sy_base + r * 2 + 1) * s_stride + sx_base * 4);
+                    let dp = d_ptr.add(((d_min_y as usize) + r) * d_stride + (d_min_x as usize) * 4);
+                    vrooom_rop::blit::downsample_2x2_row_unorm8(r0, r1, dp, out_w, swap_rb);
                 }
             }
         }

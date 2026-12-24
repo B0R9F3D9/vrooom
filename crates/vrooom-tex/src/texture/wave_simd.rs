@@ -2423,57 +2423,55 @@ pub(super) unsafe fn sample_quad_rgba8_soa_dispatch<
 ) -> [[f32; 4]; 4] {
     #[cfg(target_arch = "x86_64")]
     {
-        #[target_feature(
-            enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave"
-        )]
-        unsafe fn run_avx2<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
-            base_ptr: *const u8,
-            mw: i32,
-            mh: i32,
-            stride: usize,
-            addr_u: u32,
-            addr_v: u32,
-            u: &[f32; 4],
-            v: &[f32; 4],
-        ) -> [[f32; 4]; 4] {
-            sample_quad_rgba8_soa_impl::<fearless_simd::x86::Avx2, BGRA, SRGB, LINEAR>(
-                fearless_simd::x86::Avx2::assume_supported(),
-                base_ptr,
-                mw,
-                mh,
-                stride,
-                addr_u,
-                addr_v,
-                u,
-                v,
-            )
+        macro_rules! def_x86 {
+            ($fn_name:ident, $feats:literal, $tok:ty) => {
+                #[target_feature(enable = $feats)]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn $fn_name<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
+                    base_ptr: *const u8,
+                    mw: i32,
+                    mh: i32,
+                    stride: usize,
+                    addr_u: u32,
+                    addr_v: u32,
+                    u: &[f32; 4],
+                    v: &[f32; 4],
+                ) -> [[f32; 4]; 4] {
+                    sample_quad_rgba8_soa_impl::<$tok, BGRA, SRGB, LINEAR>(
+                        <$tok>::assume_supported(),
+                        base_ptr,
+                        mw,
+                        mh,
+                        stride,
+                        addr_u,
+                        addr_v,
+                        u,
+                        v,
+                    )
+                }
+            };
         }
-        #[target_feature(enable = "fxsr,sse,sse2")]
-        unsafe fn run_sse2<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
-            base_ptr: *const u8,
-            mw: i32,
-            mh: i32,
-            stride: usize,
-            addr_u: u32,
-            addr_v: u32,
-            u: &[f32; 4],
-            v: &[f32; 4],
-        ) -> [[f32; 4]; 4] {
-            sample_quad_rgba8_soa_impl::<fearless_simd::x86::Sse2, BGRA, SRGB, LINEAR>(
-                fearless_simd::x86::Sse2::assume_supported(),
-                base_ptr,
-                mw,
-                mh,
-                stride,
-                addr_u,
-                addr_v,
-                u,
-                v,
-            )
-        }
+        def_x86!(
+            run_avx512,
+            "adx,aes,avx512bitalg,avx512bw,avx512cd,avx512dq,avx512f,avx512ifma,avx512vbmi,avx512vbmi2,avx512vl,avx512vnni,avx512vpopcntdq,bmi1,bmi2,cmpxchg16b,fma,fxsr,gfni,lzcnt,movbe,pclmulqdq,popcnt,rdrand,rdseed,sha,vaes,vpclmulqdq,xsave,xsavec,xsaveopt,xsaves",
+            fearless_simd::x86::Avx512
+        );
+        def_x86!(
+            run_avx2,
+            "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave",
+            fearless_simd::x86::Avx2
+        );
+        def_x86!(run_sse42, "fxsr,sse4.2,cmpxchg16b,popcnt", fearless_simd::x86::Sse4_2);
+        def_x86!(run_sse2, "fxsr,sse,sse2", fearless_simd::x86::Sse2);
         match crate::simd_level() {
-            fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_) => {
+            fearless_simd::Level::Avx512(_) => {
+                run_avx512::<BGRA, SRGB, LINEAR>(base_ptr, mw, mh, stride, addr_u, addr_v, u, v)
+            }
+            fearless_simd::Level::Avx2(_) => {
                 run_avx2::<BGRA, SRGB, LINEAR>(base_ptr, mw, mh, stride, addr_u, addr_v, u, v)
+            }
+            fearless_simd::Level::Sse4_2(_) => {
+                run_sse42::<BGRA, SRGB, LINEAR>(base_ptr, mw, mh, stride, addr_u, addr_v, u, v)
             }
             _ => run_sse2::<BGRA, SRGB, LINEAR>(base_ptr, mw, mh, stride, addr_u, addr_v, u, v),
         }
@@ -2481,6 +2479,7 @@ pub(super) unsafe fn sample_quad_rgba8_soa_dispatch<
     #[cfg(target_arch = "aarch64")]
     {
         #[target_feature(enable = "neon")]
+        #[allow(clippy::too_many_arguments)]
         unsafe fn run_neon<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
             base_ptr: *const u8,
             mw: i32,
@@ -2519,92 +2518,154 @@ pub(super) unsafe fn sample_quad_rgba8_soa_dispatch<
 // Direct #[target_feature] WaveSampleFn & SpecializedSampleFn Entrypoint Selectors
 // ============================================================================
 
+/// Select the `#[target_feature]` `extern "C"` function pointer inside `$mod_name` matching
+/// `crate::simd_level()` (`Avx512` / `Avx2` / `Sse4_2` / `Sse2` / `Neon` / fallback).
 macro_rules! wave_entry_for_level {
-    ($avx2:expr, $sse2:expr, $neon:expr, $fb:expr) => {{
+    ($mod_name:ident :: < $($arg:tt),+ >) => {{
         #[cfg(target_arch = "x86_64")]
         {
             match crate::simd_level() {
-                fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_) => $avx2,
-                _ => $sse2,
+                fearless_simd::Level::Avx512(_) => $mod_name::avx512::<$($arg),+>,
+                fearless_simd::Level::Avx2(_) => $mod_name::avx2::<$($arg),+>,
+                fearless_simd::Level::Sse4_2(_) => $mod_name::sse42::<$($arg),+>,
+                _ => $mod_name::sse2::<$($arg),+>,
             }
         }
         #[cfg(target_arch = "aarch64")]
         {
-            $neon
+            $mod_name::neon::<$($arg),+>
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            $fb
+            $mod_name::fb::<$($arg),+>
         }
     }};
 }
 
+/// Generate a submodule of direct `#[target_feature]` `unsafe extern "C"` entrypoints
+/// (`avx512`, `avx2`, `sse42`, `sse2`, `neon`, `fb`) for a portable `fearless_simd` kernel.
+macro_rules! define_extern_c_simd_entries {
+    // Const-generic entrypoints (`WaveSampleFn` or `SpecializedSampleFn`)
+    (
+        mod $mod_name:ident < $(const $c:ident : $ct:ty),+ $(,)? > (
+            $($arg:ident : $arg_ty:ty),* $(,)?
+        ) => |$simd:ident| $body:block
+    ) => {
+        mod $mod_name {
+            use super::*;
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(
+                enable = "adx,aes,avx512bitalg,avx512bw,avx512cd,avx512dq,avx512f,avx512ifma,avx512vbmi,avx512vbmi2,avx512vl,avx512vnni,avx512vpopcntdq,bmi1,bmi2,cmpxchg16b,fma,fxsr,gfni,lzcnt,movbe,pclmulqdq,popcnt,rdrand,rdseed,sha,vaes,vpclmulqdq,xsave,xsavec,xsaveopt,xsaves"
+            )]
+            pub(super) unsafe extern "C" fn avx512<$(const $c : $ct),+>($($arg : $arg_ty),*) {
+                let $simd = fearless_simd::x86::Avx512::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(
+                enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave"
+            )]
+            pub(super) unsafe extern "C" fn avx2<$(const $c : $ct),+>($($arg : $arg_ty),*) {
+                let $simd = fearless_simd::x86::Avx2::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "fxsr,sse4.2,cmpxchg16b,popcnt")]
+            pub(super) unsafe extern "C" fn sse42<$(const $c : $ct),+>($($arg : $arg_ty),*) {
+                let $simd = fearless_simd::x86::Sse4_2::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "fxsr,sse,sse2")]
+            pub(super) unsafe extern "C" fn sse2<$(const $c : $ct),+>($($arg : $arg_ty),*) {
+                let $simd = fearless_simd::x86::Sse2::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "aarch64")]
+            #[target_feature(enable = "neon")]
+            pub(super) unsafe extern "C" fn neon<$(const $c : $ct),+>($($arg : $arg_ty),*) {
+                let $simd = fearless_simd::aarch64::Neon::assume_supported();
+                $body
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            pub(super) unsafe extern "C" fn fb<$(const $c : $ct),+>($($arg : $arg_ty),*) {
+                fearless_simd::dispatch!(crate::simd_level(), $simd => $body);
+            }
+        }
+    };
+    // Format-generic entrypoints (`F: WaveTexelFormat<S>`)
+    (
+        mod $mod_name:ident < $F:ident : WaveTexelFormat > (
+            $($arg:ident : $arg_ty:ty),* $(,)?
+        ) => |$simd:ident| $body:block
+    ) => {
+        mod $mod_name {
+            use super::*;
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(
+                enable = "adx,aes,avx512bitalg,avx512bw,avx512cd,avx512dq,avx512f,avx512ifma,avx512vbmi,avx512vbmi2,avx512vl,avx512vnni,avx512vpopcntdq,bmi1,bmi2,cmpxchg16b,fma,fxsr,gfni,lzcnt,movbe,pclmulqdq,popcnt,rdrand,rdseed,sha,vaes,vpclmulqdq,xsave,xsavec,xsaveopt,xsaves"
+            )]
+            pub(super) unsafe extern "C" fn avx512<$F: WaveTexelFormat<fearless_simd::x86::Avx512>>(
+                $($arg : $arg_ty),*
+            ) {
+                let $simd = fearless_simd::x86::Avx512::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(
+                enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave"
+            )]
+            pub(super) unsafe extern "C" fn avx2<$F: WaveTexelFormat<fearless_simd::x86::Avx2>>(
+                $($arg : $arg_ty),*
+            ) {
+                let $simd = fearless_simd::x86::Avx2::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "fxsr,sse4.2,cmpxchg16b,popcnt")]
+            pub(super) unsafe extern "C" fn sse42<$F: WaveTexelFormat<fearless_simd::x86::Sse4_2>>(
+                $($arg : $arg_ty),*
+            ) {
+                let $simd = fearless_simd::x86::Sse4_2::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "fxsr,sse,sse2")]
+            pub(super) unsafe extern "C" fn sse2<$F: WaveTexelFormat<fearless_simd::x86::Sse2>>(
+                $($arg : $arg_ty),*
+            ) {
+                let $simd = fearless_simd::x86::Sse2::assume_supported();
+                $body
+            }
+            #[cfg(target_arch = "aarch64")]
+            #[target_feature(enable = "neon")]
+            pub(super) unsafe extern "C" fn neon<$F: WaveTexelFormat<fearless_simd::aarch64::Neon>>(
+                $($arg : $arg_ty),*
+            ) {
+                let $simd = fearless_simd::aarch64::Neon::assume_supported();
+                $body
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            pub(super) unsafe extern "C" fn fb<$F: WaveTexelFormat<fearless_simd::Fallback>>(
+                $($arg : $arg_ty),*
+            ) {
+                let $simd = fearless_simd::Fallback::new();
+                $body
+            }
+        }
+    };
+}
+
 // --- 1. Single-mip RGBA8/BGRA8 (UNORM & sRGB) ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn single_rgba8_avx2<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::x86::Avx2::assume_supported();
-    if SRGB {
-        sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR>(s, req);
-    } else {
-        sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR>(s, req);
-    }
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn single_rgba8_sse2<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::x86::Sse2::assume_supported();
-    if SRGB {
-        sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR>(s, req);
-    } else {
-        sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR>(s, req);
-    }
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn single_rgba8_neon<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::aarch64::Neon::assume_supported();
-    if SRGB {
-        sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR>(s, req);
-    } else {
-        sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR>(s, req);
-    }
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn single_rgba8_fb<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::Fallback::new();
-    if SRGB {
-        sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR>(s, req);
-    } else {
-        sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR>(s, req);
+define_extern_c_simd_entries! {
+    mod single_rgba8 <const BGRA: bool, const SRGB: bool, const LINEAR: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        if SRGB {
+            sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR>(s, req);
+        } else {
+            sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR>(s, req);
+        }
     }
 }
 
@@ -2614,23 +2675,15 @@ pub fn select_wave_2d_single(
     linear: bool,
     addr_mode: u8,
 ) -> WaveSampleFn {
-    macro_rules! pick {
-        ($b:expr, $s:expr, $l:expr, $a:expr) => {
-            wave_entry_for_level!(
-                single_rgba8_avx2::<$b, $s, $l, $a>,
-                single_rgba8_sse2::<$b, $s, $l, $a>,
-                single_rgba8_neon::<$b, $s, $l, $a>,
-                single_rgba8_fb::<$b, $s, $l, $a>
-            )
-        };
-    }
     macro_rules! by_addr {
-        ($b:expr, $s:expr, $l:expr) => {
+        ($b:tt, $s:tt, $l:tt) => {
             match addr_mode {
-                ADDR_REPEAT => pick!($b, $s, $l, ADDR_REPEAT),
-                ADDR_CLAMP => pick!($b, $s, $l, ADDR_CLAMP),
-                ADDR_CLAMP_BORDER => pick!($b, $s, $l, ADDR_CLAMP_BORDER),
-                _ => pick!($b, $s, $l, ADDR_GENERAL),
+                ADDR_REPEAT => wave_entry_for_level!(single_rgba8::<$b, $s, $l, ADDR_REPEAT>),
+                ADDR_CLAMP => wave_entry_for_level!(single_rgba8::<$b, $s, $l, ADDR_CLAMP>),
+                ADDR_CLAMP_BORDER => {
+                    wave_entry_for_level!(single_rgba8::<$b, $s, $l, ADDR_CLAMP_BORDER>)
+                }
+                _ => wave_entry_for_level!(single_rgba8::<$b, $s, $l, ADDR_GENERAL>),
             }
         };
     }
@@ -2647,71 +2700,15 @@ pub fn select_wave_2d_single(
 }
 
 // --- 2. Mipmapped RGBA8/BGRA8 (UNORM & sRGB) ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn mip_rgba8_avx2<
-    const BGRA: bool,
-    const SRGB: bool,
-    const MIP_LIN: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::x86::Avx2::assume_supported();
-    if SRGB {
-        sample_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN, ADDR>(s, req);
-    } else {
-        sample_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN, ADDR>(s, req);
-    }
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn mip_rgba8_sse2<
-    const BGRA: bool,
-    const SRGB: bool,
-    const MIP_LIN: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::x86::Sse2::assume_supported();
-    if SRGB {
-        sample_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN, ADDR>(s, req);
-    } else {
-        sample_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN, ADDR>(s, req);
-    }
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn mip_rgba8_neon<
-    const BGRA: bool,
-    const SRGB: bool,
-    const MIP_LIN: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::aarch64::Neon::assume_supported();
-    if SRGB {
-        sample_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN, ADDR>(s, req);
-    } else {
-        sample_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN, ADDR>(s, req);
-    }
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn mip_rgba8_fb<
-    const BGRA: bool,
-    const SRGB: bool,
-    const MIP_LIN: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::Fallback::new();
-    if SRGB {
-        sample_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN, ADDR>(s, req);
-    } else {
-        sample_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN, ADDR>(s, req);
+define_extern_c_simd_entries! {
+    mod mip_rgba8 <const BGRA: bool, const SRGB: bool, const MIP_LIN: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        if SRGB {
+            sample_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN, ADDR>(s, req);
+        } else {
+            sample_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN, ADDR>(s, req);
+        }
     }
 }
 
@@ -2721,23 +2718,15 @@ pub fn select_wave_2d_mip(
     mip_linear: bool,
     addr_mode: u8,
 ) -> WaveSampleFn {
-    macro_rules! pick {
-        ($b:expr, $s:expr, $ml:expr, $a:expr) => {
-            wave_entry_for_level!(
-                mip_rgba8_avx2::<$b, $s, $ml, $a>,
-                mip_rgba8_sse2::<$b, $s, $ml, $a>,
-                mip_rgba8_neon::<$b, $s, $ml, $a>,
-                mip_rgba8_fb::<$b, $s, $ml, $a>
-            )
-        };
-    }
     macro_rules! by_addr {
-        ($b:expr, $s:expr, $ml:expr) => {
+        ($b:tt, $s:tt, $ml:tt) => {
             match addr_mode {
-                ADDR_REPEAT => pick!($b, $s, $ml, ADDR_REPEAT),
-                ADDR_CLAMP => pick!($b, $s, $ml, ADDR_CLAMP),
-                ADDR_CLAMP_BORDER => pick!($b, $s, $ml, ADDR_CLAMP_BORDER),
-                _ => pick!($b, $s, $ml, ADDR_GENERAL),
+                ADDR_REPEAT => wave_entry_for_level!(mip_rgba8::<$b, $s, $ml, ADDR_REPEAT>),
+                ADDR_CLAMP => wave_entry_for_level!(mip_rgba8::<$b, $s, $ml, ADDR_CLAMP>),
+                ADDR_CLAMP_BORDER => {
+                    wave_entry_for_level!(mip_rgba8::<$b, $s, $ml, ADDR_CLAMP_BORDER>)
+                }
+                _ => wave_entry_for_level!(mip_rgba8::<$b, $s, $ml, ADDR_GENERAL>),
             }
         };
     }
@@ -2754,135 +2743,47 @@ pub fn select_wave_2d_mip(
 }
 
 // --- 3. Cubemap RGBA8/BGRA8 (UNORM & sRGB) ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn cube_rgba8_avx2<const BGRA: bool, const SRGB: bool, const MIP_LIN: bool>(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::x86::Avx2::assume_supported();
-    if SRGB {
-        sample_cube_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN>(s, req);
-    } else {
-        sample_cube_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN>(s, req);
-    }
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn cube_rgba8_sse2<const BGRA: bool, const SRGB: bool, const MIP_LIN: bool>(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::x86::Sse2::assume_supported();
-    if SRGB {
-        sample_cube_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN>(s, req);
-    } else {
-        sample_cube_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN>(s, req);
-    }
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn cube_rgba8_neon<const BGRA: bool, const SRGB: bool, const MIP_LIN: bool>(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::aarch64::Neon::assume_supported();
-    if SRGB {
-        sample_cube_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN>(s, req);
-    } else {
-        sample_cube_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN>(s, req);
-    }
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn cube_rgba8_fb<const BGRA: bool, const SRGB: bool, const MIP_LIN: bool>(
-    req: *mut TexWaveRequest,
-) {
-    let s = fearless_simd::Fallback::new();
-    if SRGB {
-        sample_cube_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN>(s, req);
-    } else {
-        sample_cube_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN>(s, req);
+define_extern_c_simd_entries! {
+    mod cube_rgba8 <const BGRA: bool, const SRGB: bool, const MIP_LIN: bool>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        if SRGB {
+            sample_cube_wave_impl::<_, FmtRgba8Srgb<BGRA>, MIP_LIN>(s, req);
+        } else {
+            sample_cube_wave_impl::<_, FmtRgba8Unorm<BGRA>, MIP_LIN>(s, req);
+        }
     }
 }
 
 pub fn select_wave_cube(bgra: bool, srgb: bool, mip_linear: bool) -> WaveSampleFn {
-    macro_rules! pick {
-        ($b:expr, $s:expr, $ml:expr) => {
-            wave_entry_for_level!(
-                cube_rgba8_avx2::<$b, $s, $ml>,
-                cube_rgba8_sse2::<$b, $s, $ml>,
-                cube_rgba8_neon::<$b, $s, $ml>,
-                cube_rgba8_fb::<$b, $s, $ml>
-            )
-        };
-    }
     match (bgra, srgb, mip_linear) {
-        (false, false, false) => pick!(false, false, false),
-        (false, false, true) => pick!(false, false, true),
-        (true, false, false) => pick!(true, false, false),
-        (true, false, true) => pick!(true, false, true),
-        (false, true, false) => pick!(false, true, false),
-        (false, true, true) => pick!(false, true, true),
-        (true, true, false) => pick!(true, true, false),
-        (true, true, true) => pick!(true, true, true),
+        (false, false, false) => wave_entry_for_level!(cube_rgba8::<false, false, false>),
+        (false, false, true) => wave_entry_for_level!(cube_rgba8::<false, false, true>),
+        (true, false, false) => wave_entry_for_level!(cube_rgba8::<true, false, false>),
+        (true, false, true) => wave_entry_for_level!(cube_rgba8::<true, false, true>),
+        (false, true, false) => wave_entry_for_level!(cube_rgba8::<false, true, false>),
+        (false, true, true) => wave_entry_for_level!(cube_rgba8::<false, true, true>),
+        (true, true, false) => wave_entry_for_level!(cube_rgba8::<true, true, false>),
+        (true, true, true) => wave_entry_for_level!(cube_rgba8::<true, true, true>),
     }
 }
 
 // --- 4. R8_UNORM / A8_UNORM (single-mip & mipmapped) ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn single_r8_avx2<const IS_ALPHA: bool, const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR>(
-        fearless_simd::x86::Avx2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn single_r8_sse2<const IS_ALPHA: bool, const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR>(
-        fearless_simd::x86::Sse2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn single_r8_neon<const IS_ALPHA: bool, const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR>(
-        fearless_simd::aarch64::Neon::assume_supported(),
-        req,
-    );
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn single_r8_fb<const IS_ALPHA: bool, const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR>(
-        fearless_simd::Fallback::new(),
-        req,
-    );
+define_extern_c_simd_entries! {
+    mod single_r8 <const IS_ALPHA: bool, const LINEAR: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR>(s, req);
+    }
 }
 
 pub fn select_wave_2d_single_r8(is_alpha: bool, linear: bool, addr_mode: u8) -> WaveSampleFn {
-    macro_rules! pick {
-        ($a:expr, $l:expr, $m:expr) => {
-            wave_entry_for_level!(
-                single_r8_avx2::<$a, $l, $m>,
-                single_r8_sse2::<$a, $l, $m>,
-                single_r8_neon::<$a, $l, $m>,
-                single_r8_fb::<$a, $l, $m>
-            )
-        };
-    }
     macro_rules! by_addr {
-        ($a:expr, $l:expr) => {
+        ($a:tt, $l:tt) => {
             match addr_mode {
-                ADDR_REPEAT => pick!($a, $l, ADDR_REPEAT),
-                ADDR_CLAMP => pick!($a, $l, ADDR_CLAMP),
-                _ => pick!($a, $l, ADDR_GENERAL),
+                ADDR_REPEAT => wave_entry_for_level!(single_r8::<$a, $l, ADDR_REPEAT>),
+                ADDR_CLAMP => wave_entry_for_level!(single_r8::<$a, $l, ADDR_CLAMP>),
+                _ => wave_entry_for_level!(single_r8::<$a, $l, ADDR_GENERAL>),
             }
         };
     }
@@ -2894,63 +2795,21 @@ pub fn select_wave_2d_single_r8(is_alpha: bool, linear: bool, addr_mode: u8) -> 
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn mip_r8_avx2<const IS_ALPHA: bool, const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, MIP_LIN, ADDR>(
-        fearless_simd::x86::Avx2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn mip_r8_sse2<const IS_ALPHA: bool, const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, MIP_LIN, ADDR>(
-        fearless_simd::x86::Sse2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn mip_r8_neon<const IS_ALPHA: bool, const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, MIP_LIN, ADDR>(
-        fearless_simd::aarch64::Neon::assume_supported(),
-        req,
-    );
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn mip_r8_fb<const IS_ALPHA: bool, const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, MIP_LIN, ADDR>(
-        fearless_simd::Fallback::new(),
-        req,
-    );
+define_extern_c_simd_entries! {
+    mod mip_r8 <const IS_ALPHA: bool, const MIP_LIN: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, MIP_LIN, ADDR>(s, req);
+    }
 }
 
 pub fn select_wave_2d_mip_r8(is_alpha: bool, mip_linear: bool, addr_mode: u8) -> WaveSampleFn {
-    macro_rules! pick {
-        ($a:expr, $ml:expr, $m:expr) => {
-            wave_entry_for_level!(
-                mip_r8_avx2::<$a, $ml, $m>,
-                mip_r8_sse2::<$a, $ml, $m>,
-                mip_r8_neon::<$a, $ml, $m>,
-                mip_r8_fb::<$a, $ml, $m>
-            )
-        };
-    }
     macro_rules! by_addr {
-        ($a:expr, $ml:expr) => {
+        ($a:tt, $ml:tt) => {
             match addr_mode {
-                ADDR_REPEAT => pick!($a, $ml, ADDR_REPEAT),
-                ADDR_CLAMP => pick!($a, $ml, ADDR_CLAMP),
-                _ => pick!($a, $ml, ADDR_GENERAL),
+                ADDR_REPEAT => wave_entry_for_level!(mip_r8::<$a, $ml, ADDR_REPEAT>),
+                ADDR_CLAMP => wave_entry_for_level!(mip_r8::<$a, $ml, ADDR_CLAMP>),
+                _ => wave_entry_for_level!(mip_r8::<$a, $ml, ADDR_GENERAL>),
             }
         };
     }
@@ -2963,254 +2822,84 @@ pub fn select_wave_2d_mip_r8(is_alpha: bool, mip_linear: bool, addr_mode: u8) ->
 }
 
 // --- 5. A2B10G10R10_UNORM (single-mip & mipmapped) ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn single_a2b10_avx2<const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtA2B10G10R10Unorm, LINEAR, ADDR>(
-        fearless_simd::x86::Avx2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn single_a2b10_sse2<const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtA2B10G10R10Unorm, LINEAR, ADDR>(
-        fearless_simd::x86::Sse2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn single_a2b10_neon<const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtA2B10G10R10Unorm, LINEAR, ADDR>(
-        fearless_simd::aarch64::Neon::assume_supported(),
-        req,
-    );
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn single_a2b10_fb<const LINEAR: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_single_mip_wave_impl::<_, FmtA2B10G10R10Unorm, LINEAR, ADDR>(
-        fearless_simd::Fallback::new(),
-        req,
-    );
+define_extern_c_simd_entries! {
+    mod single_a2b10 <const LINEAR: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_single_mip_wave_impl::<_, FmtA2B10G10R10Unorm, LINEAR, ADDR>(s, req);
+    }
 }
 
 pub fn select_wave_2d_single_a2b10g10r10(linear: bool, addr_mode: u8) -> WaveSampleFn {
-    macro_rules! pick {
-        ($l:expr, $m:expr) => {
-            wave_entry_for_level!(
-                single_a2b10_avx2::<$l, $m>,
-                single_a2b10_sse2::<$l, $m>,
-                single_a2b10_neon::<$l, $m>,
-                single_a2b10_fb::<$l, $m>
-            )
-        };
-    }
     match (linear, addr_mode) {
-        (false, ADDR_REPEAT) => pick!(false, ADDR_REPEAT),
-        (false, ADDR_CLAMP) => pick!(false, ADDR_CLAMP),
-        (false, _) => pick!(false, ADDR_GENERAL),
-        (true, ADDR_REPEAT) => pick!(true, ADDR_REPEAT),
-        (true, ADDR_CLAMP) => pick!(true, ADDR_CLAMP),
-        (true, _) => pick!(true, ADDR_GENERAL),
+        (false, ADDR_REPEAT) => wave_entry_for_level!(single_a2b10::<false, ADDR_REPEAT>),
+        (false, ADDR_CLAMP) => wave_entry_for_level!(single_a2b10::<false, ADDR_CLAMP>),
+        (false, _) => wave_entry_for_level!(single_a2b10::<false, ADDR_GENERAL>),
+        (true, ADDR_REPEAT) => wave_entry_for_level!(single_a2b10::<true, ADDR_REPEAT>),
+        (true, ADDR_CLAMP) => wave_entry_for_level!(single_a2b10::<true, ADDR_CLAMP>),
+        (true, _) => wave_entry_for_level!(single_a2b10::<true, ADDR_GENERAL>),
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn mip_a2b10_avx2<const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtA2B10G10R10Unorm, MIP_LIN, ADDR>(
-        fearless_simd::x86::Avx2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn mip_a2b10_sse2<const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtA2B10G10R10Unorm, MIP_LIN, ADDR>(
-        fearless_simd::x86::Sse2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn mip_a2b10_neon<const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtA2B10G10R10Unorm, MIP_LIN, ADDR>(
-        fearless_simd::aarch64::Neon::assume_supported(),
-        req,
-    );
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn mip_a2b10_fb<const MIP_LIN: bool, const ADDR: u8>(
-    req: *mut TexWaveRequest,
-) {
-    sample_mip_wave_impl::<_, FmtA2B10G10R10Unorm, MIP_LIN, ADDR>(
-        fearless_simd::Fallback::new(),
-        req,
-    );
+define_extern_c_simd_entries! {
+    mod mip_a2b10 <const MIP_LIN: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_mip_wave_impl::<_, FmtA2B10G10R10Unorm, MIP_LIN, ADDR>(s, req);
+    }
 }
 
 pub fn select_wave_2d_mip_a2b10g10r10(mip_linear: bool, addr_mode: u8) -> WaveSampleFn {
-    macro_rules! pick {
-        ($ml:expr, $m:expr) => {
-            wave_entry_for_level!(
-                mip_a2b10_avx2::<$ml, $m>,
-                mip_a2b10_sse2::<$ml, $m>,
-                mip_a2b10_neon::<$ml, $m>,
-                mip_a2b10_fb::<$ml, $m>
-            )
-        };
-    }
     match (mip_linear, addr_mode) {
-        (false, ADDR_REPEAT) => pick!(false, ADDR_REPEAT),
-        (false, ADDR_CLAMP) => pick!(false, ADDR_CLAMP),
-        (false, _) => pick!(false, ADDR_GENERAL),
-        (true, ADDR_REPEAT) => pick!(true, ADDR_REPEAT),
-        (true, ADDR_CLAMP) => pick!(true, ADDR_CLAMP),
-        (true, _) => pick!(true, ADDR_GENERAL),
+        (false, ADDR_REPEAT) => wave_entry_for_level!(mip_a2b10::<false, ADDR_REPEAT>),
+        (false, ADDR_CLAMP) => wave_entry_for_level!(mip_a2b10::<false, ADDR_CLAMP>),
+        (false, _) => wave_entry_for_level!(mip_a2b10::<false, ADDR_GENERAL>),
+        (true, ADDR_REPEAT) => wave_entry_for_level!(mip_a2b10::<true, ADDR_REPEAT>),
+        (true, ADDR_CLAMP) => wave_entry_for_level!(mip_a2b10::<true, ADDR_CLAMP>),
+        (true, _) => wave_entry_for_level!(mip_a2b10::<true, ADDR_GENERAL>),
     }
 }
 
 // --- 6. Generic 2D Formats (R8G8, R5G6B5, B10G11R11, R32/RG32/RGBA32F, R16/RG16/RGBA16F) ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn generic_fmt_avx2<F: WaveTexelFormat<fearless_simd::x86::Avx2>>(
-    req: *mut TexWaveRequest,
-) {
-    sample_generic_fmt_wave_impl::<fearless_simd::x86::Avx2, F>(
-        fearless_simd::x86::Avx2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn generic_fmt_sse2<F: WaveTexelFormat<fearless_simd::x86::Sse2>>(
-    req: *mut TexWaveRequest,
-) {
-    sample_generic_fmt_wave_impl::<fearless_simd::x86::Sse2, F>(
-        fearless_simd::x86::Sse2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn generic_fmt_neon<F: WaveTexelFormat<fearless_simd::aarch64::Neon>>(
-    req: *mut TexWaveRequest,
-) {
-    sample_generic_fmt_wave_impl::<fearless_simd::aarch64::Neon, F>(
-        fearless_simd::aarch64::Neon::assume_supported(),
-        req,
-    );
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn generic_fmt_fb<F: WaveTexelFormat<fearless_simd::Fallback>>(
-    req: *mut TexWaveRequest,
-) {
-    sample_generic_fmt_wave_impl::<fearless_simd::Fallback, F>(
-        fearless_simd::Fallback::new(),
-        req,
-    );
+define_extern_c_simd_entries! {
+    mod generic_fmt <F: WaveTexelFormat>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_generic_fmt_wave_impl::<_, F>(s, req);
+    }
 }
 
 pub fn select_wave_2d_generic_fmt(fmt: u32, is_stencil: bool) -> Option<WaveSampleFn> {
-    macro_rules! pick {
-        ($fmt_ty:ty) => {
-            Some(wave_entry_for_level!(
-                generic_fmt_avx2::<$fmt_ty>,
-                generic_fmt_sse2::<$fmt_ty>,
-                generic_fmt_neon::<$fmt_ty>,
-                generic_fmt_fb::<$fmt_ty>
-            ))
-        };
-    }
     match fmt {
-        VK_FORMAT_R8G8_UNORM => pick!(FmtR8G8Unorm),
-        VK_FORMAT_R5G6B5_UNORM_PACK16 => pick!(FmtR5G6B5Unorm),
-        VK_FORMAT_B10G11R11_UFLOAT_PACK32 => pick!(FmtB10G11R11Ufloat),
-        VK_FORMAT_R32_SFLOAT => pick!(FmtR32Sfloat),
-        VK_FORMAT_D32_SFLOAT if !is_stencil => pick!(FmtR32Sfloat),
-        VK_FORMAT_R32G32_SFLOAT => pick!(FmtR32G32Sfloat),
-        VK_FORMAT_R32G32B32A32_SFLOAT => pick!(FmtR32G32B32A32Sfloat),
-        VK_FORMAT_R16_SFLOAT => pick!(FmtR16Sfloat),
-        VK_FORMAT_R16G16_SFLOAT => pick!(FmtR16G16Sfloat),
-        VK_FORMAT_R16G16B16A16_SFLOAT => pick!(FmtR16G16B16A16Sfloat),
+        VK_FORMAT_R8G8_UNORM => Some(wave_entry_for_level!(generic_fmt::<FmtR8G8Unorm>)),
+        VK_FORMAT_R5G6B5_UNORM_PACK16 => Some(wave_entry_for_level!(generic_fmt::<FmtR5G6B5Unorm>)),
+        VK_FORMAT_B10G11R11_UFLOAT_PACK32 => {
+            Some(wave_entry_for_level!(generic_fmt::<FmtB10G11R11Ufloat>))
+        }
+        VK_FORMAT_R32_SFLOAT => Some(wave_entry_for_level!(generic_fmt::<FmtR32Sfloat>)),
+        VK_FORMAT_D32_SFLOAT if !is_stencil => {
+            Some(wave_entry_for_level!(generic_fmt::<FmtR32Sfloat>))
+        }
+        VK_FORMAT_R32G32_SFLOAT => Some(wave_entry_for_level!(generic_fmt::<FmtR32G32Sfloat>)),
+        VK_FORMAT_R32G32B32A32_SFLOAT => {
+            Some(wave_entry_for_level!(generic_fmt::<FmtR32G32B32A32Sfloat>))
+        }
+        VK_FORMAT_R16_SFLOAT => Some(wave_entry_for_level!(generic_fmt::<FmtR16Sfloat>)),
+        VK_FORMAT_R16G16_SFLOAT => Some(wave_entry_for_level!(generic_fmt::<FmtR16G16Sfloat>)),
+        VK_FORMAT_R16G16B16A16_SFLOAT => {
+            Some(wave_entry_for_level!(generic_fmt::<FmtR16G16B16A16Sfloat>))
+        }
         _ => None,
     }
 }
 
 // --- 7. 64 KiB Tile-Cached RO RGBA8/BGRA8 ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn cached_rgba8_avx2<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    sample_wave_cached_rgba8_impl::<fearless_simd::x86::Avx2, BGRA, SRGB, LINEAR, ADDR>(
-        fearless_simd::x86::Avx2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn cached_rgba8_sse2<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    sample_wave_cached_rgba8_impl::<fearless_simd::x86::Sse2, BGRA, SRGB, LINEAR, ADDR>(
-        fearless_simd::x86::Sse2::assume_supported(),
-        req,
-    );
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn cached_rgba8_neon<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    sample_wave_cached_rgba8_impl::<fearless_simd::aarch64::Neon, BGRA, SRGB, LINEAR, ADDR>(
-        fearless_simd::aarch64::Neon::assume_supported(),
-        req,
-    );
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn cached_rgba8_fb<
-    const BGRA: bool,
-    const SRGB: bool,
-    const LINEAR: bool,
-    const ADDR: u8,
->(
-    req: *mut TexWaveRequest,
-) {
-    sample_wave_cached_rgba8_impl::<fearless_simd::Fallback, BGRA, SRGB, LINEAR, ADDR>(
-        fearless_simd::Fallback::new(),
-        req,
-    );
+define_extern_c_simd_entries! {
+    mod cached_rgba8 <const BGRA: bool, const SRGB: bool, const LINEAR: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_wave_cached_rgba8_impl::<_, BGRA, SRGB, LINEAR, ADDR>(s, req);
+    }
 }
 
 pub fn select_wave_cached_rgba8(
@@ -3219,22 +2908,12 @@ pub fn select_wave_cached_rgba8(
     linear: bool,
     addr_mode: u8,
 ) -> WaveSampleFn {
-    macro_rules! pick {
-        ($b:expr, $s:expr, $l:expr, $a:expr) => {
-            wave_entry_for_level!(
-                cached_rgba8_avx2::<$b, $s, $l, $a>,
-                cached_rgba8_sse2::<$b, $s, $l, $a>,
-                cached_rgba8_neon::<$b, $s, $l, $a>,
-                cached_rgba8_fb::<$b, $s, $l, $a>
-            )
-        };
-    }
     macro_rules! by_addr {
-        ($b:expr, $s:expr, $l:expr) => {
+        ($b:tt, $s:tt, $l:tt) => {
             match addr_mode {
-                ADDR_REPEAT => pick!($b, $s, $l, ADDR_REPEAT),
-                ADDR_CLAMP => pick!($b, $s, $l, ADDR_CLAMP),
-                _ => pick!($b, $s, $l, ADDR_GENERAL),
+                ADDR_REPEAT => wave_entry_for_level!(cached_rgba8::<$b, $s, $l, ADDR_REPEAT>),
+                ADDR_CLAMP => wave_entry_for_level!(cached_rgba8::<$b, $s, $l, ADDR_CLAMP>),
+                _ => wave_entry_for_level!(cached_rgba8::<$b, $s, $l, ADDR_GENERAL>),
             }
         };
     }
@@ -3251,100 +2930,21 @@ pub fn select_wave_cached_rgba8(
 }
 
 // --- 8. Single-mip 4-lane Quad Entrypoint (`SpecializedSampleFn`) ---
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-unsafe extern "C" fn quad_single_avx2<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
-    desc: *const DescriptorTable,
-    img_sb: u32,
-    samp_sb: u32,
-    u4: *const f32,
-    v4: *const f32,
-    extra4: *const f32,
-    flags: u32,
-    out_rgba4: *mut f32,
-) {
-    sample_2d_single_mip_fast_quad_impl::<fearless_simd::x86::Avx2, BGRA, SRGB, LINEAR>(
-        fearless_simd::x86::Avx2::assume_supported(),
-        desc,
-        img_sb,
-        samp_sb,
-        u4,
-        v4,
-        extra4,
-        flags,
-        out_rgba4,
-    );
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "fxsr,sse,sse2")]
-unsafe extern "C" fn quad_single_sse2<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
-    desc: *const DescriptorTable,
-    img_sb: u32,
-    samp_sb: u32,
-    u4: *const f32,
-    v4: *const f32,
-    extra4: *const f32,
-    flags: u32,
-    out_rgba4: *mut f32,
-) {
-    sample_2d_single_mip_fast_quad_impl::<fearless_simd::x86::Sse2, BGRA, SRGB, LINEAR>(
-        fearless_simd::x86::Sse2::assume_supported(),
-        desc,
-        img_sb,
-        samp_sb,
-        u4,
-        v4,
-        extra4,
-        flags,
-        out_rgba4,
-    );
-}
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe extern "C" fn quad_single_neon<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
-    desc: *const DescriptorTable,
-    img_sb: u32,
-    samp_sb: u32,
-    u4: *const f32,
-    v4: *const f32,
-    extra4: *const f32,
-    flags: u32,
-    out_rgba4: *mut f32,
-) {
-    sample_2d_single_mip_fast_quad_impl::<fearless_simd::aarch64::Neon, BGRA, SRGB, LINEAR>(
-        fearless_simd::aarch64::Neon::assume_supported(),
-        desc,
-        img_sb,
-        samp_sb,
-        u4,
-        v4,
-        extra4,
-        flags,
-        out_rgba4,
-    );
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn quad_single_fb<const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
-    desc: *const DescriptorTable,
-    img_sb: u32,
-    samp_sb: u32,
-    u4: *const f32,
-    v4: *const f32,
-    extra4: *const f32,
-    flags: u32,
-    out_rgba4: *mut f32,
-) {
-    sample_2d_single_mip_fast_quad_impl::<fearless_simd::Fallback, BGRA, SRGB, LINEAR>(
-        fearless_simd::Fallback::new(),
-        desc,
-        img_sb,
-        samp_sb,
-        u4,
-        v4,
-        extra4,
-        flags,
-        out_rgba4,
-    );
+define_extern_c_simd_entries! {
+    mod quad_single <const BGRA: bool, const SRGB: bool, const LINEAR: bool>(
+        desc: *const DescriptorTable,
+        img_sb: u32,
+        samp_sb: u32,
+        u4: *const f32,
+        v4: *const f32,
+        extra4: *const f32,
+        flags: u32,
+        out_rgba4: *mut f32,
+    ) => |s| {
+        sample_2d_single_mip_fast_quad_impl::<_, BGRA, SRGB, LINEAR>(
+            s, desc, img_sb, samp_sb, u4, v4, extra4, flags, out_rgba4,
+        );
+    }
 }
 
 pub fn select_sample_2d_single_mip_fast(
@@ -3352,25 +2952,15 @@ pub fn select_sample_2d_single_mip_fast(
     srgb: bool,
     linear: bool,
 ) -> SpecializedSampleFn {
-    macro_rules! pick {
-        ($b:expr, $s:expr, $l:expr) => {
-            wave_entry_for_level!(
-                quad_single_avx2::<$b, $s, $l>,
-                quad_single_sse2::<$b, $s, $l>,
-                quad_single_neon::<$b, $s, $l>,
-                quad_single_fb::<$b, $s, $l>
-            )
-        };
-    }
     match (bgra, srgb, linear) {
-        (false, false, false) => pick!(false, false, false),
-        (false, false, true) => pick!(false, false, true),
-        (true, false, false) => pick!(true, false, false),
-        (true, false, true) => pick!(true, false, true),
-        (false, true, false) => pick!(false, true, false),
-        (false, true, true) => pick!(false, true, true),
-        (true, true, false) => pick!(true, true, false),
-        (true, true, true) => pick!(true, true, true),
+        (false, false, false) => wave_entry_for_level!(quad_single::<false, false, false>),
+        (false, false, true) => wave_entry_for_level!(quad_single::<false, false, true>),
+        (true, false, false) => wave_entry_for_level!(quad_single::<true, false, false>),
+        (true, false, true) => wave_entry_for_level!(quad_single::<true, false, true>),
+        (false, true, false) => wave_entry_for_level!(quad_single::<false, true, false>),
+        (false, true, true) => wave_entry_for_level!(quad_single::<false, true, true>),
+        (true, true, false) => wave_entry_for_level!(quad_single::<true, true, false>),
+        (true, true, true) => wave_entry_for_level!(quad_single::<true, true, true>),
     }
 }
 
