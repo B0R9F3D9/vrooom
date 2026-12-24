@@ -55,7 +55,7 @@ use vrooom_rast::{
 use vrooom_spirv::{
     BlockTerminator, BuiltIn, ExecutionModel, GeomInputTopology, GeomOutputTopology, GlslStd450Op,
     MergeInfo, Op, SpirvBlock, SpirvConst, SpirvDecodeError, SpirvFunction, SpirvInst, SpirvModule,
-    SpirvType, StorageClass,
+    SpirvType, SpirvValidationError, StorageClass,
 };
 
 use crate::runtime::{
@@ -81,6 +81,7 @@ use crate::texture::{
 #[derive(Debug)]
 pub enum CompileError {
     Decode(SpirvDecodeError),
+    Validation(SpirvValidationError),
     MissingEntryPoint(String),
     Unsupported(String),
     Cranelift(String),
@@ -90,6 +91,12 @@ pub enum CompileError {
 impl From<SpirvDecodeError> for CompileError {
     fn from(e: SpirvDecodeError) -> Self {
         Self::Decode(e)
+    }
+}
+
+impl From<SpirvValidationError> for CompileError {
+    fn from(e: SpirvValidationError) -> Self {
+        Self::Validation(e)
     }
 }
 
@@ -1452,13 +1459,13 @@ fn compute_next_spirv_id(spv: &SpirvModule) -> u32 {
             next_id = next_id.max(pid + 1);
         }
         for v in &f.local_vars {
-            next_id = next_id.max(v.id + 1);
+            next_id = next_id.max(v.id.saturating_add(1));
         }
         for blk in &f.blocks {
-            next_id = next_id.max(blk.label_id + 1);
+            next_id = next_id.max(blk.label_id.saturating_add(1));
             for inst in &blk.instructions {
                 if let Some(rid) = inst.result_id {
-                    next_id = next_id.max(rid + 1);
+                    next_id = next_id.max(rid.saturating_add(1));
                 }
             }
         }
@@ -4765,6 +4772,7 @@ fn compile_stage_internal(
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<StageCompileOut, CompileError> {
     let mut spv = SpirvModule::from_words_with_spec(spirv_words, spec_overrides)?;
+    spv.validate_for_jit()?;
     if !binding_remap.is_empty() {
         let mut rewritten: Vec<(u32, u32)> = Vec::new();
         for gv in spv.global_vars.values_mut() {
@@ -5531,6 +5539,10 @@ struct MathHelperIds {
     hist_inline_sample: FuncId,
     #[cfg(feature = "workload-hist")]
     hist_inline_img_op: FuncId,
+    #[cfg(feature = "hardened")]
+    hardened_check_bda: FuncId,
+    #[cfg(feature = "hardened")]
+    hardened_check_as: FuncId,
     sample_2d_sig: Signature,
     sample_wave_sig: Signature,
 }
@@ -5571,6 +5583,10 @@ struct MathHelperRefs {
     hist_inline_sample: FuncRef,
     #[cfg(feature = "workload-hist")]
     hist_inline_img_op: FuncRef,
+    #[cfg(feature = "hardened")]
+    hardened_check_bda: FuncRef,
+    #[cfg(feature = "hardened")]
+    hardened_check_as: FuncRef,
     sample_2d_sig: SigRef,
     sample_wave_sig: SigRef,
 }
@@ -5847,6 +5863,26 @@ fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperIds, Compile
         .declare_function("vrooom_idot_accsat_64", Linkage::Import, &idot_accsat_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
+    #[cfg(feature = "hardened")]
+    let hardened_check_bda = {
+        let mut sig = Signature::new(cc);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        module
+            .declare_function("vrooom_hardened_check_bda", Linkage::Import, &sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?
+    };
+    #[cfg(feature = "hardened")]
+    let hardened_check_as = {
+        let mut sig = Signature::new(cc);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        module
+            .declare_function("vrooom_hardened_check_as", Linkage::Import, &sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?
+    };
+
     // VK_KHR_ray_query 4-lane quad FFI helpers
     let mut rq_init_sig = Signature::new(cc);
     rq_init_sig.params.push(AbiParam::new(ptr_ty));
@@ -5961,6 +5997,10 @@ fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperIds, Compile
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]
         hist_inline_img_op,
+        #[cfg(feature = "hardened")]
+        hardened_check_bda,
+        #[cfg(feature = "hardened")]
+        hardened_check_as,
         sample_2d_sig,
         sample_wave_sig,
     })
@@ -6014,6 +6054,10 @@ fn import_math_helpers(
     let hist_inline_sample = module.declare_func_in_func(ids.hist_inline_sample, func);
     #[cfg(feature = "workload-hist")]
     let hist_inline_img_op = module.declare_func_in_func(ids.hist_inline_img_op, func);
+    #[cfg(feature = "hardened")]
+    let hardened_check_bda = module.declare_func_in_func(ids.hardened_check_bda, func);
+    #[cfg(feature = "hardened")]
+    let hardened_check_as = module.declare_func_in_func(ids.hardened_check_as, func);
     let sample_2d_sig = func.import_signature(ids.sample_2d_sig.clone());
     let sample_wave_sig = func.import_signature(ids.sample_wave_sig.clone());
     MathHelperRefs {
@@ -6052,6 +6096,10 @@ fn import_math_helpers(
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]
         hist_inline_img_op,
+        #[cfg(feature = "hardened")]
+        hardened_check_bda,
+        #[cfg(feature = "hardened")]
+        hardened_check_as,
         sample_2d_sig,
         sample_wave_sig,
     }
@@ -6532,6 +6580,8 @@ struct WaveLowerer<'a> {
     // Per-strip execution masks & control-flow nesting state
     exec_mask_var: Variable,
     alive_mask_var: Variable,
+    #[cfg(feature = "hardened")]
+    loop_fuel_var: Variable,
     cf_depth: u32,
     any_lane_killed_or_returned: bool,
     callee_early_returned: bool,
@@ -6643,6 +6693,8 @@ impl<'a> WaveLowerer<'a> {
         let has_barrier_coroutine = total_barriers_in_func > 0;
         let exec_mask_var = fb.declare_var(types::I32X4);
         let alive_mask_var = fb.declare_var(types::I32X4);
+        #[cfg(feature = "hardened")]
+        let loop_fuel_var = fb.declare_var(types::I32);
         let fs_live_mask_var = fb.declare_var(types::I32X4);
         let fs_killed_mask_var = fb.declare_var(types::I32X4);
         let yield_phase_var = fb.declare_var(types::I32);
@@ -6676,17 +6728,17 @@ impl<'a> WaveLowerer<'a> {
                 block_max = block_max.max(sz);
             }
         }
-        let mut lds_cur = (block_max + 15) & !15;
+        let mut lds_cur = block_max.saturating_add(15) & !15;
         for (gv_id, pointee_ty) in wg_globals {
             if lds_var_offsets.contains_key(&gv_id) {
                 continue;
             }
-            lds_cur = (lds_cur + 15) & !15;
+            lds_cur = lds_cur.saturating_add(15) & !15;
             lds_var_offsets.insert(gv_id, lds_cur);
             let sz = spv.type_byte_size(pointee_ty).max(4);
             lds_cur = lds_cur.saturating_add(sz);
         }
-        let workgroup_mem_bytes = (lds_cur + 15) & !15;
+        let workgroup_mem_bytes = lds_cur.saturating_add(15) & !15;
 
         // 320-byte, 16-byte aligned scratch slot for 4-lane texture/image/grad/gather + non-uniform ABI.
         let tex_scratch_slot =
@@ -6799,6 +6851,8 @@ impl<'a> WaveLowerer<'a> {
             fs_killed_mask_var,
             exec_mask_var,
             alive_mask_var,
+            #[cfg(feature = "hardened")]
+            loop_fuel_var,
             cf_depth: 0,
             any_lane_killed_or_returned: false,
             callee_early_returned: false,
@@ -8760,6 +8814,11 @@ impl<'a> WaveLowerer<'a> {
         }
 
         // Bottom-tested do-while strip loop: `strip = 0 .. (wave_width >> 2)` (1 for W=4, 4 for W=16, 16 for W=64).
+        #[cfg(feature = "hardened")]
+        {
+            let init_fuel = self.fb.ins().iconst(types::I32, 1_000_000);
+            self.fb.def_var(self.loop_fuel_var, init_fuel);
+        }
         // Using a pre-header guard + bottom-tested back-edge keeps `exit_blk` out of `loop_hdr`'s domtree
         // children, which both saves 1 branch/iter AND preserves Cranelift's egraph LICM `loop_stack`!
         let is_fast_fs =
@@ -10253,9 +10312,15 @@ impl<'a> WaveLowerer<'a> {
         switch_ctx: Option<&SwitchCtx>,
     ) -> Result<(), CompileError> {
         let mut cur_label = start_label;
+        let mut visited: HashSet<u32> = HashSet::new();
         loop {
             if Some(cur_label) == stop_label {
                 return Ok(());
+            }
+            if !visited.insert(cur_label) {
+                return Err(CompileError::Unsupported(format!(
+                    "unstructured CFG cycle at block %{cur_label}"
+                )));
             }
             let &blk = self
                 .blocks_by_label
@@ -10712,6 +10777,14 @@ impl<'a> WaveLowerer<'a> {
                     let alive2 = self.fb.use_var(self.alive_mask_var);
                     let cont_alive = self.fb.ins().band(cont_m, alive2);
                     let any_cont = self.fb.ins().vany_true(cont_alive);
+                    #[cfg(feature = "hardened")]
+                    let any_cont = {
+                        let f_cur = self.fb.use_var(self.loop_fuel_var);
+                        let f_next = self.fb.ins().iadd_imm_s(f_cur, -1);
+                        self.fb.def_var(self.loop_fuel_var, f_next);
+                        let has_fuel = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, f_next, 0);
+                        self.fb.ins().band(any_cont, has_fuel)
+                    };
                     self.fb
                         .ins()
                         .brif(any_cont, clif_cont_exec, &[], clif_merge, &[]);
@@ -12132,8 +12205,25 @@ impl<'a> WaveLowerer<'a> {
 
         match &mut ptr {
             PtrVal::RawAddr {
-                addrs, pointee_ty, ..
+                addrs,
+                bounds,
+                pointee_ty,
+                ..
             } => {
+                // Vulkan §16.1 forbids OpPtrAccessChain on Image texel pointers (which carry
+                // single-texel bounds). Rejecting here closes arbitrary host R/W without BDA.
+                if matches!(
+                    self.spv.types.get(&base_ptr_ty),
+                    Some(SpirvType::Pointer {
+                        storage_class: StorageClass::Image,
+                        ..
+                    })
+                ) {
+                    return Err(CompileError::Unsupported(
+                        "OpPtrAccessChain is not allowed on StorageClass::Image pointers".into(),
+                    ));
+                }
+                let _ = bounds;
                 let stride = if dec_stride != 0 {
                     dec_stride
                 } else {
@@ -13583,6 +13673,14 @@ impl<'a> WaveLowerer<'a> {
                 let b1 = self.fb.ins().band(b0, fits);
                 ok = self.fb.ins().band(ok, b1);
             }
+            #[cfg(feature = "hardened")]
+            if bounds.is_none() {
+                let sz_v = self.fb.ins().iconst(types::I64, elem_bytes);
+                let call = self.fb.ins().call(self.math.hardened_check_bda, &[addr, sz_v]);
+                let checked = self.fb.inst_results(call)[0];
+                let valid = self.fb.ins().icmp_imm_u(IntCC::NotEqual, checked, 0);
+                ok = self.fb.ins().band(ok, valid);
+            }
 
             let load_blk = self.fb.create_block();
             let skip_blk = self.fb.create_block();
@@ -13656,6 +13754,14 @@ impl<'a> WaveLowerer<'a> {
                 let b0 = self.fb.ins().band(ge_lo, le_hi);
                 let b1 = self.fb.ins().band(b0, fits);
                 ok = self.fb.ins().band(ok, b1);
+            }
+            #[cfg(feature = "hardened")]
+            if bounds.is_none() {
+                let sz_v = self.fb.ins().iconst(types::I64, elem_bytes);
+                let call = self.fb.ins().call(self.math.hardened_check_bda, &[addr, sz_v]);
+                let checked = self.fb.inst_results(call)[0];
+                let valid = self.fb.ins().icmp_imm_u(IntCC::NotEqual, checked, 0);
+                ok = self.fb.ins().band(ok, valid);
             }
 
             let store_blk = self.fb.create_block();
@@ -14947,7 +15053,11 @@ impl<'a> WaveLowerer<'a> {
                 if let Some(dv) = dyn_binding {
                     let access_bytes = self
                         .typed_mem_byte_extent(res_ty, matrix_stride, row_major)
-                        .unwrap_or_else(|| self.spv.type_byte_size(res_ty))
+                        .ok_or_else(|| {
+                            CompileError::Unsupported(
+                                "unbounded or overflowing dynamic descriptor load extent".into(),
+                            )
+                        })?
                         .max(1) as u64;
                     let raw_vals =
                         self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
@@ -16935,7 +17045,11 @@ impl<'a> WaveLowerer<'a> {
                 if let Some(dv) = dyn_binding {
                     let access_bytes = self
                         .typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)
-                        .unwrap_or_else(|| self.spv.type_byte_size(pointee_ty))
+                        .ok_or_else(|| {
+                            CompileError::Unsupported(
+                                "unbounded or overflowing dynamic descriptor store extent".into(),
+                            )
+                        })?
                         .max(1) as u64;
                     let raw_vals =
                         self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
@@ -19276,6 +19390,23 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::ConvertPtrToU => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                #[cfg(feature = "hardened")]
+                {
+                    let ptr_ty = self.ssa_types.get(&ops[2]).copied().unwrap_or(0);
+                    let is_bda = matches!(
+                        self.spv.types.get(&ptr_ty),
+                        Some(SpirvType::Pointer {
+                            storage_class: StorageClass::PhysicalStorageBuffer,
+                            ..
+                        })
+                    );
+                    if !is_bda {
+                        return Err(CompileError::Unsupported(
+                            "hardened: OpConvertPtrToU only permitted on PhysicalStorageBuffer"
+                                .into(),
+                        ));
+                    }
+                }
                 let addrs = if let Ok(PtrVal::RawAddr { addrs, .. }) = self.resolve_ptr(ops[2]) {
                     addrs.iter().map(|&v| self.fb.use_var(v)).collect()
                 } else {
@@ -19320,6 +19451,14 @@ impl<'a> WaveLowerer<'a> {
                         }
                         out
                     };
+                #[cfg(feature = "hardened")]
+                let ptrs: Vec<Value> = ptrs
+                    .into_iter()
+                    .map(|p| {
+                        let call = self.fb.ins().call(self.math.hardened_check_as, &[p]);
+                        self.fb.inst_results(call)[0]
+                    })
+                    .collect();
                 self.define_ssa(rid, rt, SimdVal::Vector(ptrs));
                 Ok(())
             }
@@ -24508,12 +24647,22 @@ impl<'a> WaveLowerer<'a> {
             Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
             _ => 0,
         };
+        let elem_bytes = self.spv.type_byte_size(elem_ty).max(1) as i64;
+        let bound_lo: [Variable; 4] = std::array::from_fn(|lane| {
+            let v = self.fb.use_var(addrs[lane]);
+            self.new_opt_tracked_var(types::I64, v)
+        });
+        let bound_hi: [Variable; 4] = std::array::from_fn(|lane| {
+            let v = self.fb.use_var(addrs[lane]);
+            let hi = self.fb.ins().iadd_imm_u(v, elem_bytes);
+            self.new_opt_tracked_var(types::I64, hi)
+        });
         self.ssa_types.insert(rid, rt);
         self.ptrs.insert(
             rid,
             PtrVal::RawAddr {
                 addrs,
-                bounds: None,
+                bounds: Some((bound_lo, bound_hi)),
                 pointee_ty: elem_ty,
                 matrix_stride: 0,
                 row_major: false,
@@ -24687,7 +24836,17 @@ impl<'a> WaveLowerer<'a> {
                             let ok = self.fb.ins().band(ok0, fits);
                             self.fb.ins().select(ok, a, zero_i64)
                         } else {
-                            a
+                            #[cfg(feature = "hardened")]
+                            {
+                                let sz_v = self.fb.ins().iconst(types::I64, 8);
+                                let call =
+                                    self.fb.ins().call(self.math.hardened_check_bda, &[a, sz_v]);
+                                self.fb.inst_results(call)[0]
+                            }
+                            #[cfg(not(feature = "hardened"))]
+                            {
+                                a
+                            }
                         };
                         (safe_a, eight_u64, zero_i32)
                     }
@@ -27330,6 +27489,8 @@ mod tests {
             build_tlas(tlas_ptr, tlas_sz, 0, &tlas_in);
             finalize_as_aabb_flag(tlas_ptr);
         }
+        crate::runtime::register_as_range(blas_ptr as u64, blas_sz);
+        crate::runtime::register_as_range(tlas_ptr as u64, tlas_sz);
 
         // Shader exercises:
         // - rayQueryEXT + barrier() (coroutine spill path!)
@@ -27447,6 +27608,8 @@ mod tests {
             }
             phase = yielded;
         }
+        crate::runtime::unregister_as_range(blas_ptr as u64);
+        crate::runtime::unregister_as_range(tlas_ptr as u64);
         // Lane 0: ForceOpaque hits z=1 at t=1.0!
         assert_eq!(out.hit_type[0], 1, "lane 0 should commit triangle hit: {out:?}");
         assert!((out.hit_t[0] - 1.0).abs() < 1e-4, "lane 0 t={}", out.hit_t[0]);

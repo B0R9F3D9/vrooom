@@ -41,10 +41,12 @@ use device::{
     execute_as_cmd_job, resolve_as_ptr_size, resolve_as_ptr_size_lockfree,
     resolve_as_ptr_size_with_bufs, vk_cull_mode_to_rast, vk_front_face_to_rast,
     AccelerationStructureState, AsBuildEntry, AsCmdJob, BufferState, CommandPoolState,
-    DeferredOperationState, DescriptorPoolState, DescriptorSetLayoutState, DescriptorSetState,
-    DescriptorUpdateTemplateState, DeviceMemoryReportCallback, DeviceMemoryState, EventState,
+    DeferredOperationState, DescriptorPoolState, DescriptorSetLayoutState, DescriptorSetSlot,
+    DescriptorSetState, DescriptorUpdateTemplateState, DeviceMemoryReportCallback,
+    DeviceMemoryState, EventState,
     FenceState, PipelineBinaryState, PipelineCacheState, PipelineLayoutState, PipelineState,
-    PrivateDataSlotState, QueryPoolState, SamplerState, SemaphoreState, ShaderModuleState,
+    PrivateDataSlotState, QueryPoolState, SamplerState, SamplerYcbcrConversionState,
+    SemaphoreState, ShaderModuleState,
     SubmitPacket, VrooomCommandBuffer, VrooomDevice, VrooomQueue, MAX_INLINE_UBO_SLAB_BYTES,
     SUBMIT_INLINE_CMDS,
 };
@@ -98,7 +100,8 @@ use vrooom_vk::dispatch::{self, VulkanDriver};
 use vrooom_vk::formats::{format_info, NumericFormat};
 use vrooom_vk::handles::HandleKind;
 use vrooom_vk::{
-    sys, vk_make_api_version, walk_pnext, walk_pnext_mut, write_vk_string, DispatchableHeader,
+    checked_raw_slice, checked_raw_slice_mut, sys, vk_make_api_version, walk_pnext, walk_pnext_mut,
+    write_vk_string, DispatchableHeader,
     GenHandle,
 };
 
@@ -4832,6 +4835,7 @@ impl VulkanDriver for VrooomDriver {
                     // Prevent VA-reuse ABA hazard if the kernel remaps a new dma-buf at this address.
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
+                dev.cp_shared.wait_cp_idle();
                 dev.cp_shared.graphics_arena.bump_track_epoch();
                 drop(mem);
                 emit_address_binding_report(
@@ -4863,7 +4867,7 @@ impl VulkanDriver for VrooomDriver {
         device: sys::VkDevice,
         memory: sys::VkDeviceMemory,
         offset: sys::VkDeviceSize,
-        _size: sys::VkDeviceSize,
+        size: sys::VkDeviceSize,
         _flags: sys::VkMemoryMapFlags,
         pp_data: *mut *mut c_void,
     ) -> sys::VkResult {
@@ -4876,8 +4880,16 @@ impl VulkanDriver for VrooomDriver {
         let Some(mem) = guard.get_mut(h.slot(), h.generation()) else {
             return sys::VK_ERROR_MEMORY_MAP_FAILED;
         };
-        if (offset as usize) > mem.size {
+        if (offset as usize) > mem.size || ((offset as usize) == mem.size && mem.size > 0) {
             return sys::VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        if size != u64::MAX {
+            let Some(end) = offset.checked_add(size) else {
+                return sys::VK_ERROR_MEMORY_MAP_FAILED;
+            };
+            if end > mem.size as u64 {
+                return sys::VK_ERROR_MEMORY_MAP_FAILED;
+            }
         }
         mem.mapped = true;
         *pp_data = mem.ptr.add(offset as usize) as *mut c_void;
@@ -5141,7 +5153,7 @@ impl VulkanDriver for VrooomDriver {
             .get(h.slot(), h.generation())
             .map(|b| (b.size, b.protected))
             .unwrap_or((0, false));
-        let aligned = (size.max(64) + 63) & !63;
+        let aligned = size.max(64).checked_add(63).map(|v| v & !63).unwrap_or(u64::MAX & !63);
         *p_memory_requirements = sys::VkMemoryRequirements {
             size: aligned,
             alignment: 64,
@@ -5180,7 +5192,7 @@ impl VulkanDriver for VrooomDriver {
             return;
         }
         let ci = &*(*p_info).pCreateInfo;
-        let aligned = (ci.size.max(64) + 63) & !63;
+        let aligned = ci.size.max(64).checked_add(63).map(|v| v & !63).unwrap_or(u64::MAX & !63);
         let protected = (ci.flags & sys::VK_BUFFER_CREATE_PROTECTED_BIT) != 0;
         (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements {
             size: aligned,
@@ -5373,8 +5385,14 @@ impl VulkanDriver for VrooomDriver {
                 }
             }
         }
+        let native_mem_h = img.native_buffer_mem;
         let mut guard = dev.pools.images.lock().unwrap();
         let Some((slot, gen)) = guard.insert(img) else {
+            drop(guard);
+            if let Some(mh) = native_mem_h {
+                let mut mguard = dev.pools.memories.lock().unwrap();
+                mguard.remove(mh.slot(), mh.generation());
+            }
             stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
             stats::log_anomaly("pool", "images pool exhausted!");
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -5443,7 +5461,7 @@ impl VulkanDriver for VrooomDriver {
             .get(h.slot(), h.generation())
             .map(|img| (img.alloc_size, img.protected))
             .unwrap_or((0, false));
-        let aligned = (size.max(64) + 63) & !63;
+        let aligned = size.max(64).checked_add(63).map(|v| v & !63).unwrap_or(u64::MAX & !63);
         *p_memory_requirements = sys::VkMemoryRequirements {
             size: aligned,
             alignment: 64,
@@ -6072,8 +6090,17 @@ impl VulkanDriver for VrooomDriver {
         if memory_offset > mem_size {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
+        let avail = mem_size - memory_offset;
+        if ahb_plane_count == 0
+            && ahb_stride_pixels == 0
+            && !img.is_disjoint
+            && img.alloc_size > 0
+            && avail < img.alloc_size
+        {
+            return sys::VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
         img.bound_ptr = mem_ptr.add(memory_offset as usize);
-        img.bound_size = img.alloc_size.min(mem_size - memory_offset);
+        img.bound_size = img.alloc_size.min(avail);
         img.bound_mem = Some(mem_h);
         img.is_uncached_external = mem_uncached_ext;
         if ahb_plane_count > 0 && memory_offset == 0 {
@@ -6825,8 +6852,17 @@ impl VulkanDriver for VrooomDriver {
         if info.pCode.is_null() || info.codeSize < 20 || (info.codeSize % 4) != 0 {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
+        let Some(raw_bytes) = checked_raw_slice(info.pCode as *const u8, info.codeSize) else {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        };
         let word_count = info.codeSize / 4;
-        let words = core::slice::from_raw_parts(info.pCode, word_count).to_vec();
+        let mut words = Vec::new();
+        if words.try_reserve_exact(word_count).is_err() {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for chunk in raw_bytes.chunks_exact(4) {
+            words.push(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
         if SpirvModuleView::parse(&words).is_err() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -6885,20 +6921,25 @@ impl VulkanDriver for VrooomDriver {
             } else if (*node).sType == sys::VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO {
                 let yi = &*(node as *const sys::VkSamplerYcbcrConversionInfo);
                 if !yi.conversion.is_null() {
-                    let conv = &*(yi.conversion as *const sys::VkSamplerYcbcrConversionCreateInfo);
-                    ycbcr_enable = 1;
-                    ycbcr_model = conv.ycbcrModel as u8;
-                    ycbcr_range = conv.ycbcrRange as u8;
-                    ycbcr_x_chroma_offset = conv.xChromaOffset as u8;
-                    ycbcr_y_chroma_offset = conv.yChromaOffset as u8;
-                    ycbcr_chroma_filter = conv.chromaFilter as u8;
-                    ycbcr_force_explicit = u8::from(conv.forceExplicitReconstruction != 0);
-                    ycbcr_components = [
-                        conv.components.r as u8,
-                        conv.components.g as u8,
-                        conv.components.b as u8,
-                        conv.components.a as u8,
-                    ];
+                    let yh = GenHandle::from_raw_handle(yi.conversion);
+                    if yh.matches_kind(HandleKind::SamplerYcbcrConversion) {
+                        let yguard = dev.pools.ycbcr_conversions.lock().unwrap();
+                        if let Some(conv) = yguard.get(yh.slot(), yh.generation()) {
+                            ycbcr_enable = 1;
+                            ycbcr_model = conv.ycbcr_model as u8;
+                            ycbcr_range = conv.ycbcr_range as u8;
+                            ycbcr_x_chroma_offset = conv.x_chroma_offset as u8;
+                            ycbcr_y_chroma_offset = conv.y_chroma_offset as u8;
+                            ycbcr_chroma_filter = conv.chroma_filter as u8;
+                            ycbcr_force_explicit = u8::from(conv.force_explicit_reconstruction);
+                            ycbcr_components = [
+                                conv.components.r as u8,
+                                conv.components.g as u8,
+                                conv.components.b as u8,
+                                conv.components.a as u8,
+                            ];
+                        }
+                    }
                 }
             }
         });
@@ -7496,7 +7537,7 @@ impl VulkanDriver for VrooomDriver {
                         sets.remove_recycle(
                             sh.slot(),
                             sh.generation(),
-                            DescriptorSetState::reset_for_reuse,
+                            DescriptorSetSlot::reset_for_reuse,
                         );
                     }
                     dev.pools.bump_desc_sets_epoch_locked();
@@ -7524,7 +7565,7 @@ impl VulkanDriver for VrooomDriver {
                         sets.remove_recycle(
                             sh.slot(),
                             sh.generation(),
-                            DescriptorSetState::reset_for_reuse,
+                            DescriptorSetSlot::reset_for_reuse,
                         );
                     }
                     dev.pools.bump_desc_sets_epoch_locked();
@@ -7604,7 +7645,8 @@ impl VulkanDriver for VrooomDriver {
                 None
             };
 
-            let Some((slot, gen)) = sets.alloc_reused(DescriptorSetState::default, |ds| {
+            let Some((slot, gen)) = sets.alloc_reused(DescriptorSetSlot::default, |ds_slot| {
+                let ds = ds_slot.inner.get_mut().unwrap();
                 ds.layout = lh;
                 if let Some(layout) = layout_opt {
                     ds.dynamic_count = layout.dynamic_count as u8;
@@ -7684,7 +7726,7 @@ impl VulkanDriver for VrooomDriver {
                         sets.remove_recycle(
                             prev.slot(),
                             prev.generation(),
-                            DescriptorSetState::reset_for_reuse,
+                            DescriptorSetSlot::reset_for_reuse,
                         );
                     }
                 } else {
@@ -7692,7 +7734,7 @@ impl VulkanDriver for VrooomDriver {
                         sets.remove_recycle(
                             prev.slot(),
                             prev.generation(),
-                            DescriptorSetState::reset_for_reuse,
+                            DescriptorSetSlot::reset_for_reuse,
                         );
                     }
                 }
@@ -7737,7 +7779,7 @@ impl VulkanDriver for VrooomDriver {
                 sets.remove_recycle(
                     h.slot(),
                     h.generation(),
-                    DescriptorSetState::reset_for_reuse,
+                    DescriptorSetSlot::reset_for_reuse,
                 );
                 if let Some(ref mut pool) = pool_opt {
                     if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
@@ -7785,12 +7827,13 @@ impl VulkanDriver for VrooomDriver {
         for i in 0..write_n {
             let w = &*p_descriptor_writes.add(i);
             let set_h = GenHandle::from_raw_handle(w.dstSet);
-            let Some(ds) = pools
+            let Some(ds_slot) = pools
                 .desc_sets
-                .get_mut_lockfree(set_h.slot(), set_h.generation())
+                .get_ref_lockfree(set_h.slot(), set_h.generation())
             else {
                 continue;
             };
+            let mut ds = ds_slot.inner.write().unwrap();
             let fast_linear =
                 ds.ext.is_none() && ds.ext_bindings.is_none() && ds.sparse_count == 0;
             let cnt = w.descriptorCount as usize;
@@ -8112,7 +8155,8 @@ impl VulkanDriver for VrooomDriver {
                 }
                 _ => {}
             }
-            ds.bump_version();
+            drop(ds);
+            ds_slot.bump_version();
         }
 
         #[inline]
@@ -8190,24 +8234,35 @@ impl VulkanDriver for VrooomDriver {
             let src_h = GenHandle::from_raw_handle(c.srcSet);
             let dst_h = GenHandle::from_raw_handle(c.dstSet);
             if src_h.slot() != dst_h.slot() {
-                if let (Some(src_ref), Some(dst_mut)) = (
+                if let (Some(src_slot), Some(dst_slot)) = (
                     pools
                         .desc_sets
                         .get_ref_lockfree(src_h.slot(), src_h.generation()),
                     pools
                         .desc_sets
-                        .get_mut_lockfree(dst_h.slot(), dst_h.generation()),
+                        .get_ref_lockfree(dst_h.slot(), dst_h.generation()),
                 ) {
-                    apply_desc_copy(src_ref, dst_mut, c);
-                    dst_mut.bump_version();
+                    // Deterministic slot-index lock order prevents AB-BA deadlocks.
+                    if src_h.slot() < dst_h.slot() {
+                        let src_ref = src_slot.inner.read().unwrap();
+                        let mut dst_mut = dst_slot.inner.write().unwrap();
+                        apply_desc_copy(&src_ref, &mut dst_mut, c);
+                    } else {
+                        let mut dst_mut = dst_slot.inner.write().unwrap();
+                        let src_ref = src_slot.inner.read().unwrap();
+                        apply_desc_copy(&src_ref, &mut dst_mut, c);
+                    }
+                    dst_slot.bump_version();
                 }
-            } else if let Some(dst_mut) = pools
+            } else if let Some(dst_slot) = pools
                 .desc_sets
-                .get_mut_lockfree(dst_h.slot(), dst_h.generation())
+                .get_ref_lockfree(dst_h.slot(), dst_h.generation())
             {
+                let mut dst_mut = dst_slot.inner.write().unwrap();
                 let src_copy = dst_mut.clone();
-                apply_desc_copy(&src_copy, dst_mut, c);
-                dst_mut.bump_version();
+                apply_desc_copy(&src_copy, &mut dst_mut, c);
+                drop(dst_mut);
+                dst_slot.bump_version();
             }
         }
     }
@@ -8315,12 +8370,13 @@ impl VulkanDriver for VrooomDriver {
             return;
         }
         let set_h = GenHandle::from_raw_handle(descriptor_set);
-        let Some(ds) = pools
+        let Some(ds_slot) = pools
             .desc_sets
-            .get_mut_lockfree(set_h.slot(), set_h.generation())
+            .get_ref_lockfree(set_h.slot(), set_h.generation())
         else {
             return;
         };
+        let mut ds = ds_slot.inner.write().unwrap();
         let data_bytes = p_data as *const u8;
         let fast_linear = ds.ext.is_none() && ds.ext_bindings.is_none() && ds.sparse_count == 0;
         let cap = ds.slot_capacity();
@@ -8609,73 +8665,86 @@ impl VulkanDriver for VrooomDriver {
                 _ => {}
             }
         }
-        ds.bump_version();
+        drop(ds);
+        ds_slot.bump_version();
     }
 
     unsafe fn create_pipeline_cache(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         p_create_info: *const sys::VkPipelineCacheCreateInfo,
         _p_allocator: *const sys::VkAllocationCallbacks,
         p_pipeline_cache: *mut sys::VkPipelineCache,
     ) -> sys::VkResult {
-        if p_pipeline_cache.is_null() {
+        if device.is_null() || p_pipeline_cache.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let cache = PipelineCacheState::default();
         if !p_create_info.is_null() {
             let ci = &*p_create_info;
             let hdr_sz = core::mem::size_of::<sys::VkPipelineCacheHeaderVersionOne>();
-            if ci.initialDataSize >= hdr_sz + 8 && !ci.pInitialData.is_null() {
-                let bytes = core::slice::from_raw_parts(
-                    ci.pInitialData as *const u8,
-                    ci.initialDataSize,
-                );
-                let mut hdr = sys::VkPipelineCacheHeaderVersionOne::default();
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    (&mut hdr as *mut sys::VkPipelineCacheHeaderVersionOne) as *mut u8,
-                    hdr_sz,
-                );
-                if hdr.headerSize == hdr_sz as u32
-                    && hdr.headerVersion == sys::VK_PIPELINE_CACHE_HEADER_VERSION_ONE
-                    && hdr.vendorID == VROOOM_VENDOR_ID
-                    && hdr.deviceID == VROOOM_DEVICE_ID
-                    && hdr.pipelineCacheUUID == *b"VROOOM-PIPE-0001"
+            if ci.initialDataSize >= hdr_sz + 8 {
+                if let Some(bytes) =
+                    checked_raw_slice(ci.pInitialData as *const u8, ci.initialDataSize)
                 {
-                    let cnt = u64::from_le_bytes(bytes[hdr_sz..hdr_sz + 8].try_into().unwrap());
-                    let max_cnt = ((bytes.len() - hdr_sz - 8) / 8) as u64;
-                    let n = cnt.min(max_cnt) as usize;
-                    let mut keys = cache.keys.lock().unwrap();
-                    for k in 0..n {
-                        let off = hdr_sz + 8 + k * 8;
-                        let h = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                        keys.insert(h);
+                    let mut hdr = sys::VkPipelineCacheHeaderVersionOne::default();
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        (&mut hdr as *mut sys::VkPipelineCacheHeaderVersionOne) as *mut u8,
+                        hdr_sz,
+                    );
+                    if hdr.headerSize == hdr_sz as u32
+                        && hdr.headerVersion == sys::VK_PIPELINE_CACHE_HEADER_VERSION_ONE
+                        && hdr.vendorID == VROOOM_VENDOR_ID
+                        && hdr.deviceID == VROOOM_DEVICE_ID
+                        && hdr.pipelineCacheUUID == *b"VROOOM-PIPE-0001"
+                    {
+                        let cnt =
+                            u64::from_le_bytes(bytes[hdr_sz..hdr_sz + 8].try_into().unwrap());
+                        let max_cnt = ((bytes.len() - hdr_sz - 8) / 8) as u64;
+                        let n = cnt.min(max_cnt) as usize;
+                        let mut keys = cache.keys.lock().unwrap();
+                        for k in 0..n {
+                            let off = hdr_sz + 8 + k * 8;
+                            let h = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                            keys.insert(h);
+                        }
                     }
                 }
             }
         }
-        let boxed = Box::new(cache);
-        *p_pipeline_cache = Box::into_raw(boxed) as sys::VkPipelineCache;
+        let dev = &*(device as *const VrooomDevice);
+        let mut guard = dev.pools.pipeline_caches.lock().unwrap();
+        let Some((slot, gen)) = guard.insert(Arc::new(cache)) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_pipeline_cache =
+            GenHandle::pack(HandleKind::PipelineCache, slot, gen).into_raw_handle();
         sys::VK_SUCCESS
     }
 
     unsafe fn destroy_pipeline_cache(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         pipeline_cache: sys::VkPipelineCache,
         _p_allocator: *const sys::VkAllocationCallbacks,
     ) {
-        if !pipeline_cache.is_null() {
-            drop(Box::from_raw(pipeline_cache as *mut PipelineCacheState));
+        if device.is_null() || pipeline_cache.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(pipeline_cache);
+        if h.matches_kind(HandleKind::PipelineCache) {
+            let mut guard = dev.pools.pipeline_caches.lock().unwrap();
+            guard.remove(h.slot(), h.generation());
         }
     }
 
     unsafe fn get_pipeline_cache_data(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         pipeline_cache: sys::VkPipelineCache,
         p_data_size: *mut usize,
         p_data: *mut c_void,
     ) -> sys::VkResult {
-        if p_data_size.is_null() {
+        if device.is_null() || p_data_size.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let hdr = sys::VkPipelineCacheHeaderVersionOne {
@@ -8686,12 +8755,25 @@ impl VulkanDriver for VrooomDriver {
             pipelineCacheUUID: *b"VROOOM-PIPE-0001",
         };
         let hdr_sz = core::mem::size_of::<sys::VkPipelineCacheHeaderVersionOne>();
-        let mut sorted_keys: Vec<u64> = if !pipeline_cache.is_null() {
-            let cache = &*(pipeline_cache as *const PipelineCacheState);
-            cache.keys.lock().unwrap().iter().copied().collect()
+        let dev = &*(device as *const VrooomDevice);
+        let cache_arc = if !pipeline_cache.is_null() {
+            let h = GenHandle::from_raw_handle(pipeline_cache);
+            if h.matches_kind(HandleKind::PipelineCache) {
+                dev.pools
+                    .pipeline_caches
+                    .lock()
+                    .unwrap()
+                    .get(h.slot(), h.generation())
+                    .cloned()
+            } else {
+                None
+            }
         } else {
-            Vec::new()
+            None
         };
+        let mut sorted_keys: Vec<u64> = cache_arc
+            .map(|c| c.keys.lock().unwrap().iter().copied().collect())
+            .unwrap_or_default();
         sorted_keys.sort_unstable();
         let total_sz = hdr_sz + 8 + sorted_keys.len() * 8;
         if p_data.is_null() {
@@ -8702,7 +8784,9 @@ impl VulkanDriver for VrooomDriver {
             *p_data_size = 0;
             return sys::VK_INCOMPLETE;
         }
-        let dst = core::slice::from_raw_parts_mut(p_data as *mut u8, *p_data_size);
+        let Some(dst) = checked_raw_slice_mut(p_data as *mut u8, *p_data_size) else {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        };
         core::ptr::copy_nonoverlapping(
             (&hdr as *const sys::VkPipelineCacheHeaderVersionOne) as *const u8,
             dst.as_mut_ptr(),
@@ -8732,23 +8816,43 @@ impl VulkanDriver for VrooomDriver {
     }
 
     unsafe fn merge_pipeline_caches(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         dst_cache: sys::VkPipelineCache,
         src_cache_count: u32,
         p_src_caches: *const sys::VkPipelineCache,
     ) -> sys::VkResult {
-        if dst_cache.is_null() || p_src_caches.is_null() {
+        if device.is_null() || dst_cache.is_null() || p_src_caches.is_null() {
             return sys::VK_SUCCESS;
         }
-        let dst = &*(dst_cache as *const PipelineCacheState);
+        let dev = &*(device as *const VrooomDevice);
+        let dst_h = GenHandle::from_raw_handle(dst_cache);
+        if !dst_h.matches_kind(HandleKind::PipelineCache) {
+            return sys::VK_SUCCESS;
+        }
+        let dst = {
+            let g = dev.pools.pipeline_caches.lock().unwrap();
+            g.get(dst_h.slot(), dst_h.generation()).cloned()
+        };
+        let Some(dst) = dst else {
+            return sys::VK_SUCCESS;
+        };
         for i in 0..src_cache_count as usize {
             let src_raw = *p_src_caches.add(i);
             if src_raw.is_null() || src_raw == dst_cache {
                 continue;
             }
-            let src = &*(src_raw as *const PipelineCacheState);
-            let src_keys: Vec<u64> = src.keys.lock().unwrap().iter().copied().collect();
-            dst.keys.lock().unwrap().extend(src_keys);
+            let src_h = GenHandle::from_raw_handle(src_raw);
+            if !src_h.matches_kind(HandleKind::PipelineCache) {
+                continue;
+            }
+            let src = {
+                let g = dev.pools.pipeline_caches.lock().unwrap();
+                g.get(src_h.slot(), src_h.generation()).cloned()
+            };
+            if let Some(src) = src {
+                let src_keys: Vec<u64> = src.keys.lock().unwrap().iter().copied().collect();
+                dst.keys.lock().unwrap().extend(src_keys);
+            }
         }
         sys::VK_SUCCESS
     }
@@ -8841,9 +8945,25 @@ impl VulkanDriver for VrooomDriver {
 
             let pipe_hash =
                 hash_compute_pipeline_key(&words, &entry_name, &spec_key, &binding_remap);
-            let cache_hit = if !from_binary && !pipeline_cache.is_null() {
-                let cache = &*(pipeline_cache as *const PipelineCacheState);
-                cache.keys.lock().unwrap().contains(&pipe_hash)
+            let cache_arc = if !pipeline_cache.is_null() {
+                let ch = GenHandle::from_raw_handle(pipeline_cache);
+                if ch.matches_kind(HandleKind::PipelineCache) {
+                    dev.pools
+                        .pipeline_caches
+                        .lock()
+                        .unwrap()
+                        .get(ch.slot(), ch.generation())
+                        .cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let cache_hit = if !from_binary {
+                cache_arc
+                    .as_ref()
+                    .is_some_and(|c| c.keys.lock().unwrap().contains(&pipe_hash))
             } else {
                 false
             };
@@ -8920,8 +9040,7 @@ impl VulkanDriver for VrooomDriver {
             } else {
                 None
             };
-            if !pipeline_cache.is_null() {
-                let cache = &*(pipeline_cache as *const PipelineCacheState);
+            if let Some(ref cache) = cache_arc {
                 cache.keys.lock().unwrap().insert(pipe_hash);
             }
             let mut pipes = dev.pools.pipelines.lock().unwrap();
@@ -9007,9 +9126,25 @@ impl VulkanDriver for VrooomDriver {
             };
 
             let pipe_hash = hash_graphics_pipeline_key(dev, ci, &part.binding_remap);
-            let cache_hit = if !from_binary && !pipeline_cache.is_null() {
-                let cache = &*(pipeline_cache as *const PipelineCacheState);
-                cache.keys.lock().unwrap().contains(&pipe_hash)
+            let cache_arc = if !pipeline_cache.is_null() {
+                let ch = GenHandle::from_raw_handle(pipeline_cache);
+                if ch.matches_kind(HandleKind::PipelineCache) {
+                    dev.pools
+                        .pipeline_caches
+                        .lock()
+                        .unwrap()
+                        .get(ch.slot(), ch.generation())
+                        .cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let cache_hit = if !from_binary {
+                cache_arc
+                    .as_ref()
+                    .is_some_and(|c| c.keys.lock().unwrap().contains(&pipe_hash))
             } else {
                 false
             };
@@ -9291,8 +9426,7 @@ impl VulkanDriver for VrooomDriver {
                 }
             };
 
-            if !pipeline_cache.is_null() {
-                let cache = &*(pipeline_cache as *const PipelineCacheState);
+            if let Some(ref cache) = cache_arc {
                 cache.keys.lock().unwrap().insert(pipe_hash);
             }
             let mut pipes = dev.pools.pipelines.lock().unwrap();
@@ -9360,7 +9494,19 @@ impl VulkanDriver for VrooomDriver {
                 let bk = &*kd.pPipelineBinaryKeys.add(k);
                 let bd = &*kd.pPipelineBinaryData.add(k);
                 let data = if !bd.pData.is_null() && bd.dataSize > 0 {
-                    core::slice::from_raw_parts(bd.pData as *const u8, bd.dataSize).to_vec()
+                    const MAX_PIPE_BIN_BYTES: usize = 64 * 1024 * 1024;
+                    if bd.dataSize > MAX_PIPE_BIN_BYTES {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                    let Some(s) = checked_raw_slice(bd.pData as *const u8, bd.dataSize) else {
+                        return sys::VK_ERROR_INITIALIZATION_FAILED;
+                    };
+                    let mut v = Vec::new();
+                    if v.try_reserve_exact(s.len()).is_err() {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                    v.extend_from_slice(s);
+                    v
                 } else {
                     Vec::new()
                 };
@@ -9763,6 +9909,18 @@ impl VulkanDriver for VrooomDriver {
                 .unwrap()
                 .remove(h.slot(), h.generation());
             if let Some(pool) = removed {
+                // Ensure no command buffer from this pool is still executing on CP before drop.
+                for &addr in &pool.allocated_cbs {
+                    if addr != 0 {
+                        let cb = &*(addr as *const VrooomCommandBuffer);
+                        if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                            dev.cp_shared.wait_cp_idle();
+                            break;
+                        }
+                        dev.cp_shared
+                            .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+                    }
+                }
                 // Per Vulkan spec, destroying a command pool frees all command buffers
                 // allocated from it.
                 for addr in pool.allocated_cbs {
@@ -9795,6 +9953,12 @@ impl VulkanDriver for VrooomDriver {
             for addr in addrs {
                 if addr != 0 {
                     let cb = &mut *(addr as *mut VrooomCommandBuffer);
+                    if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                        dev.cp_shared.wait_cp_idle();
+                    } else {
+                        dev.cp_shared
+                            .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+                    }
                     cb.tokens.reset();
                     cb.as_jobs.clear();
                     cb.recording = false;
@@ -9836,6 +10000,7 @@ impl VulkanDriver for VrooomDriver {
                 pool_handle: pool_h,
                 level: info.level,
                 recording: false,
+                last_submit_seq: core::sync::atomic::AtomicU64::new(0),
                 tokens,
                 as_jobs: Vec::new(),
             });
@@ -9892,6 +10057,16 @@ impl VulkanDriver for VrooomDriver {
         for i in 0..command_buffer_count as usize {
             let ptr = *p_command_buffers.add(i);
             if !ptr.is_null() {
+                let cb = &*(ptr as *const VrooomCommandBuffer);
+                if !cb.device.is_null() {
+                    let dev = &*cb.device;
+                    if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                        dev.cp_shared.wait_cp_idle();
+                    } else {
+                        dev.cp_shared
+                            .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+                    }
+                }
                 drop(Box::from_raw(ptr as *mut VrooomCommandBuffer));
             }
         }
@@ -9905,6 +10080,15 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_DEVICE_LOST;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if !cb.device.is_null() {
+            let dev = &*cb.device;
+            if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                dev.cp_shared.wait_cp_idle();
+            } else {
+                dev.cp_shared
+                    .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+            }
+        }
         cb.tokens.reset();
         cb.as_jobs.clear();
         cb.recording = false;
@@ -9919,6 +10103,15 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_DEVICE_LOST;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if !cb.device.is_null() {
+            let dev = &*cb.device;
+            if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                dev.cp_shared.wait_cp_idle();
+            } else {
+                dev.cp_shared
+                    .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+            }
+        }
         cb.tokens.reset();
         cb.as_jobs.clear();
         cb.recording = true;
@@ -12122,18 +12315,23 @@ impl VulkanDriver for VrooomDriver {
         data_size: sys::VkDeviceSize,
         p_data: *const c_void,
     ) {
-        if command_buffer.is_null() || p_data.is_null() || data_size == 0 {
+        if command_buffer.is_null() || p_data.is_null() || data_size == 0 || data_size > 65536 {
             return;
         }
+        let Some(bytes) = checked_raw_slice(p_data as *const u8, data_size as usize) else {
+            return;
+        };
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         let buf_h = GenHandle::from_raw_handle(dst_buffer).0;
-        let bytes = core::slice::from_raw_parts(p_data as *const u8, data_size as usize);
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             let chunk = (bytes.len() - cursor).min(4096);
+            let Some(off) = dst_offset.checked_add(cursor as u64) else {
+                break;
+            };
             let hdr = CmdUpdateBufferHeader {
                 dst_buffer: buf_h,
-                dst_offset: dst_offset + cursor as u64,
+                dst_offset: off,
                 data_size: chunk as u32,
                 _pad: 0,
             };
@@ -12477,12 +12675,13 @@ impl VulkanDriver for VrooomDriver {
         }
         let ci = &*p_create_info;
         let dev = &*(device as *const VrooomDevice);
+        let Some(qp) =
+            QueryPoolState::try_new(ci.queryType, ci.queryCount, ci.pipelineStatistics)
+        else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
         let mut pools = dev.pools.query_pools.lock().unwrap();
-        let Some((slot, gen)) = pools.insert(Arc::new(QueryPoolState::new(
-            ci.queryType,
-            ci.queryCount,
-            ci.pipelineStatistics,
-        ))) else {
+        let Some((slot, gen)) = pools.insert(Arc::new(qp)) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
         *p_query_pool = GenHandle::pack(HandleKind::QueryPool, slot, gen).into_raw_handle();
@@ -13052,8 +13251,10 @@ impl VulkanDriver for VrooomDriver {
         }
         let range = &*p_dst_range;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        let total = (data_size as usize).min(range.size as usize);
-        let bytes = core::slice::from_raw_parts(p_data as *const u8, total);
+        let total = data_size.min(range.size).min(65536) as usize;
+        let Some(bytes) = checked_raw_slice(p_data as *const u8, total) else {
+            return;
+        };
         let mut cursor = 0usize;
         while cursor < bytes.len() {
             let chunk = (bytes.len() - cursor).min(4096);
@@ -13898,37 +14099,57 @@ impl VulkanDriver for VrooomDriver {
     }
 
     unsafe fn create_sampler_ycbcr_conversion(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         p_create_info: *const sys::VkSamplerYcbcrConversionCreateInfo,
         _p_allocator: *const sys::VkAllocationCallbacks,
         p_ycbcr_conversion: *mut sys::VkSamplerYcbcrConversion,
     ) -> sys::VkResult {
-        if p_create_info.is_null() || p_ycbcr_conversion.is_null() {
+        if device.is_null() || p_create_info.is_null() || p_ycbcr_conversion.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
-        let mut ci = *p_create_info;
+        let ci = &*p_create_info;
+        let mut format = ci.format;
         walk_pnext(ci.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID {
                 let ef = &*(node as *const android::VkExternalFormatANDROID);
-                if ef.external_format != 0 && ci.format == sys::VK_FORMAT_UNDEFINED {
-                    ci.format = android::external_format_to_internal_vk_format(ef.external_format);
+                if ef.external_format != 0 && format == sys::VK_FORMAT_UNDEFINED {
+                    format = android::external_format_to_internal_vk_format(ef.external_format);
                 }
             }
         });
-        let boxed = Box::new(ci);
-        *p_ycbcr_conversion = Box::into_raw(boxed) as sys::VkSamplerYcbcrConversion;
+        let state = SamplerYcbcrConversionState {
+            format,
+            ycbcr_model: ci.ycbcrModel,
+            ycbcr_range: ci.ycbcrRange,
+            components: ci.components,
+            x_chroma_offset: ci.xChromaOffset,
+            y_chroma_offset: ci.yChromaOffset,
+            chroma_filter: ci.chromaFilter,
+            force_explicit_reconstruction: ci.forceExplicitReconstruction != 0,
+        };
+        let dev = &*(device as *const VrooomDevice);
+        let mut guard = dev.pools.ycbcr_conversions.lock().unwrap();
+        let Some((slot, gen)) = guard.insert(state) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_ycbcr_conversion =
+            GenHandle::pack(HandleKind::SamplerYcbcrConversion, slot, gen).into_raw_handle();
         sys::VK_SUCCESS
     }
 
     unsafe fn destroy_sampler_ycbcr_conversion(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         ycbcr_conversion: sys::VkSamplerYcbcrConversion,
         _p_allocator: *const sys::VkAllocationCallbacks,
     ) {
-        if !ycbcr_conversion.is_null() {
-            drop(Box::from_raw(
-                ycbcr_conversion as *mut sys::VkSamplerYcbcrConversionCreateInfo,
-            ));
+        if device.is_null() || ycbcr_conversion.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(ycbcr_conversion);
+        if h.matches_kind(HandleKind::SamplerYcbcrConversion) {
+            let mut guard = dev.pools.ycbcr_conversions.lock().unwrap();
+            guard.remove(h.slot(), h.generation());
         }
     }
 
@@ -14363,10 +14584,18 @@ impl VulkanDriver for VrooomDriver {
             };
             if total_cmds > 0 {
                 for i in 0..inline_cmds {
-                    pkt.cmd_buffers[i] = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
+                    let cb_ptr = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
+                    if !cb_ptr.is_null() {
+                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                    }
+                    pkt.cmd_buffers[i] = cb_ptr;
                 }
                 for i in inline_cmds..total_cmds {
-                    extra_cmds.push(*sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer);
+                    let cb_ptr = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
+                    if !cb_ptr.is_null() {
+                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                    }
+                    extra_cmds.push(cb_ptr);
                 }
                 pkt.extra_cmds = extra_cmds;
             }
@@ -14566,11 +14795,19 @@ impl VulkanDriver for VrooomDriver {
             if total_cmds > 0 {
                 for i in 0..inline_cmds {
                     let cb_info = &*sub.pCommandBufferInfos.add(i);
-                    pkt.cmd_buffers[i] = cb_info.commandBuffer as *const VrooomCommandBuffer;
+                    let cb_ptr = cb_info.commandBuffer as *const VrooomCommandBuffer;
+                    if !cb_ptr.is_null() {
+                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                    }
+                    pkt.cmd_buffers[i] = cb_ptr;
                 }
                 for i in inline_cmds..total_cmds {
                     let cb_info = &*sub.pCommandBufferInfos.add(i);
-                    extra_cmds.push(cb_info.commandBuffer as *const VrooomCommandBuffer);
+                    let cb_ptr = cb_info.commandBuffer as *const VrooomCommandBuffer;
+                    if !cb_ptr.is_null() {
+                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                    }
+                    extra_cmds.push(cb_ptr);
                 }
                 pkt.extra_cmds = extra_cmds;
             }
@@ -15424,6 +15661,19 @@ impl VulkanDriver for VrooomDriver {
         });
         let _ = has_scaling;
         let surf = &*(ci.surface as *const VrooomSurface);
+        let valid_swapchain_fmt = matches!(
+            ci.imageFormat,
+            sys::VK_FORMAT_B8G8R8A8_UNORM
+                | sys::VK_FORMAT_B8G8R8A8_SRGB
+                | sys::VK_FORMAT_R8G8B8A8_UNORM
+                | sys::VK_FORMAT_R8G8B8A8_SRGB
+                | sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                | sys::VK_FORMAT_R16G16B16A16_SFLOAT
+        ) || (surf.base.platform == sys::VK_ICD_WSI_PLATFORM_HEADLESS
+            && format_info(ci.imageFormat).is_some());
+        if !valid_swapchain_fmt {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let created = match surf.base.platform {
             #[cfg(not(target_os = "android"))]
             sys::VK_ICD_WSI_PLATFORM_WAYLAND => SwapchainState::create_wayland(
@@ -16338,6 +16588,9 @@ impl VulkanDriver for VrooomDriver {
         }) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
+        if !ptr.is_null() {
+            vrooom_jit::register_as_range(ptr as u64, as_size);
+        }
         *p_acceleration_structure =
             GenHandle::pack(HandleKind::AccelerationStructureKHR, slot, gen).into_raw_handle();
         sys::VK_SUCCESS
@@ -16356,6 +16609,9 @@ impl VulkanDriver for VrooomDriver {
         let ci = &*p_create_info;
         let ptr = ci.addressRange.address as *mut u8;
         let as_size = ci.addressRange.size;
+        if !vrooom_jit::validate_device_addr_range(ptr as u64, as_size) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let mut pool = dev.pools.accel_structs.lock().unwrap();
         let Some((slot, gen)) = pool.insert(AccelerationStructureState {
             ptr,
@@ -16366,6 +16622,7 @@ impl VulkanDriver for VrooomDriver {
         }) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
+        vrooom_jit::register_as_range(ptr as u64, as_size);
         *p_acceleration_structure =
             GenHandle::pack(HandleKind::AccelerationStructureKHR, slot, gen).into_raw_handle();
         sys::VK_SUCCESS
@@ -16382,11 +16639,18 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(acceleration_structure);
         if h.matches_kind(HandleKind::AccelerationStructureKHR) {
-            dev.pools
+            let removed = dev
+                .pools
                 .accel_structs
                 .lock()
                 .unwrap()
                 .remove(h.slot(), h.generation());
+            if let Some(a) = removed {
+                let (p, _) = resolve_as_ptr_size(&dev.pools, &a);
+                if !p.is_null() {
+                    vrooom_jit::unregister_as_range(p as u64);
+                }
+            }
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
         }
     }

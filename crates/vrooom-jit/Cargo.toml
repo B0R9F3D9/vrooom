@@ -21,6 +21,7 @@ license.workspace = true
 [features]
 default = []
 workload-hist = []
+hardened = []
 
 [dependencies]
 cranelift-codegen = "0.136"

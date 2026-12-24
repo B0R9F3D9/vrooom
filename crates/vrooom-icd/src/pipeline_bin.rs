@@ -526,7 +526,10 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.stencil_front = r.stencil()?;
     part.stencil_back = r.stencil()?;
     part.has_fs_multisample = r.bool()?;
-    part.fs_rasterization_samples = r.u32()?;
+    part.fs_rasterization_samples = match r.u32()? {
+        4 => 4,
+        _ => 1,
+    };
     part.fs_sample_shading_enable = r.bool()?;
     part.fs_min_sample_shading = r.f32()?;
     part.fs_sample_mask = r.u32()?;
@@ -561,7 +564,10 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     } else {
         None
     };
-    part.rasterization_samples = r.u32()?;
+    part.rasterization_samples = match r.u32()? {
+        4 => 4,
+        _ => 1,
+    };
     part.sample_shading_enable = r.bool()?;
     part.min_sample_shading = r.f32()?;
     part.sample_mask = r.u32()?;

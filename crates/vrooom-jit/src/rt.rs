@@ -1666,6 +1666,9 @@ fn resolve_opaque(prim_flags: u32, inst_flags: u32, ray_flags: u32) -> bool {
 /// Actually: even simpler — runs whenever `(ray_flags & (RAY_FLAG_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE)) != 0`
 /// and no AABB primitive is encountered; if an AABB is encountered on a non-SkipAABBs ray,
 /// caller uses the general resumable path!
+#[cfg(feature = "hardened")]
+const MAX_BVH_STEPS: u32 = 65536;
+
 #[inline]
 unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
     let tlas_ptr = lane.tlas_ptr as *const u8;
@@ -1673,10 +1676,31 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
     }
+    #[cfg(feature = "hardened")]
+    let Some(tlas_reg_size) = crate::runtime::validate_as_ptr(tlas_ptr as u64) else {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    };
+    #[cfg(feature = "hardened")]
+    if (tlas_reg_size as usize) < size_of::<AsHeader>() {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    }
     let tlas_hdr = &*(tlas_ptr as *const AsHeader);
     if tlas_hdr.magic != AS_MAGIC_TLAS || tlas_hdr.node_count == 0 || tlas_hdr.prim_count == 0 {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
+    }
+    #[cfg(feature = "hardened")]
+    {
+        let nodes_end = (tlas_hdr.nodes_offset as u64)
+            .saturating_add((tlas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64));
+        let prims_end = (tlas_hdr.prims_offset as u64)
+            .saturating_add((tlas_hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+        if nodes_end > tlas_reg_size || prims_end > tlas_reg_size {
+            lane.state_flags |= RQ_STATE_DONE;
+            return false;
+        }
     }
     let tlas_nodes = tlas_ptr.add(tlas_hdr.nodes_offset as usize) as *const BvhNode;
     let tlas_insts = tlas_ptr.add(tlas_hdr.prims_offset as usize) as *const TlasInst;
@@ -1716,11 +1740,30 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
 
     let mut b_stack = [0u32; BVH_STACK_CAP];
 
+    #[cfg(feature = "hardened")]
+    let mut bvh_steps = 0u32;
+
     'tlas_loop: loop {
+        #[cfg(feature = "hardened")]
+        {
+            bvh_steps += 1;
+            if bvh_steps > MAX_BVH_STEPS || cur_t >= tlas_hdr.node_count {
+                break 'tlas_loop;
+            }
+        }
         let tn = &*tlas_nodes.add(cur_t as usize);
         if tn.count == 0 {
             let l_idx = tn.left_or_first;
-            let r_idx = l_idx + 1;
+            let r_idx = l_idx.wrapping_add(1);
+            #[cfg(feature = "hardened")]
+            if l_idx >= tlas_hdr.node_count || r_idx >= tlas_hdr.node_count {
+                if t_sp == 0 {
+                    break 'tlas_loop;
+                }
+                t_sp -= 1;
+                cur_t = t_stack[t_sp];
+                continue;
+            }
             let ln = &*tlas_nodes.add(l_idx as usize);
             let rn = &*tlas_nodes.add(r_idx as usize);
             let dl = intersect_aabb(
@@ -1762,7 +1805,7 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
 
         // TLAS leaf: iterate instances.
         let first_i = tn.left_or_first as usize;
-        let end_i = first_i + (tn.count as usize);
+        let end_i = first_i.saturating_add(tn.count as usize).min(tlas_hdr.prim_count as usize);
         for ii in first_i..end_i {
             let inst = &*tlas_insts.add(ii);
             let inst_mask = inst.custom_index_and_mask >> 24;
@@ -1775,9 +1818,29 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
             if blas_ptr.is_null() {
                 continue;
             }
+            #[cfg(feature = "hardened")]
+            let Some(blas_reg_size) = crate::runtime::validate_as_ptr(blas_ptr as u64) else {
+                continue;
+            };
+            #[cfg(feature = "hardened")]
+            if (blas_reg_size as usize) < size_of::<AsHeader>() {
+                continue;
+            }
             let blas_hdr = &*(blas_ptr as *const AsHeader);
             if blas_hdr.magic != AS_MAGIC_BLAS || blas_hdr.node_count == 0 {
                 continue;
+            }
+            #[cfg(feature = "hardened")]
+            {
+                let b_nodes_end = (blas_hdr.nodes_offset as u64).saturating_add(
+                    (blas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64),
+                );
+                let b_prims_end = (blas_hdr.prims_offset as u64).saturating_add(
+                    (blas_hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64),
+                );
+                if b_nodes_end > blas_reg_size || b_prims_end > blas_reg_size {
+                    continue;
+                }
             }
 
             let obj_orig = xform_point(&inst.world_to_obj, orig);
@@ -1804,10 +1867,26 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
             let mut b_sp = 0usize;
             let mut cur_b = 0u32;
             loop {
+                #[cfg(feature = "hardened")]
+                {
+                    bvh_steps += 1;
+                    if bvh_steps > MAX_BVH_STEPS || cur_b >= blas_hdr.node_count {
+                        break;
+                    }
+                }
                 let bn = &*b_nodes.add(cur_b as usize);
                 if bn.count == 0 {
                     let l_idx = bn.left_or_first;
-                    let r_idx = l_idx + 1;
+                    let r_idx = l_idx.wrapping_add(1);
+                    #[cfg(feature = "hardened")]
+                    if l_idx >= blas_hdr.node_count || r_idx >= blas_hdr.node_count {
+                        if b_sp == 0 {
+                            break;
+                        }
+                        b_sp -= 1;
+                        cur_b = b_stack[b_sp];
+                        continue;
+                    }
                     let ln = &*b_nodes.add(l_idx as usize);
                     let rn = &*b_nodes.add(r_idx as usize);
                     let dl = intersect_aabb(
@@ -1848,7 +1927,7 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
                 }
 
                 let p0 = bn.left_or_first as usize;
-                let p1 = p0 + (bn.count as usize);
+                let p1 = p0.saturating_add(bn.count as usize).min(blas_hdr.prim_count as usize);
                 for pi in p0..p1 {
                     let prim = &*b_prims.add(pi);
                     if (prim.flags & PRIM_FLAG_AABB) != 0 {
@@ -1939,10 +2018,31 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
     }
+    #[cfg(feature = "hardened")]
+    let Some(tlas_reg_size) = crate::runtime::validate_as_ptr(tlas_ptr as u64) else {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    };
+    #[cfg(feature = "hardened")]
+    if (tlas_reg_size as usize) < size_of::<AsHeader>() {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    }
     let tlas_hdr = &*(tlas_ptr as *const AsHeader);
     if tlas_hdr.magic != AS_MAGIC_TLAS || tlas_hdr.node_count == 0 || tlas_hdr.prim_count == 0 {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
+    }
+    #[cfg(feature = "hardened")]
+    {
+        let nodes_end = (tlas_hdr.nodes_offset as u64)
+            .saturating_add((tlas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64));
+        let prims_end = (tlas_hdr.prims_offset as u64)
+            .saturating_add((tlas_hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+        if nodes_end > tlas_reg_size || prims_end > tlas_reg_size {
+            lane.state_flags |= RQ_STATE_DONE;
+            return false;
+        }
     }
 
     if (lane.state_flags & RQ_STATE_IN_BLAS) == 0
@@ -1967,14 +2067,51 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
     let skip_tris = (ray_flags & RAY_FLAG_SKIP_TRIANGLES) != 0;
     let skip_aabbs = (ray_flags & RAY_FLAG_SKIP_AABBS) != 0;
 
+    #[cfg(feature = "hardened")]
+    let mut bvh_steps = 0u32;
+
     loop {
+        #[cfg(feature = "hardened")]
+        {
+            bvh_steps += 1;
+            if bvh_steps > MAX_BVH_STEPS {
+                lane.state_flags |= RQ_STATE_DONE;
+                return false;
+            }
+        }
         // 1. If currently inside a BLAS, finish remaining primitives in current leaf & BLAS stack.
         if (lane.state_flags & RQ_STATE_IN_BLAS) != 0 {
             let inst = &*(lane.cur_inst_ptr as *const TlasInst);
             let inst_flags = inst.sbt_offset_and_flags >> 24;
             let inst_neg_det = (inst.extra_flags & 1) != 0;
             let blas_ptr = lane.cur_blas_ptr as *const u8;
+            #[cfg(feature = "hardened")]
+            let Some(blas_reg_size) = crate::runtime::validate_as_ptr(blas_ptr as u64) else {
+                lane.state_flags &= !RQ_STATE_IN_BLAS;
+                continue;
+            };
+            #[cfg(feature = "hardened")]
+            if (blas_reg_size as usize) < size_of::<AsHeader>() {
+                lane.state_flags &= !RQ_STATE_IN_BLAS;
+                continue;
+            }
             let blas_hdr = &*(blas_ptr as *const AsHeader);
+            #[cfg(feature = "hardened")]
+            {
+                let b_nodes_end = (blas_hdr.nodes_offset as u64).saturating_add(
+                    (blas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64),
+                );
+                let b_prims_end = (blas_hdr.prims_offset as u64).saturating_add(
+                    (blas_hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64),
+                );
+                if blas_hdr.magic != AS_MAGIC_BLAS
+                    || b_nodes_end > blas_reg_size
+                    || b_prims_end > blas_reg_size
+                {
+                    lane.state_flags &= !RQ_STATE_IN_BLAS;
+                    continue;
+                }
+            }
             let b_nodes = blas_ptr.add(blas_hdr.nodes_offset as usize) as *const BvhNode;
             let b_prims = blas_ptr.add(blas_hdr.prims_offset as usize) as *const BlasPrim;
             let obj_orig = lane.cur_obj_origin;
@@ -1983,6 +2120,14 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
             let obj_wbw = prepare_wbw_ray(obj_dir);
 
             loop {
+                #[cfg(feature = "hardened")]
+                {
+                    bvh_steps += 1;
+                    if bvh_steps > MAX_BVH_STEPS {
+                        lane.state_flags |= RQ_STATE_DONE;
+                        return false;
+                    }
+                }
                 // Drain current BLAS leaf primitives first.
                 while lane.cur_blas_prim_cursor < lane.cur_blas_prim_end {
                     let pi = lane.cur_blas_prim_cursor as usize;
@@ -2088,6 +2233,10 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 }
                 lane.blas_sp -= 1;
                 let cur_b = lane.blas_stack[lane.blas_sp as usize];
+                #[cfg(feature = "hardened")]
+                if cur_b >= blas_hdr.node_count {
+                    continue;
+                }
                 let bn = &*b_nodes.add(cur_b as usize);
                 if intersect_aabb(
                     [bn.min_x, bn.min_y, bn.min_z],
@@ -2102,7 +2251,11 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 }
                 if bn.count == 0 {
                     let l_idx = bn.left_or_first;
-                    let r_idx = l_idx + 1;
+                    let r_idx = l_idx.wrapping_add(1);
+                    #[cfg(feature = "hardened")]
+                    if l_idx >= blas_hdr.node_count || r_idx >= blas_hdr.node_count {
+                        continue;
+                    }
                     let ln = &*b_nodes.add(l_idx as usize);
                     let rn = &*b_nodes.add(r_idx as usize);
                     let dl = intersect_aabb(
@@ -2135,8 +2288,11 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                         lane.blas_sp += 1;
                     }
                 } else {
-                    lane.cur_blas_prim_cursor = bn.left_or_first;
-                    lane.cur_blas_prim_end = bn.left_or_first + bn.count;
+                    lane.cur_blas_prim_cursor = bn.left_or_first.min(blas_hdr.prim_count);
+                    lane.cur_blas_prim_end = bn
+                        .left_or_first
+                        .saturating_add(bn.count)
+                        .min(blas_hdr.prim_count);
                 }
             }
         }
@@ -2154,9 +2310,29 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
             if blas_ptr.is_null() {
                 continue;
             }
+            #[cfg(feature = "hardened")]
+            let Some(blas_reg_size) = crate::runtime::validate_as_ptr(blas_ptr as u64) else {
+                continue;
+            };
+            #[cfg(feature = "hardened")]
+            if (blas_reg_size as usize) < size_of::<AsHeader>() {
+                continue;
+            }
             let blas_hdr = &*(blas_ptr as *const AsHeader);
             if blas_hdr.magic != AS_MAGIC_BLAS || blas_hdr.node_count == 0 {
                 continue;
+            }
+            #[cfg(feature = "hardened")]
+            {
+                let b_nodes_end = (blas_hdr.nodes_offset as u64).saturating_add(
+                    (blas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64),
+                );
+                let b_prims_end = (blas_hdr.prims_offset as u64).saturating_add(
+                    (blas_hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64),
+                );
+                if b_nodes_end > blas_reg_size || b_prims_end > blas_reg_size {
+                    continue;
+                }
             }
             let obj_orig = xform_point(&inst.world_to_obj, orig);
             let obj_dir = xform_dir(&inst.world_to_obj, dir);
@@ -2195,6 +2371,10 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         }
         lane.tlas_sp -= 1;
         let cur_t = lane.tlas_stack[lane.tlas_sp as usize];
+        #[cfg(feature = "hardened")]
+        if cur_t >= tlas_hdr.node_count {
+            continue;
+        }
         let tn = &*tlas_nodes.add(cur_t as usize);
         if intersect_aabb(
             [tn.min_x, tn.min_y, tn.min_z],
@@ -2209,7 +2389,11 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         }
         if tn.count == 0 {
             let l_idx = tn.left_or_first;
-            let r_idx = l_idx + 1;
+            let r_idx = l_idx.wrapping_add(1);
+            #[cfg(feature = "hardened")]
+            if l_idx >= tlas_hdr.node_count || r_idx >= tlas_hdr.node_count {
+                continue;
+            }
             let ln = &*tlas_nodes.add(l_idx as usize);
             let rn = &*tlas_nodes.add(r_idx as usize);
             let dl = intersect_aabb(
@@ -2242,8 +2426,11 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 lane.tlas_sp += 1;
             }
         } else {
-            lane.cur_tlas_inst_cursor = tn.left_or_first;
-            lane.cur_tlas_inst_end = tn.left_or_first + tn.count;
+            lane.cur_tlas_inst_cursor = tn.left_or_first.min(tlas_hdr.prim_count);
+            lane.cur_tlas_inst_end = tn
+                .left_or_first
+                .saturating_add(tn.count)
+                .min(tlas_hdr.prim_count);
         }
     }
 }
@@ -2813,6 +3000,8 @@ mod tests {
             assert!(is_version_compatible(ser_buf.as_ptr()));
             deserialize_as(ser_buf.as_ptr(), deser_buf.as_mut_ptr(), tlas_sz);
         }
+        crate::runtime::register_as_range(blas_buf.as_ptr() as u64, blas_sz);
+        crate::runtime::register_as_range(deser_buf.as_ptr() as u64, tlas_sz);
 
         // Shoot 4 lanes along -Z from (10.2, 0.8, 3.0) toward (10.2, 0.8, 0.0).
         let mut rq_mem = vec![0u8; RAY_QUERY_QUAD_BYTES];
@@ -2912,6 +3101,32 @@ mod tests {
             // Lane 2: front-face culled -> COMMITTED_NONE, t=t_max (10.0)!
             assert_eq!(hit_type[2], COMMITTED_NONE);
             assert!((hit_t[2] - 10.0).abs() < 1e-4);
+        }
+        crate::runtime::unregister_as_range(blas_buf.as_ptr() as u64);
+        crate::runtime::unregister_as_range(deser_buf.as_ptr() as u64);
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn hardened_rejects_unregistered_as_ptr() {
+        let mut rq_mem = vec![0u8; RAY_QUERY_QUAD_BYTES];
+        let args = RayQueryInitArgs {
+            tlas: [0xDEAD_BEEF_0000u64; 4],
+            ray_flags: [RAY_FLAG_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_FLAG_NONE, 0, 0],
+            cull_mask: [0xFF; 4],
+            origin_x: [0.0; 4],
+            origin_y: [0.0; 4],
+            origin_z: [1.0; 4],
+            t_min: [0.001; 4],
+            dir_x: [0.0; 4],
+            dir_y: [0.0; 4],
+            dir_z: [-1.0; 4],
+            t_max: [10.0; 4],
+        };
+        unsafe {
+            vrooom_ray_query_init_quad(rq_mem.as_mut_ptr(), &args, 0b0011);
+            let m = vrooom_ray_query_proceed_quad(rq_mem.as_mut_ptr(), 0b0011);
+            assert_eq!(m, 0);
         }
     }
 

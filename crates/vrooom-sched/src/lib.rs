@@ -1466,8 +1466,17 @@ impl DeviceScheduler {
                         if !urgent_geom && (tile_pressure || preferred == PipelineStage::BackendShader)
                         {
                             if let Some(ref t) = tiles_clone {
-                                if (t.run_one_tile)(idx) {
-                                    continue;
+                                let tile_res = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| (t.run_one_tile)(idx)),
+                                );
+                                match tile_res {
+                                    Ok(true) => continue,
+                                    Ok(false) => {}
+                                    Err(payload) => {
+                                        eprintln!(
+                                            "[vrooom] worker {idx} caught panic in fast-path tile: {payload:?}"
+                                        );
+                                    }
                                 }
                             }
                         }

@@ -1167,9 +1167,9 @@ impl SpirvModule {
                 let mut cur = 0u32;
                 for &mty in member_tys {
                     let align = module.type_alignment(mty).max(1);
-                    cur = (cur + align - 1) & !(align - 1);
+                    cur = cur.saturating_add(align - 1) & !(align - 1);
                     offsets.push(cur);
-                    cur += module.type_byte_size(mty).max(1);
+                    cur = cur.saturating_add(module.type_byte_size(mty).max(1));
                 }
                 if let Some(SpirvType::Struct { member_offsets, .. }) = module.types.get_mut(tid) {
                     if *member_offsets != offsets {
@@ -1418,7 +1418,8 @@ impl SpirvModule {
                             Some(SpirvType::Struct { member_tys, .. }) => member_tys.len(),
                             _ => 0,
                         };
-                        if len == 0 {
+                        const MAX_SPEC_COMPOSITE_LEN: usize = 65536;
+                        if len == 0 || len > MAX_SPEC_COMPOSITE_LEN {
                             return None;
                         }
                         let mut constituents = vec![0u32; len];
@@ -1438,7 +1439,7 @@ impl SpirvModule {
                         }
                         Some(SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id }) => {
                             match self.types.get(ty_id) {
-                                Some(SpirvType::Vector { count, .. }) => {
+                                Some(SpirvType::Vector { count, .. }) if *count <= 16 => {
                                     Some(vec![0u32; *count as usize])
                                 }
                                 _ => None,
@@ -1649,5 +1650,349 @@ impl SpirvModule {
             }
             _ => None,
         }
+    }
+
+    /// Structural pre-compile validation pass run once before Cranelift lowering.
+    /// Rejects cyclic types/constants, invalid vector widths, excessive local/LDS
+    /// allocations, reserved IDs (`0` / `u32::MAX`), and malformed CFGs with zero
+    /// runtime cost.
+    pub fn validate_for_jit(&self) -> Result<(), SpirvValidationError> {
+        const MAX_TYPE_DEPTH: u32 = 64;
+        const MAX_LOCAL_VAR_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_LDS_BYTES: u64 = 256 * 1024;
+
+        let check_id = |id: u32| -> Result<(), SpirvValidationError> {
+            if id == 0 || id == u32::MAX {
+                return Err(SpirvValidationError::InvalidId(id));
+            }
+            Ok(())
+        };
+
+        // 1. Validate IDs & vector component bounds (prevents tex_scratch_slot stack overflow).
+        // Per Vulkan SPIR-V §2.16.1, OpTypeVector component count must be 2, 3, or 4.
+        const MAX_VEC_COUNT: u32 = 4;
+        for (&tid, ty) in &self.types {
+            check_id(tid)?;
+            if let SpirvType::Vector { count, .. } = ty {
+                if *count < 2 || *count > MAX_VEC_COUNT {
+                    return Err(SpirvValidationError::InvalidVectorCount {
+                        ty_id: tid,
+                        count: *count,
+                    });
+                }
+            }
+        }
+        for &cid in self.consts.keys() {
+            check_id(cid)?;
+        }
+
+        // 2. Acyclic type graph & bounded nesting depth (3-color DFS: 0=unvisited, 1=visiting, 2=done).
+        let mut ty_state: HashMap<u32, u8> = HashMap::with_capacity(self.types.len());
+        fn dfs_type(
+            types: &HashMap<u32, SpirvType>,
+            tid: u32,
+            depth: u32,
+            state: &mut HashMap<u32, u8>,
+        ) -> Result<(), SpirvValidationError> {
+            if depth > MAX_TYPE_DEPTH {
+                return Err(SpirvValidationError::TypeNestingTooDeep(tid));
+            }
+            match state.get(&tid).copied().unwrap_or(0) {
+                2 => return Ok(()),
+                1 => return Err(SpirvValidationError::CyclicType(tid)),
+                _ => {}
+            }
+            state.insert(tid, 1);
+            if let Some(ty) = types.get(&tid) {
+                match ty {
+                    SpirvType::Vector { elem_ty, .. }
+                    | SpirvType::Array { elem_ty, .. }
+                    | SpirvType::RuntimeArray { elem_ty, .. } => {
+                        dfs_type(types, *elem_ty, depth + 1, state)?;
+                    }
+                    SpirvType::Matrix { col_ty, .. } => {
+                        dfs_type(types, *col_ty, depth + 1, state)?;
+                    }
+                    SpirvType::Struct { member_tys, .. } => {
+                        for &mty in member_tys {
+                            dfs_type(types, mty, depth + 1, state)?;
+                        }
+                    }
+                    SpirvType::SampledImage { image_ty } => {
+                        dfs_type(types, *image_ty, depth + 1, state)?;
+                    }
+                    SpirvType::Image { sampled_ty, .. } => {
+                        dfs_type(types, *sampled_ty, depth + 1, state)?;
+                    }
+                    // Pointer types may legally form self-referential physical storage structs
+                    // (e.g. linked lists via BDA), so do not recurse across Pointer edges.
+                    _ => {}
+                }
+            }
+            state.insert(tid, 2);
+            Ok(())
+        }
+        for &tid in self.types.keys() {
+            dfs_type(&self.types, tid, 0, &mut ty_state)?;
+        }
+
+        // 3. Acyclic constant composite graph & bounded depth.
+        let mut c_state: HashMap<u32, u8> = HashMap::with_capacity(self.consts.len());
+        fn dfs_const(
+            consts: &HashMap<u32, SpirvConst>,
+            cid: u32,
+            depth: u32,
+            state: &mut HashMap<u32, u8>,
+        ) -> Result<(), SpirvValidationError> {
+            if depth > MAX_TYPE_DEPTH {
+                return Err(SpirvValidationError::CyclicConstant(cid));
+            }
+            match state.get(&cid).copied().unwrap_or(0) {
+                2 => return Ok(()),
+                1 => return Err(SpirvValidationError::CyclicConstant(cid)),
+                _ => {}
+            }
+            state.insert(cid, 1);
+            if let Some(SpirvConst::Composite { constituents, .. }) = consts.get(&cid) {
+                for &sub in constituents {
+                    if sub != 0 {
+                        dfs_const(consts, sub, depth + 1, state)?;
+                    }
+                }
+            }
+            state.insert(cid, 2);
+            Ok(())
+        }
+        for &cid in self.consts.keys() {
+            dfs_const(&self.consts, cid, 0, &mut c_state)?;
+        }
+
+        // 4. Bounded Workgroup & Private global variable byte budgets.
+        let mut total_lds: u64 = 0;
+        let mut total_private: u64 = 0;
+        for (&gid, gv) in &self.global_vars {
+            check_id(gid)?;
+            let pointee = match self.types.get(&gv.ptr_ty) {
+                Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
+                _ => continue,
+            };
+            match gv.storage_class {
+                StorageClass::Workgroup => {
+                    let sz = self.type_byte_size(pointee) as u64;
+                    total_lds = total_lds.saturating_add(sz);
+                    if total_lds > MAX_LDS_BYTES {
+                        return Err(SpirvValidationError::WorkgroupMemoryTooLarge(total_lds));
+                    }
+                }
+                StorageClass::Private => {
+                    let sz = self.type_byte_size(pointee) as u64;
+                    total_private = total_private.saturating_add(sz);
+                    if total_private > MAX_LOCAL_VAR_BYTES {
+                        return Err(SpirvValidationError::LocalMemoryTooLarge(total_private));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Function local variable budgets & CFG structural validity.
+        for (&fid, func) in &self.functions {
+            check_id(fid)?;
+            let mut total_fn_local: u64 = 0;
+            for lv in &func.local_vars {
+                check_id(lv.id)?;
+                if let Some(SpirvType::Pointer { pointee_ty, .. }) = self.types.get(&lv.ptr_ty) {
+                    let sz = self.type_byte_size(*pointee_ty) as u64;
+                    total_fn_local = total_fn_local.saturating_add(sz);
+                    if total_fn_local > MAX_LOCAL_VAR_BYTES {
+                        return Err(SpirvValidationError::LocalMemoryTooLarge(total_fn_local));
+                    }
+                }
+            }
+
+            let mut block_labels: std::collections::HashSet<u32> =
+                std::collections::HashSet::with_capacity(func.blocks.len());
+            for blk in &func.blocks {
+                check_id(blk.label_id)?;
+                if !block_labels.insert(blk.label_id) {
+                    return Err(SpirvValidationError::DuplicateBlockLabel(blk.label_id));
+                }
+                for inst in &blk.instructions {
+                    if let Some(rid) = inst.result_id {
+                        check_id(rid)?;
+                    }
+                }
+            }
+
+            let require_block = |lbl: u32| -> Result<(), SpirvValidationError> {
+                if !block_labels.contains(&lbl) {
+                    return Err(SpirvValidationError::MissingBlockTarget(lbl));
+                }
+                Ok(())
+            };
+
+            for blk in &func.blocks {
+                match blk.merge {
+                    Some(MergeInfo::Selection { merge_block }) => {
+                        require_block(merge_block)?;
+                        if merge_block == blk.label_id {
+                            return Err(SpirvValidationError::InvalidSelfMerge(blk.label_id));
+                        }
+                    }
+                    Some(MergeInfo::Loop {
+                        merge_block,
+                        continue_block,
+                    }) => {
+                        require_block(merge_block)?;
+                        require_block(continue_block)?;
+                    }
+                    None => {}
+                }
+                match &blk.terminator {
+                    BlockTerminator::Branch(t) => require_block(*t)?,
+                    BlockTerminator::BranchConditional {
+                        true_block,
+                        false_block,
+                        ..
+                    } => {
+                        require_block(*true_block)?;
+                        require_block(*false_block)?;
+                    }
+                    BlockTerminator::Switch {
+                        default_block,
+                        targets,
+                        ..
+                    } => {
+                        require_block(*default_block)?;
+                        for &(_, target) in targets {
+                            require_block(target)?;
+                        }
+                    }
+                    BlockTerminator::Return
+                    | BlockTerminator::ReturnValue(_)
+                    | BlockTerminator::Kill
+                    | BlockTerminator::Unreachable => {}
+                }
+                for inst in &blk.instructions {
+                    if inst.op == Op::Phi {
+                        let pairs = inst.operands.get(2..).unwrap_or(&[]);
+                        if pairs.len() % 2 != 0 {
+                            return Err(SpirvValidationError::MalformedPhi(blk.label_id));
+                        }
+                        for pair in pairs.chunks_exact(2) {
+                            require_block(pair[1])?;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Errors reported by [`SpirvModule::validate_for_jit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpirvValidationError {
+    InvalidId(u32),
+    InvalidVectorCount { ty_id: u32, count: u32 },
+    CyclicType(u32),
+    TypeNestingTooDeep(u32),
+    CyclicConstant(u32),
+    WorkgroupMemoryTooLarge(u64),
+    LocalMemoryTooLarge(u64),
+    DuplicateBlockLabel(u32),
+    MissingBlockTarget(u32),
+    InvalidSelfMerge(u32),
+    MalformedPhi(u32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_inst(op: Op, ops: &[u32]) -> Vec<u32> {
+        let wc = (ops.len() + 1) as u32;
+        let mut v = vec![(wc << 16) | (op as u16 as u32)];
+        v.extend_from_slice(ops);
+        v
+    }
+
+    fn base_header(bound: u32) -> Vec<u32> {
+        vec![crate::SPIRV_MAGIC, 0x0001_0600, 0, bound, 0]
+    }
+
+    #[test]
+    fn rejects_invalid_vector_component_count() {
+        let mut w = base_header(10);
+        w.extend(mk_inst(Op::TypeFloat, &[1, 32]));
+        w.extend(mk_inst(Op::TypeVector, &[2, 1, 100])); // overflow > 4
+        let m = SpirvModule::from_words(&w).expect("parse");
+        assert_eq!(
+            m.validate_for_jit(),
+            Err(SpirvValidationError::InvalidVectorCount { ty_id: 2, count: 100 })
+        );
+    }
+
+    #[test]
+    fn rejects_cyclic_struct_type() {
+        let mut w = base_header(10);
+        w.extend(mk_inst(Op::TypeStruct, &[1, 1])); // %1 = struct { %1 }
+        let m = SpirvModule::from_words(&w).expect("parse");
+        assert_eq!(m.validate_for_jit(), Err(SpirvValidationError::CyclicType(1)));
+    }
+
+    #[test]
+    fn rejects_cyclic_constant_composite() {
+        let mut w = base_header(10);
+        w.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w.extend(mk_inst(Op::TypeVector, &[2, 1, 2]));
+        w.extend(mk_inst(Op::ConstantComposite, &[2, 3, 3, 3]));
+        let m = SpirvModule::from_words(&w).expect("parse");
+        assert_eq!(
+            m.validate_for_jit(),
+            Err(SpirvValidationError::CyclicConstant(3))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_cfg_branch_target() {
+        let mut w = base_header(20);
+        w.extend(mk_inst(Op::TypeVoid, &[1]));
+        w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w.extend(mk_inst(Op::Label, &[4]));
+        w.extend(mk_inst(Op::Branch, &[99])); // %99 does not exist
+        w.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m = SpirvModule::from_words(&w).expect("parse");
+        assert_eq!(
+            m.validate_for_jit(),
+            Err(SpirvValidationError::MissingBlockTarget(99))
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_instruction_operands_in_decoder() {
+        let mut w = base_header(10);
+        // OpFAdd requires 4 fixed operands (min 5 words), supply only 3 words.
+        w.extend(mk_inst(Op::FAdd, &[1, 2]));
+        let res = SpirvModule::from_words(&w);
+        assert!(matches!(res, Err(SpirvDecodeError::TooFewOperands { op: Op::FAdd, .. })));
+    }
+
+    #[test]
+    fn accepts_valid_minimal_compute_module() {
+        let mut w = base_header(20);
+        w.extend(mk_inst(Op::Capability, &[crate::Capability::Shader as u32]));
+        w.extend(mk_inst(Op::TypeVoid, &[1]));
+        w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(mk_inst(Op::TypeFloat, &[5, 32]));
+        w.extend(mk_inst(Op::TypeVector, &[6, 5, 4]));
+        w.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w.extend(mk_inst(Op::Label, &[4]));
+        w.extend(mk_inst(Op::Return, &[]));
+        w.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m = SpirvModule::from_words(&w).expect("parse");
+        assert_eq!(m.validate_for_jit(), Ok(()));
     }
 }

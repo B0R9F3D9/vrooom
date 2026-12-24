@@ -3615,13 +3615,14 @@ impl ImageState {
             let mw = Self::mip_dim(width, m as u32);
             let mh = Self::mip_dim(height, m as u32);
             let md = Self::mip_dim(depth, m as u32);
-            let bx = mw.div_ceil(bw);
-            let by = mh.div_ceil(bh);
-            let stride = ((bx.saturating_mul(bpp).saturating_add(63)) & !63).max(64);
+            let bx = mw.div_ceil(bw) as u64;
+            let by = mh.div_ceil(bh) as u64;
+            let stride64 = ((bx.saturating_mul(bpp as u64).saturating_add(63)) & !63).max(64);
+            let stride = stride64.min(u32::MAX as u64) as u32;
             mip_offsets[m] = cur_off;
             mip_strides[m] = stride;
-            let level_bytes = (stride as u64)
-                .saturating_mul(by as u64)
+            let level_bytes = stride64
+                .saturating_mul(by)
                 .saturating_mul(md as u64);
             cur_off = (cur_off.saturating_add(level_bytes).saturating_add(63)) & !63;
         }
@@ -4596,8 +4597,12 @@ pub struct GraphicsDrawState {
     pub stencil_back: StencilFaceState,
     /// Optional active occlusion query sample counter (atomic `fetch_add` on passing pixels).
     pub occlusion_query_counter: *const AtomicU64,
+    /// Retains the backing `QueryPoolState` while tile workers reference `occlusion_query_counter`.
+    pub occlusion_query_pool: Option<Arc<crate::device::QueryPoolState>>,
     /// Optional active pipeline-statistics fragment-shader invocation counter.
     pub fs_invocations_counter: *const AtomicU64,
+    /// Retains the backing `QueryPoolState` while tile workers reference `fs_invocations_counter`.
+    pub fs_invocations_pool: Option<Arc<crate::device::QueryPoolState>>,
     /// Active multiview `ViewIndex` (`0` when non-multiview).
     pub view_index: u32,
     /// Pre-resolved `const`-generic wave-level Early-Z, Depth/Stencil, and Color RT accessors.
@@ -4666,7 +4671,9 @@ impl Default for GraphicsDrawState {
             stencil_front: StencilFaceState::default(),
             stencil_back: StencilFaceState::default(),
             occlusion_query_counter: core::ptr::null(),
+            occlusion_query_pool: None,
             fs_invocations_counter: core::ptr::null(),
+            fs_invocations_pool: None,
             view_index: 0,
             early_z_fn: None,
             ds_wave_fn: None,
@@ -12103,20 +12110,23 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     let dx1 = p.dst_offsets[1][0];
     let dy1 = p.dst_offsets[1][1];
     let dz1 = p.dst_offsets[1][2];
-    let dst_span_x = (dx1 - dx0) as f32;
-    let dst_span_y = (dy1 - dy0) as f32;
+    let dw_clamped = (dw as u32).min(i32::MAX as u32) as i32;
+    let dh_clamped = (dh as u32).min(i32::MAX as u32) as i32;
+    let dd_clamped = (dd as u32).min(i32::MAX as u32) as i32;
+    let dst_span_x = (dx1 as i64 - dx0 as i64) as f32;
+    let dst_span_y = (dy1 as i64 - dy0 as i64) as f32;
     let is_3d = src.image_type == sys::VK_IMAGE_TYPE_3D || dst.image_type == sys::VK_IMAGE_TYPE_3D;
-    let dst_span_z = if is_3d { (dz1 - dz0) as f32 } else { 1.0 };
+    let dst_span_z = if is_3d { (dz1 as i64 - dz0 as i64) as f32 } else { 1.0 };
     if dst_span_x.abs() < 1e-6 || dst_span_y.abs() < 1e-6 || (is_3d && dst_span_z.abs() < 1e-6) {
         return;
     }
 
-    let d_min_x = dx0.min(dx1).clamp(0, dw);
-    let d_max_x = dx0.max(dx1).clamp(0, dw);
-    let d_min_y = dy0.min(dy1).clamp(0, dh);
-    let d_max_y = dy0.max(dy1).clamp(0, dh);
+    let d_min_x = dx0.min(dx1).clamp(0, dw_clamped);
+    let d_max_x = dx0.max(dx1).clamp(0, dw_clamped);
+    let d_min_y = dy0.min(dy1).clamp(0, dh_clamped);
+    let d_max_y = dy0.max(dy1).clamp(0, dh_clamped);
     let (d_min_z, d_max_z) = if is_3d {
-        (dz0.min(dz1).clamp(0, dd), dz0.max(dz1).clamp(0, dd))
+        (dz0.min(dz1).clamp(0, dd_clamped), dz0.max(dz1).clamp(0, dd_clamped))
     } else {
         (0, 1)
     };
@@ -12152,10 +12162,10 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     };
 
     // Fast path 1: 1:1 unscaled blit (including Y-flip, e.g. ANGLE/WebGL swapchain present!)
-    let src_dx = p.src_offsets[1][0] - p.src_offsets[0][0];
-    let src_dy = p.src_offsets[1][1] - p.src_offsets[0][1];
-    let dst_dx = dx1 - dx0;
-    let dst_dy = dy1 - dy0;
+    let src_dx = p.src_offsets[1][0] as i64 - p.src_offsets[0][0] as i64;
+    let src_dy = p.src_offsets[1][1] as i64 - p.src_offsets[0][1] as i64;
+    let dst_dx = dx1 as i64 - dx0 as i64;
+    let dst_dy = dy1 as i64 - dy0 as i64;
     let exact_1to1_x = src_dx == dst_dx && dst_dx > 0;
     let exact_1to1_y = src_dy.abs() == dst_dy.abs() && dst_dy != 0;
     let same_fmt_exact = src.format == dst.format;
@@ -12175,7 +12185,7 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         let s_y_min = p.src_offsets[0][1].min(p.src_offsets[1][1]);
         let s_y_max = p.src_offsets[0][1].max(p.src_offsets[1][1]);
         if s_x_start >= 0
-            && s_x_start + dst_dx <= sw
+            && (s_x_start as i64) + dst_dx <= sw as i64
             && s_y_min >= 0
             && s_y_max <= sh
             && d_min_x == dx0

@@ -116,6 +116,8 @@ pub const MAX_PIPELINE_LAYOUTS: usize = 512;
 pub const MAX_DESC_POOLS: usize = 256;
 pub const MAX_PRIVATE_DATA_SLOTS: usize = 256;
 pub const MAX_PIPELINES: usize = 1024;
+pub const MAX_PIPELINE_CACHES: usize = 256;
+pub const MAX_YCBCR_CONVERSIONS: usize = 256;
 pub const MAX_PIPELINE_BINARIES: usize = 1024;
 pub const MAX_QUERY_POOLS: usize = 256;
 pub const MAX_EVENTS: usize = 256;
@@ -1287,12 +1289,16 @@ pub struct QueryPoolState {
 }
 
 impl QueryPoolState {
-    pub fn new(
+    pub fn try_new(
         query_type: sys::VkQueryType,
         query_count: u32,
         pipeline_statistics: sys::VkQueryPipelineStatisticFlags,
-    ) -> Self {
+    ) -> Option<Self> {
+        const MAX_QUERY_COUNT: usize = 1 << 20;
         let n = query_count as usize;
+        if n > MAX_QUERY_COUNT {
+            return None;
+        }
         let counters_per_query = if query_type == sys::VK_QUERY_TYPE_PIPELINE_STATISTICS {
             pipeline_statistics.count_ones().max(1) as usize
         } else if query_type == sys::VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT {
@@ -1300,22 +1306,25 @@ impl QueryPoolState {
         } else {
             1
         };
-        let mut values = Vec::with_capacity(n * counters_per_query);
-        let mut available = Vec::with_capacity(n);
-        for _ in 0..(n * counters_per_query) {
+        let total_values = n.checked_mul(counters_per_query)?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(total_values).ok()?;
+        for _ in 0..total_values {
             values.push(AtomicU64::new(0));
         }
+        let mut available = Vec::new();
+        available.try_reserve_exact(n).ok()?;
         for _ in 0..n {
             available.push(AtomicBool::new(false));
         }
-        Self {
+        Some(Self {
             query_type,
             query_count,
             pipeline_statistics,
             counters_per_query,
             values: values.into_boxed_slice(),
             available: available.into_boxed_slice(),
-        }
+        })
     }
 
     #[inline]
@@ -1514,6 +1523,7 @@ impl DeviceMemoryState {
         if ptr == libc::MAP_FAILED || ptr.is_null() {
             return None;
         }
+        vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -1571,6 +1581,7 @@ impl DeviceMemoryState {
         } else {
             0
         };
+        vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -1640,6 +1651,7 @@ impl DeviceMemoryState {
             );
             return None;
         }
+        vrooom_jit::register_device_memory_range(ptr as u64, map_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: map_size,
@@ -1672,6 +1684,7 @@ impl DeviceMemoryState {
         let is_uncached_external = ahb_plane_count <= 1
             && ahb_format != crate::android::AHARDWAREBUFFER_FORMAT_BLOB
             && !crate::android::is_ycbcr_ahb_format(ahb_format);
+        vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
         Self {
             ptr,
             size,
@@ -1714,6 +1727,9 @@ impl DeviceMemoryState {
 
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
+        if !self.ptr.is_null() && self.size > 0 {
+            vrooom_jit::unregister_device_memory_range(self.ptr as u64, self.size as u64);
+        }
         #[cfg(target_os = "android")]
         if !self.ahb.is_null() {
             if self.ahb_locked {
@@ -2380,6 +2396,37 @@ impl DescriptorSetState {
     }
 }
 
+/// Thread-safe slot wrapper for `DescriptorSetState` inside `ConcurrentSlab`:
+/// - `update_version` sits outside the `RwLock` so CP's cache-reuse check stays lock-free.
+/// - `inner: RwLock<DescriptorSetState>` eliminates `&mut`/`&` Rust aliasing UB and torn
+///   descriptor reads/writes during Vulkan-spec-legal `UpdateAfterBind` concurrent updates.
+pub struct DescriptorSetSlot {
+    pub update_version: AtomicU64,
+    pub inner: std::sync::RwLock<DescriptorSetState>,
+}
+
+impl Default for DescriptorSetSlot {
+    fn default() -> Self {
+        Self {
+            update_version: AtomicU64::new(1),
+            inner: std::sync::RwLock::new(DescriptorSetState::default()),
+        }
+    }
+}
+
+impl DescriptorSetSlot {
+    #[inline]
+    pub fn bump_version(&self) {
+        self.update_version.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn reset_for_reuse(&mut self) {
+        self.inner.get_mut().unwrap().reset_for_reuse();
+        self.update_version.fetch_add(1, Ordering::Release);
+    }
+}
+
 impl Default for DescriptorSetState {
     fn default() -> Self {
         Self {
@@ -2443,6 +2490,20 @@ impl Default for PipelineCacheState {
             keys: Mutex::new(HashSet::new()),
         }
     }
+}
+
+/// Owned, `pNext`-free copy of `VkSamplerYcbcrConversionCreateInfo` stored in `DevicePools`.
+#[derive(Copy, Clone, Debug)]
+#[allow(dead_code)]
+pub struct SamplerYcbcrConversionState {
+    pub format: sys::VkFormat,
+    pub ycbcr_model: sys::VkSamplerYcbcrModelConversion,
+    pub ycbcr_range: sys::VkSamplerYcbcrRange,
+    pub components: sys::VkComponentMapping,
+    pub x_chroma_offset: sys::VkChromaLocation,
+    pub y_chroma_offset: sys::VkChromaLocation,
+    pub chroma_filter: sys::VkFilter,
+    pub force_explicit_reconstruction: bool,
 }
 
 #[derive(Clone)]
@@ -2652,10 +2713,19 @@ impl ComputeArena {
         let needed_spill = total_strips.saturating_mul(spill_stride as usize);
 
         // Zero-alloc for all shaders fitting within the pre-allocated 2 MiB CU spill slab;
-        // fallback heap buffer only if a pathological shader exceeds 512 spilled SIMD vars.
+        // fallback heap buffer capped at 8 MiB per CU to prevent multi-GiB dispatch OOM.
+        const MAX_CU_OVERFLOW_SPILL: usize = 8 * 1024 * 1024;
         let mut overflow_spill: Vec<u8> = if shader.has_control_barrier && needed_spill > CU_SPILL_BYTES
         {
-            vec![0u8; needed_spill]
+            if needed_spill > MAX_CU_OVERFLOW_SPILL {
+                return;
+            }
+            let mut v = Vec::new();
+            if v.try_reserve_exact(needed_spill).is_err() {
+                return;
+            }
+            v.resize(needed_spill, 0);
+            v
         } else {
             Vec::new()
         };
@@ -2735,7 +2805,16 @@ impl ComputeArena {
                 } else {
                     // Tier 2: Cooperative coroutine phase-stepping across all waves/strips of this WG.
                     let mut phase = 0u32;
+                    #[cfg(feature = "hardened")]
+                    let mut phase_iters = 0u32;
                     loop {
+                        #[cfg(feature = "hardened")]
+                        {
+                            phase_iters += 1;
+                            if phase_iters > 1_000_000 {
+                                break;
+                            }
+                        }
                         let mut next_phase = 0u32;
                         let mut base = 0u32;
                         while base < wg_inv {
@@ -2849,12 +2928,14 @@ pub struct DevicePools {
     pub desc_set_layouts: Mutex<SlotPool<DescriptorSetLayoutState, MAX_DESC_SET_LAYOUTS>>,
     pub pipeline_layouts: Mutex<SlotPool<PipelineLayoutState, MAX_PIPELINE_LAYOUTS>>,
     pub desc_pools: Mutex<SlotPool<DescriptorPoolState, MAX_DESC_POOLS>>,
-    pub desc_sets: ConcurrentSlab<DescriptorSetState, 6, 2048>,
+    pub desc_sets: ConcurrentSlab<DescriptorSetSlot, 6, 2048>,
     pub next_dsl_id: AtomicU64,
     pub retained_push_layouts: Mutex<HashMap<u64, Arc<DescriptorSetLayoutState>>>,
     pub desc_update_templates: ConcurrentSlab<DescriptorUpdateTemplateState, 6, 64>,
     pub samplers: ConcurrentSlab<SamplerState, 8, 512>,
     pub pipelines: Mutex<SlotPool<PipelineState, MAX_PIPELINES>>,
+    pub pipeline_caches: Mutex<SlotPool<Arc<PipelineCacheState>, MAX_PIPELINE_CACHES>>,
+    pub ycbcr_conversions: Mutex<SlotPool<SamplerYcbcrConversionState, MAX_YCBCR_CONVERSIONS>>,
     pub pipeline_binaries: Mutex<SlotPool<PipelineBinaryState, MAX_PIPELINE_BINARIES>>,
     pub pipeline_binary_cache: Mutex<HashMap<[u8; 32], Vec<u8>>>,
     pub next_memory_object_id: AtomicU64,
@@ -3038,6 +3119,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 if dst_ptr.is_null() {
                     continue;
                 }
+                vrooom_jit::register_as_range(dst_ptr as u64, dst_size);
                 if entry.is_tlas {
                     let mut tgeoms = entry.tlas_geoms.clone();
                     if let Some((ind_addr, ind_stride)) = entry.indirect {
@@ -3180,8 +3262,11 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             };
             if let Some(s) = src_opt {
                 let (s_ptr, _) = resolve_as_ptr_size(pools, &s);
-                unsafe {
-                    vrooom_jit::rt::serialize_as(s_ptr, *dst_addr as *mut u8);
+                let req_sz = unsafe { vrooom_jit::rt::query_serialization_size(s_ptr) };
+                if vrooom_jit::validate_device_addr_range(*dst_addr, req_sz) {
+                    unsafe {
+                        vrooom_jit::rt::serialize_as(s_ptr, *dst_addr as *mut u8);
+                    }
                 }
             }
         }
@@ -3195,8 +3280,10 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             };
             if let Some(d) = dst_opt {
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
-                unsafe {
-                    vrooom_jit::rt::deserialize_as(*src_addr as *const u8, d_ptr, d_size);
+                if vrooom_jit::validate_device_addr_range(*src_addr, d_size.max(56)) {
+                    unsafe {
+                        vrooom_jit::rt::deserialize_as(*src_addr as *const u8, d_ptr, d_size);
+                    }
                 }
             }
         }
@@ -3271,6 +3358,8 @@ impl DevicePools {
             desc_update_templates: ConcurrentSlab::new_boxed(),
             samplers: ConcurrentSlab::new_boxed(),
             pipelines: Mutex::new(SlotPool::new_boxed()),
+            pipeline_caches: Mutex::new(SlotPool::new_boxed()),
+            ycbcr_conversions: Mutex::new(SlotPool::new_boxed()),
             pipeline_binaries: Mutex::new(SlotPool::new_boxed()),
             pipeline_binary_cache: Mutex::new(HashMap::new()),
             next_memory_object_id: AtomicU64::new(0x1000_0000),
@@ -3298,6 +3387,9 @@ pub struct VrooomCommandBuffer {
     pub pool_handle: GenHandle,
     pub level: sys::VkCommandBufferLevel,
     pub recording: bool,
+    /// Last `submit_seq` in which this command buffer was submitted to CP (0 if never).
+    /// Checked before reset/free to prevent async UAF on in-flight token slabs / `AsCmdJob`s.
+    pub last_submit_seq: AtomicU64,
     pub tokens: TokenChunk,
     pub as_jobs: Vec<Box<AsCmdJob>>,
 }
@@ -3357,6 +3449,30 @@ impl CpShared {
         if self.cp_sleeping.load(Ordering::Relaxed) {
             self.wake_notify.notify_all();
         }
+    }
+
+    /// Wait until CP has retired at least submission `target_seq` (fast-path: 1 atomic load).
+    #[inline]
+    pub fn wait_until_seq(&self, target_seq: u64) {
+        if target_seq == 0 || self.completed_submit_seq.load(Ordering::Acquire) >= target_seq {
+            return;
+        }
+        self.idle_waiters.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.idle_lock.lock().unwrap();
+        while self.completed_submit_seq.load(Ordering::Acquire) < target_seq
+            && !self.shutdown.load(Ordering::Acquire)
+        {
+            g = self.idle_cv.wait(g).unwrap();
+        }
+        drop(g);
+        self.idle_waiters.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Wait until all submissions enqueued prior to this call have completed on CP.
+    #[inline]
+    pub fn wait_cp_idle(&self) {
+        let target = self.submitted_count.load(Ordering::Acquire);
+        self.wait_until_seq(target);
     }
 
     /// Drain all stage-ring jobs (compute, parallel raster shards) AND all fragment tile waves.
@@ -3796,7 +3912,8 @@ impl CpTokenSink<'_> {
                 let mut new_dyns = [0u32; MAX_BINDINGS_PER_SET];
                 let mut any_nonzero = false;
                 if dyn_cursor < dyn_total && set_h.matches_kind(HandleKind::DescriptorSet) {
-                    if let Some(ds) = sets_guard.get(set_h.slot(), set_h.generation()) {
+                    if let Some(ds_slot) = sets_guard.get(set_h.slot(), set_h.generation()) {
+                        let ds = ds_slot.inner.read().unwrap();
                         let dc = (ds.dynamic_count as usize).min(MAX_BINDINGS_PER_SET);
                         for k in 0..dc {
                             if dyn_cursor >= dyn_total {
@@ -4631,7 +4748,12 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::CopyMemoryKHR => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdCopyMemoryPayload>() } {
                     self.flush_and_wait_idle();
-                    if p.src_address != 0 && p.dst_address != 0 && p.size > 0 {
+                    if p.src_address != 0
+                        && p.dst_address != 0
+                        && p.size > 0
+                        && vrooom_jit::validate_device_addr_range(p.src_address, p.size)
+                        && vrooom_jit::validate_device_addr_range(p.dst_address, p.size)
+                    {
                         unsafe {
                             core::ptr::copy(
                                 p.src_address as *const u8,
@@ -4645,7 +4767,9 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::CopyMemoryToImageKHR => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdCopyMemoryImagePayload>() } {
                     self.flush_and_wait_idle();
-                    if p.address != 0 {
+                    if p.address != 0
+                        && vrooom_jit::validate_device_addr_range(p.address, p.address_size)
+                    {
                         let img_h = GenHandle(p.image);
                         let img_opt = {
                             let imgs = self.shared.pools.images.lock().unwrap();
@@ -4686,7 +4810,9 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::CopyImageToMemoryKHR => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdCopyMemoryImagePayload>() } {
                     self.flush_and_wait_idle();
-                    if p.address != 0 {
+                    if p.address != 0
+                        && vrooom_jit::validate_device_addr_range(p.address, p.address_size)
+                    {
                         let img_h = GenHandle(p.image);
                         let img_opt = {
                             let imgs = self.shared.pools.images.lock().unwrap();
@@ -4725,7 +4851,10 @@ impl TokenSink for CpTokenSink<'_> {
                     let data_len = (hdr.data_size as usize)
                         .min(packet.payload.len().saturating_sub(hdr_len))
                         .min(hdr.dst_size as usize);
-                    if hdr.dst_address != 0 && data_len > 0 {
+                    if hdr.dst_address != 0
+                        && data_len > 0
+                        && vrooom_jit::validate_device_addr_range(hdr.dst_address, data_len as u64)
+                    {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 packet.payload.as_ptr().add(hdr_len),
@@ -4739,7 +4868,10 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::FillMemoryKHR => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdFillMemoryPayload>() } {
                     self.flush_and_wait_idle();
-                    if p.dst_address != 0 && p.size != u64::MAX {
+                    if p.dst_address != 0
+                        && p.size != u64::MAX
+                        && vrooom_jit::validate_device_addr_range(p.dst_address, p.size)
+                    {
                         let words = (p.size / 4) as usize;
                         if words > 0 {
                             unsafe {
@@ -5066,7 +5198,10 @@ impl TokenSink for CpTokenSink<'_> {
                     if self.state.async_mem_write_dirty {
                         self.flush_and_wait_idle();
                     }
-                    if p.address != 0 && p.size >= 12 {
+                    if p.address != 0
+                        && p.size >= 12
+                        && vrooom_jit::validate_device_addr_range(p.address, 12)
+                    {
                         let cmd = unsafe {
                             core::ptr::read_unaligned(
                                 p.address as *const sys::VkDispatchIndirectCommand,
@@ -5148,7 +5283,10 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::DrawIndirect2KHR | CmdOpcode::DrawIndexedIndirect2KHR => {
                 let indexed = opcode == CmdOpcode::DrawIndexedIndirect2KHR;
                 if let Some(p) = unsafe { packet.read_pod::<CmdDrawIndirect2Payload>() } {
-                    if p.draw_count > 0 && p.address != 0 {
+                    if p.draw_count > 0
+                        && p.address != 0
+                        && vrooom_jit::validate_device_addr_range(p.address, p.size)
+                    {
                         if self.state.async_mem_write_dirty {
                             self.flush_and_wait_idle();
                         }
@@ -5169,13 +5307,19 @@ impl TokenSink for CpTokenSink<'_> {
                     if self.state.async_mem_write_dirty {
                         self.flush_and_wait_idle();
                     }
-                    let actual_count = if p.count_address != 0 && p.count_size >= 4 {
+                    let actual_count = if p.count_address != 0
+                        && p.count_size >= 4
+                        && vrooom_jit::validate_device_addr_range(p.count_address, 4)
+                    {
                         unsafe { core::ptr::read_unaligned(p.count_address as *const u32) }
                             .min(p.max_draw_count)
                     } else {
                         0
                     };
-                    if actual_count > 0 && p.address != 0 {
+                    if actual_count > 0
+                        && p.address != 0
+                        && vrooom_jit::validate_device_addr_range(p.address, p.size)
+                    {
                         self.execute_draw_indirect_ptr(
                             indexed,
                             p.address as *const u8,
@@ -5554,7 +5698,10 @@ impl TokenSink for CpTokenSink<'_> {
                 {
                     self.flush_and_wait_idle();
                     let qh = GenHandle(p.query_pool);
-                    if qh.matches_kind(HandleKind::QueryPool) && p.dst_address != 0 {
+                    if qh.matches_kind(HandleKind::QueryPool)
+                        && p.dst_address != 0
+                        && vrooom_jit::validate_device_addr_range(p.dst_address, p.dst_size)
+                    {
                         let qp_opt = {
                             let guard = self.shared.pools.query_pools.lock().unwrap();
                             guard.get(qh.slot(), qh.generation()).cloned()
@@ -9872,9 +10019,7 @@ impl CpTokenSink<'_> {
             let old_im = pop_img[set_idx];
             let old_sm = pop_samp[set_idx];
             let is_pushed = (push_mask & (1u8 << set_idx)) != 0;
-            let ds_opt: Option<&DescriptorSetState> = if is_pushed {
-                Some(&push_sets[set_idx])
-            } else {
+            let ds_guard = if !is_pushed {
                 let h = bound_sets[set_idx];
                 if h.matches_kind(HandleKind::DescriptorSet) {
                     unsafe {
@@ -9883,9 +10028,17 @@ impl CpTokenSink<'_> {
                             .desc_sets
                             .get_ref_lockfree(h.slot(), h.generation())
                     }
+                    .map(|slot| slot.inner.read().unwrap())
                 } else {
                     None
                 }
+            } else {
+                None
+            };
+            let ds_opt: Option<&DescriptorSetState> = if is_pushed {
+                Some(&push_sets[set_idx])
+            } else {
+                ds_guard.as_deref()
             };
             if let Some(ds) = ds_opt {
                 let bm = ds.buffers_mask;
@@ -11148,7 +11301,7 @@ impl CpTokenSink<'_> {
                             .pools
                             .desc_sets
                             .get_ref_lockfree(h.slot(), h.generation())
-                            .map_or(0, |ds| ds.update_version.load(Ordering::Acquire))
+                            .map_or(0, |slot| slot.update_version.load(Ordering::Acquire))
                     };
                     cur_set_versions[s] = v;
                     if v != self.state.cached_gfx_set_versions[s] {
@@ -11312,27 +11465,28 @@ impl CpTokenSink<'_> {
                         eff_stencil_test && self.state.active_stencil_enabled;
                     dst_state.stencil_front = eff_stencil_front;
                     dst_state.stencil_back = eff_stencil_back;
-                    dst_state.occlusion_query_counter =
+                    (dst_state.occlusion_query_counter, dst_state.occlusion_query_pool) =
                         if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
                             let qi = (qidx + view_ord) as usize;
                             if qi < qp.values.len() {
-                                &qp.values[qi] as *const AtomicU64
+                                (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
                             } else {
-                                core::ptr::null()
+                                (core::ptr::null(), None)
                             }
                         } else {
-                            core::ptr::null()
+                            (core::ptr::null(), None)
                         };
-                    dst_state.fs_invocations_counter =
+                    (dst_state.fs_invocations_counter, dst_state.fs_invocations_pool) =
                         if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
-                            qp.stat_counter(
+                            match qp.stat_counter(
                                 qidx + view_ord,
                                 sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
-                            )
-                            .map(|c| c as *const AtomicU64)
-                            .unwrap_or(core::ptr::null())
+                            ) {
+                                Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
+                                None => (core::ptr::null(), None),
+                            }
                         } else {
-                            core::ptr::null()
+                            (core::ptr::null(), None)
                         };
                     dst_state.early_z_fn = if !self.state.active_depth.ptr.is_null() {
                         Some(resolve_early_z_fn(
@@ -14137,27 +14291,28 @@ impl CpTokenSink<'_> {
             dst_state.stencil_back = eff_stencil_back;
             let view_ord = self.state.current_view_ord;
             dst_state.view_index = self.state.current_view_index;
-            dst_state.occlusion_query_counter =
+            (dst_state.occlusion_query_counter, dst_state.occlusion_query_pool) =
                 if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
                     let qi = (qidx + view_ord) as usize;
                     if qi < qp.values.len() {
-                        &qp.values[qi] as *const AtomicU64
+                        (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
                     } else {
-                        core::ptr::null()
+                        (core::ptr::null(), None)
                     }
                 } else {
-                    core::ptr::null()
+                    (core::ptr::null(), None)
                 };
-            dst_state.fs_invocations_counter =
+            (dst_state.fs_invocations_counter, dst_state.fs_invocations_pool) =
                 if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
-                    qp.stat_counter(
+                    match qp.stat_counter(
                         qidx + view_ord,
                         sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
-                    )
-                    .map(|c| c as *const AtomicU64)
-                    .unwrap_or(core::ptr::null())
+                    ) {
+                        Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
+                        None => (core::ptr::null(), None),
+                    }
                 } else {
-                    core::ptr::null()
+                    (core::ptr::null(), None)
                 };
             dst_state.early_z_fn = if !dst_state.depth_target.ptr.is_null() {
                 Some(resolve_early_z_fn(
@@ -15920,8 +16075,10 @@ impl CpTokenSink<'_> {
         let cmd_size: u64 = if indexed { 20 } else { 16 };
         let step = stride.max(cmd_size);
         for d in 0..draw_count {
-            let off = offset.saturating_add((d as u64).saturating_mul(step));
-            if off.saturating_add(cmd_size) > buf_size {
+            let Some(off) = (d as u64).checked_mul(step).and_then(|s| offset.checked_add(s)) else {
+                break;
+            };
+            if off.checked_add(cmd_size).is_none_or(|end| end > buf_size) {
                 break;
             }
             if indexed {
@@ -16599,28 +16756,45 @@ impl VrooomDevice {
                         }
                         let mut executed = 0u64;
                         if has_cmds {
-                            let mut sink = CpTokenSink {
-                                shared: &cp_clone,
-                                state: &mut cp_state,
-                            };
-                            for i in 0..pkt.cmd_count {
-                                let cb_ptr = pkt.cmd_buffers[i];
-                                if !cb_ptr.is_null() {
-                                    let cb = unsafe { &*cb_ptr };
-                                    if !cb.tokens.is_empty() {
-                                        executed += execute_chunk_threaded(&cb.tokens, &mut sink);
+                            let exec_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || {
+                                    let mut sink = CpTokenSink {
+                                        shared: &cp_clone,
+                                        state: &mut cp_state,
+                                    };
+                                    let mut count = 0u64;
+                                    for i in 0..pkt.cmd_count {
+                                        let cb_ptr = pkt.cmd_buffers[i];
+                                        if !cb_ptr.is_null() {
+                                            let cb = unsafe { &*cb_ptr };
+                                            if !cb.tokens.is_empty() {
+                                                count +=
+                                                    execute_chunk_threaded(&cb.tokens, &mut sink);
+                                            }
+                                        }
                                     }
+                                    for &cb_ptr in &pkt.extra_cmds {
+                                        if !cb_ptr.is_null() {
+                                            let cb = unsafe { &*cb_ptr };
+                                            if !cb.tokens.is_empty() {
+                                                count +=
+                                                    execute_chunk_threaded(&cb.tokens, &mut sink);
+                                            }
+                                        }
+                                    }
+                                    sink.flush_pending_rast();
+                                    count
+                                },
+                            ));
+                            match exec_res {
+                                Ok(n) => executed = n,
+                                Err(payload) => {
+                                    eprintln!(
+                                        "[vrooom] CP thread caught panic in submit {}: {:?}",
+                                        pkt.submit_seq, payload
+                                    );
                                 }
                             }
-                            for &cb_ptr in &pkt.extra_cmds {
-                                if !cb_ptr.is_null() {
-                                    let cb = unsafe { &*cb_ptr };
-                                    if !cb.tokens.is_empty() {
-                                        executed += execute_chunk_threaded(&cb.tokens, &mut sink);
-                                    }
-                                }
-                            }
-                            sink.flush_pending_rast();
                         }
                         if cp_state.gpu_work_dirty
                             || cp_state.cp_dirty_count > 0

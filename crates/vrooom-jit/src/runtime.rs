@@ -989,6 +989,16 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         "vrooom_ray_query_init_quad",
         crate::rt::vrooom_ray_query_init_quad as *const u8,
     ),
+    #[cfg(feature = "hardened")]
+    (
+        "vrooom_hardened_check_bda",
+        vrooom_hardened_check_bda as *const u8,
+    ),
+    #[cfg(feature = "hardened")]
+    (
+        "vrooom_hardened_check_as",
+        vrooom_hardened_check_as as *const u8,
+    ),
     (
         "vrooom_ray_query_proceed_quad",
         crate::rt::vrooom_ray_query_proceed_quad as *const u8,
@@ -1010,3 +1020,179 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         crate::rt::vrooom_ray_query_get_quad as *const u8,
     ),
 ];
+
+// ============================================================================
+// Hardened Mode (`--features hardened`): Live Device Memory & AS Registries
+// ============================================================================
+//
+// When compiled without `--features hardened`, all functions collapse to zero-cost
+// no-ops (or `true` for range checks) for trusted local games/CTS/benchmarks.
+// When compiled with `--features hardened`, BDA commands, PhysicalStorageBuffer
+// loads/stores/atomics, and BVH/RayQuery traversals validate every raw pointer
+// against the live device allocations owned by this process.
+
+#[cfg(not(feature = "hardened"))]
+mod hardened_reg {
+    #[inline(always)]
+    pub fn register_device_memory_range(_base: u64, _len: u64) {}
+    #[inline(always)]
+    pub fn unregister_device_memory_range(_base: u64, _len: u64) {}
+    #[inline(always)]
+    pub fn validate_device_addr_range(_addr: u64, _size: u64) -> bool {
+        true
+    }
+    #[inline(always)]
+    pub fn register_as_range(_ptr: u64, _size: u64) {}
+    #[inline(always)]
+    pub fn unregister_as_range(_ptr: u64) {}
+    #[inline(always)]
+    pub fn validate_as_ptr(_ptr: u64) -> Option<u64> {
+        Some(u64::MAX)
+    }
+}
+
+#[cfg(feature = "hardened")]
+mod hardened_reg {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+
+    static MEM_RANGES: OnceLock<RwLock<Vec<(u64, u64)>>> = OnceLock::new();
+    static AS_RANGES: OnceLock<RwLock<HashMap<u64, u64>>> = OnceLock::new();
+
+    #[inline]
+    fn mem_ranges() -> &'static RwLock<Vec<(u64, u64)>> {
+        MEM_RANGES.get_or_init(|| RwLock::new(Vec::new()))
+    }
+
+    #[inline]
+    fn as_ranges() -> &'static RwLock<HashMap<u64, u64>> {
+        AS_RANGES.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    pub fn register_device_memory_range(base: u64, len: u64) {
+        if base == 0 || len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        if let Ok(mut g) = mem_ranges().write() {
+            let pos = g.partition_point(|&(b, _)| b < base);
+            g.insert(pos, (base, end));
+        }
+    }
+
+    pub fn unregister_device_memory_range(base: u64, len: u64) {
+        if base == 0 || len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        if let Ok(mut g) = mem_ranges().write() {
+            if let Some(pos) = g.iter().position(|&(b, e)| b == base && e == end) {
+                g.remove(pos);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn validate_device_addr_range(addr: u64, size: u64) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(size) else {
+            return false;
+        };
+        let Ok(g) = mem_ranges().read() else {
+            return false;
+        };
+        // Find the last interval with start <= addr; scan backwards slightly if overlapping.
+        let idx = g.partition_point(|&(b, _)| b <= addr);
+        for &(b, e) in g[..idx].iter().rev() {
+            if addr >= b && end <= e {
+                return true;
+            }
+            if b < addr.saturating_sub(1 << 34) {
+                break;
+            }
+        }
+        false
+    }
+
+    pub fn register_as_range(ptr: u64, size: u64) {
+        if ptr == 0 || size == 0 {
+            return;
+        }
+        if let Ok(mut g) = as_ranges().write() {
+            g.insert(ptr, size);
+        }
+    }
+
+    pub fn unregister_as_range(ptr: u64) {
+        if ptr == 0 {
+            return;
+        }
+        if let Ok(mut g) = as_ranges().write() {
+            g.remove(&ptr);
+        }
+    }
+
+    #[inline]
+    pub fn validate_as_ptr(ptr: u64) -> Option<u64> {
+        if ptr == 0 {
+            return None;
+        }
+        as_ranges().read().ok()?.get(&ptr).copied()
+    }
+}
+
+pub use hardened_reg::{
+    register_as_range, register_device_memory_range, unregister_as_range,
+    unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
+};
+
+#[cfg(feature = "hardened")]
+pub extern "C" fn vrooom_hardened_check_bda(addr: u64, size: u64) -> u64 {
+    if validate_device_addr_range(addr, size) {
+        addr
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "hardened")]
+pub extern "C" fn vrooom_hardened_check_as(addr: u64) -> u64 {
+    if validate_as_ptr(addr).is_some() {
+        addr
+    } else {
+        0
+    }
+}
+
+#[cfg(all(test, feature = "hardened"))]
+mod hardened_tests {
+    use super::*;
+
+    #[test]
+    fn bda_and_as_registries_enforce_exact_bounds() {
+        let base = 0x7000_1000_0000u64;
+        let len = 4096u64;
+        assert!(!validate_device_addr_range(base, 16));
+        register_device_memory_range(base, len);
+        assert!(validate_device_addr_range(base, 4096));
+        assert!(validate_device_addr_range(base + 4088, 8));
+        assert!(!validate_device_addr_range(base + 4092, 8));
+        assert!(!validate_device_addr_range(base - 8, 16));
+        assert!(!validate_device_addr_range(u64::MAX - 4, 8));
+        assert_eq!(vrooom_hardened_check_bda(base + 64, 8), base + 64);
+        assert_eq!(vrooom_hardened_check_bda(base + 4096, 8), 0);
+        unregister_device_memory_range(base, len);
+        assert!(!validate_device_addr_range(base, 16));
+
+        let as_va = 0x7000_2000_0000u64;
+        assert_eq!(validate_as_ptr(as_va), None);
+        register_as_range(as_va, 1024);
+        assert_eq!(validate_as_ptr(as_va), Some(1024));
+        assert_eq!(vrooom_hardened_check_as(as_va), as_va);
+        assert_eq!(vrooom_hardened_check_as(as_va + 64), 0);
+        unregister_as_range(as_va);
+        assert_eq!(validate_as_ptr(as_va), None);
+    }
+}

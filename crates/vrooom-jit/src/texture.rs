@@ -1910,13 +1910,13 @@ unsafe fn read_texel_with_fn(
 #[inline(always)]
 fn fast_floor_i32(x: f32) -> i32 {
     let i = x as i32;
-    i - ((x < (i as f32)) as i32)
+    i.saturating_sub((x < (i as f32)) as i32)
 }
 
 #[inline(always)]
 fn fast_ceil_i32(x: f32) -> i32 {
     let i = x as i32;
-    i + ((x > (i as f32)) as i32)
+    i.saturating_add((x > (i as f32)) as i32)
 }
 
 /// Fast IEEE-754 `log2(x)` for positive `x` (max error < 1e-4, ~6 cycles, zero libm FFI).
@@ -2786,6 +2786,15 @@ unsafe fn sample_quad_rgba8_level_soa<const BGRA: bool, const SRGB: bool>(
     let base_off = ((img.base_layer + layer) as u64)
         .saturating_mul(img.layer_stride)
         .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+    #[cfg(feature = "hardened")]
+    {
+        let min_bytes = (mh.saturating_sub(1) as u64)
+            .saturating_mul(stride as u64)
+            .saturating_add((mw as u64).saturating_mul(4));
+        if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
+            return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
+        }
+    }
     let base_ptr = img.ptr.add(base_off);
     let au = samp.address_u;
     let av = samp.address_v;
@@ -3845,6 +3854,21 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_fast_avx2<
     let base_off = (img.base_layer as u64)
         .saturating_mul(img.layer_stride)
         .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+    #[cfg(feature = "hardened")]
+    {
+        let min_bytes = (mh.saturating_sub(1) as u64)
+            .saturating_mul(stride as u64)
+            .saturating_add((mw as u64).saturating_mul(4));
+        if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
+            for c in 0..4 {
+                let fill = if c == 3 { 1.0 } else { 0.0 };
+                for l in 0..4 {
+                    *out_rgba4.add(c * 4 + l) = fill;
+                }
+            }
+            return;
+        }
+    }
     let base_ptr = img.ptr.add(base_off);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
@@ -3903,6 +3927,21 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_fast_neon<
     let base_off = (img.base_layer as u64)
         .saturating_mul(img.layer_stride)
         .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+    #[cfg(feature = "hardened")]
+    {
+        let min_bytes = (mh.saturating_sub(1) as u64)
+            .saturating_mul(stride as u64)
+            .saturating_add((mw as u64).saturating_mul(4));
+        if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
+            for c in 0..4 {
+                let fill = if c == 3 { 1.0 } else { 0.0 };
+                for l in 0..4 {
+                    *out_rgba4.add(c * 4 + l) = fill;
+                }
+            }
+            return;
+        }
+    }
     let base_ptr = img.ptr.add(base_off);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);

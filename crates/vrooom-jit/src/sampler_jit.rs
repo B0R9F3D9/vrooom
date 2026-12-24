@@ -296,8 +296,8 @@ impl SamplerHelperCache {
 
     /// Defer dropping an evicted `Arc<CompiledSamplerHelper>` until two quiescent epochs pass.
     pub fn retire_deferred(&self, helper: Arc<CompiledSamplerHelper>) {
-        let idx = (self.retire_epoch.load(Ordering::Acquire) & 1) as usize;
         if let Ok(mut bins) = self.retire_bins.lock() {
+            let idx = (self.retire_epoch.load(Ordering::Acquire) & 1) as usize;
             bins[idx].push(helper);
         }
     }
