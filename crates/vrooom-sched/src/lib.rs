@@ -797,6 +797,14 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
     pub fn live_count(&self) -> usize {
         self.live
     }
+
+    pub fn for_each_live_mut<F: FnMut(&mut T)>(&mut self, mut f: F) {
+        for entry in self.entries.iter_mut() {
+            if entry.occupied && entry.initialized {
+                unsafe { f(entry.value.assume_init_mut()) };
+            }
+        }
+    }
 }
 
 impl<T, const CAP: usize> Drop for SlotPool<T, CAP> {
@@ -1151,6 +1159,35 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
     #[inline]
     pub fn live_count(&self) -> usize {
         self.alloc.live
+    }
+
+    /// Visit every currently-occupied slot mutably while holding the slab's exclusive guard.
+    pub fn for_each_live_mut<F: FnMut(&mut T)>(&mut self, mut f: F) {
+        let total = self.alloc.next_slot as usize;
+        let chunk_len = ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_LEN;
+        let mut visited = 0usize;
+        for chunk_idx in 0..NUM_CHUNKS {
+            if visited >= total {
+                break;
+            }
+            let chunk_ptr = self.slab.chunks[chunk_idx].load(Ordering::Acquire);
+            if chunk_ptr.is_null() {
+                visited += chunk_len;
+                continue;
+            }
+            let n = chunk_len.min(total - visited);
+            for i in 0..n {
+                let entry = unsafe { &*chunk_ptr.add(i) };
+                if (entry.state.load(Ordering::Acquire) & SLAB_OCCUPIED_BIT) != 0 {
+                    unsafe {
+                        if *entry.initialized.get() {
+                            f((*entry.value.get()).assume_init_mut());
+                        }
+                    }
+                }
+            }
+            visited += n;
+        }
     }
 }
 

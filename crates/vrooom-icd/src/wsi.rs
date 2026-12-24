@@ -679,16 +679,25 @@ impl SwapchainState {
                                 let copy_w = (aw.width as usize).min(buf.width as usize);
                                 let copy_h = (aw.height as usize).min(buf.height as usize);
                                 let bpp = aw.bpp.max(1);
-                                let dst_stride = (buf.stride.max(buf.width) as usize) * bpp;
-                                let src_stride = aw.stride as usize;
-                                let row_bytes = (copy_w * bpp).min(src_stride).min(dst_stride);
-                                let dst_base = buf.bits as *mut u8;
-                                for y in 0..copy_h {
-                                    core::ptr::copy_nonoverlapping(
-                                        src.add(y * src_stride),
-                                        dst_base.add(y * dst_stride),
-                                        row_bytes,
-                                    );
+                                let buf_vk_fmt =
+                                    crate::android::ahb_format_to_vk_format(buf.format as u32);
+                                let buf_bpp = vrooom_vk::format_info(buf_vk_fmt)
+                                    .map(|f| f.block_size as usize)
+                                    .unwrap_or(0);
+                                if buf_bpp == bpp {
+                                    let dst_stride =
+                                        (buf.stride.max(buf.width) as usize).saturating_mul(buf_bpp);
+                                    let src_stride = aw.stride as usize;
+                                    let row_bytes =
+                                        (copy_w.saturating_mul(bpp)).min(src_stride).min(dst_stride);
+                                    let dst_base = buf.bits as *mut u8;
+                                    for y in 0..copy_h {
+                                        core::ptr::copy_nonoverlapping(
+                                            src.add(y * src_stride),
+                                            dst_base.add(y * dst_stride),
+                                            row_bytes,
+                                        );
+                                    }
                                 }
                             }
                             let _ = crate::android::ANativeWindow_unlockAndPost(aw.window);

@@ -3088,10 +3088,12 @@ pub enum AsCmdJob {
     CopyToMemory {
         src: GenHandle,
         dst_addr: u64,
+        is_host: bool,
     },
     CopyFromMemory {
         src_addr: u64,
         dst: GenHandle,
+        is_host: bool,
     },
     WriteProperties {
         accel_structs: Vec<GenHandle>,
@@ -3124,10 +3126,26 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                     let mut tgeoms = entry.tlas_geoms.clone();
                     if let Some((ind_addr, ind_stride)) = entry.indirect {
                         if ind_addr != 0 {
+                            let range_sz =
+                                core::mem::size_of::<sys::VkAccelerationStructureBuildRangeInfoKHR>()
+                                    as u64;
                             for (gi, g) in tgeoms.iter_mut().enumerate() {
+                                let Some(r_addr) = (gi as u64)
+                                    .checked_mul(ind_stride as u64)
+                                    .and_then(|off| ind_addr.checked_add(off))
+                                else {
+                                    g.primitive_count = 0;
+                                    continue;
+                                };
+                                if !entry.is_host
+                                    && !vrooom_jit::validate_device_addr_range(r_addr, range_sz)
+                                {
+                                    g.primitive_count = 0;
+                                    continue;
+                                }
                                 let r = unsafe {
                                     core::ptr::read_unaligned(
-                                        (ind_addr as *const u8).add(gi * (ind_stride as usize))
+                                        r_addr
                                             as *const sys::VkAccelerationStructureBuildRangeInfoKHR,
                                     )
                                 };
@@ -3189,7 +3207,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                         }
                     }
                     unsafe {
-                        vrooom_jit::rt::build_tlas(dst_ptr, dst_size, entry.build_flags, &tgeoms);
+                        vrooom_jit::rt::build_tlas_ext(
+                            dst_ptr,
+                            dst_size,
+                            entry.build_flags,
+                            &tgeoms,
+                            entry.is_host,
+                        );
                         vrooom_jit::rt::finalize_as_aabb_flag(dst_ptr);
                     }
                     drop(resolved_host_insts);
@@ -3197,10 +3221,34 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                     let mut bgeoms = entry.blas_geoms.clone();
                     if let Some((ind_addr, ind_stride)) = entry.indirect {
                         if ind_addr != 0 {
+                            let range_sz =
+                                core::mem::size_of::<sys::VkAccelerationStructureBuildRangeInfoKHR>()
+                                    as u64;
                             for (gi, g) in bgeoms.iter_mut().enumerate() {
+                                let Some(r_addr) = (gi as u64)
+                                    .checked_mul(ind_stride as u64)
+                                    .and_then(|off| ind_addr.checked_add(off))
+                                else {
+                                    continue;
+                                };
+                                if !entry.is_host
+                                    && !vrooom_jit::validate_device_addr_range(r_addr, range_sz)
+                                {
+                                    match g {
+                                        vrooom_jit::rt::BlasGeomInput::Triangles {
+                                            primitive_count,
+                                            ..
+                                        }
+                                        | vrooom_jit::rt::BlasGeomInput::Aabbs {
+                                            primitive_count,
+                                            ..
+                                        } => *primitive_count = 0,
+                                    }
+                                    continue;
+                                }
                                 let r = unsafe {
                                     core::ptr::read_unaligned(
-                                        (ind_addr as *const u8).add(gi * (ind_stride as usize))
+                                        r_addr
                                             as *const sys::VkAccelerationStructureBuildRangeInfoKHR,
                                     )
                                 };
@@ -3230,7 +3278,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                         }
                     }
                     unsafe {
-                        vrooom_jit::rt::build_blas(dst_ptr, dst_size, entry.build_flags, &bgeoms);
+                        vrooom_jit::rt::build_blas_ext(
+                            dst_ptr,
+                            dst_size,
+                            entry.build_flags,
+                            &bgeoms,
+                            entry.is_host,
+                        );
                         vrooom_jit::rt::finalize_as_aabb_flag(dst_ptr);
                     }
                 }
@@ -3245,14 +3299,18 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 )
             };
             if let (Some(s), Some(d)) = (src_opt, dst_opt) {
-                let (s_ptr, _) = resolve_as_ptr_size(pools, &s);
+                let (s_ptr, s_size) = resolve_as_ptr_size(pools, &s);
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
                 unsafe {
-                    vrooom_jit::rt::copy_as(s_ptr, d_ptr, d_size);
+                    vrooom_jit::rt::copy_as_bounded(s_ptr, s_size, d_ptr, d_size);
                 }
             }
         }
-        AsCmdJob::CopyToMemory { src, dst_addr } => {
+        AsCmdJob::CopyToMemory {
+            src,
+            dst_addr,
+            is_host,
+        } => {
             if *dst_addr == 0 {
                 return;
             }
@@ -3261,16 +3319,26 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 guard.get(src.slot(), src.generation()).copied()
             };
             if let Some(s) = src_opt {
-                let (s_ptr, _) = resolve_as_ptr_size(pools, &s);
-                let req_sz = unsafe { vrooom_jit::rt::query_serialization_size(s_ptr) };
-                if vrooom_jit::validate_device_addr_range(*dst_addr, req_sz) {
+                let (s_ptr, s_size) = resolve_as_ptr_size(pools, &s);
+                let req_sz =
+                    unsafe { vrooom_jit::rt::query_serialization_size_bounded(s_ptr, s_size) };
+                if *is_host || vrooom_jit::validate_device_addr_range(*dst_addr, req_sz) {
                     unsafe {
-                        vrooom_jit::rt::serialize_as(s_ptr, *dst_addr as *mut u8);
+                        vrooom_jit::rt::serialize_as_bounded(
+                            s_ptr,
+                            s_size,
+                            *dst_addr as *mut u8,
+                            req_sz,
+                        );
                     }
                 }
             }
         }
-        AsCmdJob::CopyFromMemory { src_addr, dst } => {
+        AsCmdJob::CopyFromMemory {
+            src_addr,
+            dst,
+            is_host,
+        } => {
             if *src_addr == 0 {
                 return;
             }
@@ -3280,10 +3348,8 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             };
             if let Some(d) = dst_opt {
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
-                if vrooom_jit::validate_device_addr_range(*src_addr, d_size.max(56)) {
-                    unsafe {
-                        vrooom_jit::rt::deserialize_as(*src_addr as *const u8, d_ptr, d_size);
-                    }
+                unsafe {
+                    vrooom_jit::rt::deserialize_as_ext(*src_addr as *const u8, d_ptr, d_size, *is_host);
                 }
             }
         }
@@ -3310,19 +3376,19 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                     break;
                 }
                 let val = if let Some(a) = as_guard.get(as_h.slot(), as_h.generation()) {
-                    let (a_ptr, _) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                    let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
                     match *query_type {
                         sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
                         | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => unsafe {
-                            vrooom_jit::rt::query_compacted_size(a_ptr)
+                            vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size)
                         },
                         sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => unsafe {
-                            vrooom_jit::rt::query_serialization_size(a_ptr)
+                            vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
                         },
                         sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => unsafe {
-                            vrooom_jit::rt::query_serialization_blas_pointers(a_ptr)
+                            vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
                         },
-                        _ => unsafe { vrooom_jit::rt::query_compacted_size(a_ptr) },
+                        _ => unsafe { vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size) },
                     }
                 } else {
                     0
@@ -3391,7 +3457,12 @@ pub struct VrooomCommandBuffer {
     /// Checked before reset/free to prevent async UAF on in-flight token slabs / `AsCmdJob`s.
     pub last_submit_seq: AtomicU64,
     pub tokens: TokenChunk,
-    pub as_jobs: Vec<Box<AsCmdJob>>,
+    pub as_jobs: Vec<Arc<AsCmdJob>>,
+    /// Frozen immutable token snapshot populated on `vkEndCommandBuffer` for secondary CBs.
+    pub secondary_snapshot: Option<Arc<TokenChunk>>,
+    /// Retains secondary CB token snapshots and AS jobs recorded via `vkCmdExecuteCommands`
+    /// so destroying/resetting a secondary CB before submitting the primary CB can never UAF.
+    pub kept_secondaries: Vec<(Arc<TokenChunk>, Vec<Arc<AsCmdJob>>)>,
 }
 
 pub const SUBMIT_INLINE_CMDS: usize = 16;
@@ -4434,10 +4505,10 @@ impl CpTokenSink<'_> {
         self.state.exec_cmd_depth += 1;
         let count = (p.count as usize).min(32);
         for i in 0..count {
-            let cb_ptr = p.cbs[i] as *const VrooomCommandBuffer;
-            if !cb_ptr.is_null() {
-                let sec_cb = unsafe { &*cb_ptr };
-                execute_chunk_threaded(&sec_cb.tokens, self);
+            let chunk_ptr = p.cbs[i] as *const TokenChunk;
+            if !chunk_ptr.is_null() {
+                let sec_tokens = unsafe { &*chunk_ptr };
+                execute_chunk_threaded(sec_tokens, self);
             }
         }
         self.state.exec_cmd_depth -= 1;
@@ -5349,9 +5420,12 @@ impl TokenSink for CpTokenSink<'_> {
                         let mut sz = 0u64;
                         if p.is_addr != 0 {
                             let addr = p.buffers_or_addrs[i];
-                            if addr != 0 {
+                            let req_sz = p.sizes[i];
+                            if addr != 0
+                                && vrooom_jit::validate_device_addr_range(addr, req_sz)
+                            {
                                 ptr = addr as *mut u8;
-                                sz = p.sizes[i];
+                                sz = req_sz;
                             }
                         } else if let Some(ref guard) = bufs {
                             let h = GenHandle(p.buffers_or_addrs[i]);
@@ -5392,7 +5466,9 @@ impl TokenSink for CpTokenSink<'_> {
                             let slot = first + i;
                             let val = if p.is_addr != 0 {
                                 let addr = p.buffers_or_addrs[i];
-                                if addr != 0 {
+                                if addr != 0
+                                    && vrooom_jit::validate_device_addr_range(addr, 4)
+                                {
                                     unsafe { core::ptr::read_unaligned(addr as *const u32) }
                                 } else {
                                     0
@@ -5446,7 +5522,9 @@ impl TokenSink for CpTokenSink<'_> {
                             let val = self.state.xfb_cursors[slot] as u32;
                             if p.is_addr != 0 {
                                 let addr = p.buffers_or_addrs[i];
-                                if addr != 0 {
+                                if addr != 0
+                                    && vrooom_jit::validate_device_addr_range(addr, 4)
+                                {
                                     unsafe {
                                         core::ptr::write_unaligned(addr as *mut u32, val);
                                     }
@@ -5480,7 +5558,9 @@ impl TokenSink for CpTokenSink<'_> {
                         self.flush_and_wait_idle();
                     }
                     let counter_val: u32 = if p.is_addr != 0 {
-                        if p.buffer_or_addr != 0 {
+                        if p.buffer_or_addr != 0
+                            && vrooom_jit::validate_device_addr_range(p.buffer_or_addr, 4)
+                        {
                             unsafe { core::ptr::read_unaligned(p.buffer_or_addr as *const u32) }
                         } else {
                             0
@@ -11037,7 +11117,12 @@ impl CpTokenSink<'_> {
                             };
                         }
                     }
-                } else if self.state.bound_vb_addrs[b] != 0 {
+                } else if self.state.bound_vb_addrs[b] != 0
+                    && vrooom_jit::validate_device_addr_range(
+                        self.state.bound_vb_addrs[b],
+                        self.state.bound_vb_sizes[b],
+                    )
+                {
                     resolved = ResolvedVertexBuffer {
                         ptr: self.state.bound_vb_addrs[b] as *const u8,
                         size: self.state.bound_vb_sizes[b],
@@ -11065,7 +11150,12 @@ impl CpTokenSink<'_> {
                             };
                         }
                     }
-                } else if self.state.bound_ib_addr != 0 {
+                } else if self.state.bound_ib_addr != 0
+                    && vrooom_jit::validate_device_addr_range(
+                        self.state.bound_ib_addr,
+                        self.state.bound_ib_size,
+                    )
+                {
                     resolved = ResolvedVertexBuffer {
                         ptr: self.state.bound_ib_addr as *const u8,
                         size: self.state.bound_ib_size,
@@ -16391,7 +16481,7 @@ pub struct VrooomDevice {
     pub protected_queue: Box<VrooomQueue>,
     pub cp_shared: Arc<CpShared>,
     pub cp_thread: Option<JoinHandle<()>>,
-    pub _workers: WorkerPool,
+    pub _workers: Option<WorkerPool>,
     pub pools: Arc<DevicePools>,
     pub memory_report_callbacks: Vec<DeviceMemoryReportCallback>,
     pub disable_pipeline_binary_internal_cache: bool,
@@ -16942,7 +17032,7 @@ impl VrooomDevice {
             protected_queue,
             cp_shared,
             cp_thread: Some(cp_thread),
-            _workers: workers,
+            _workers: Some(workers),
             pools,
             memory_report_callbacks: Vec::new(),
             disable_pipeline_binary_internal_cache: false,
@@ -16962,6 +17052,9 @@ impl Drop for VrooomDevice {
         if let Some(h) = self.cp_thread.take() {
             let _ = h.join();
         }
+        // Join all scheduler workers BEFORE advancing JIT retirement epochs so no worker
+        // can still be executing retired shader/sampler machine code when slabs unmap.
+        drop(self._workers.take());
         // Release hot shader/sampler caches and advance double-buffered retirement epochs
         // so all JIT slabs unmap cleanly on device destruction.
         self.cp_shared.sampler_cache.advance_epoch();

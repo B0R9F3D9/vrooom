@@ -93,7 +93,9 @@ pub(super) fn default_producer_socket_path() -> String {
 
 enum SmbBacking {
     Mmap { ptr: *mut u8, len: usize },
-    Emulated { buf: Vec<u8> },
+    /// 4-byte-aligned interior-mutable emulation buffer (`UnsafeCell<u32>`) so `&AtomicU32` /
+    /// `&AtomicU16` headers and `*mut u8` payload writes have neither alignment nor aliasing UB.
+    Emulated { buf: Box<[core::cell::UnsafeCell<u32>]> },
 }
 
 // SAFETY: SmbBacking is owned exclusively by the single VROOOM-Trace thread.
@@ -153,6 +155,18 @@ impl SmbPool {
             }
             return None;
         }
+        // Reject unsealed memfds that could be ftruncate-shrunk by a peer (SIGBUS on access).
+        // Non-memfd descriptors (e.g. Android ashmem) return -1/EINVAL from F_GET_SEALS.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            if seals >= 0 && (seals & libc::F_SEAL_SHRINK) == 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+                return None;
+            }
+        }
         let total_size = st.st_size as usize;
         if total_size < page_size || total_size > 64 * 1024 * 1024 {
             unsafe {
@@ -197,10 +211,12 @@ impl SmbPool {
         let page_size = (page_size / 4096) * 4096;
         let num_pages = 16;
         let chunk_size = (page_size - PAGE_HEADER_SIZE) & !3usize;
+        let words = (num_pages * page_size) / 4;
+        let buf: Box<[core::cell::UnsafeCell<u32>]> = (0..words)
+            .map(|_| core::cell::UnsafeCell::new(0u32))
+            .collect();
         Self {
-            backing: SmbBacking::Emulated {
-                buf: vec![0u8; num_pages * page_size],
-            },
+            backing: SmbBacking::Emulated { buf },
             page_size,
             num_pages,
             chunk_size,
@@ -522,9 +538,17 @@ impl ActiveInstance {
             if c.packet_count > 0 {
                 pending_moves.push(smb.release_chunk_complete(c));
             } else {
-                // Release empty chunk by returning page to free.
+                // Release empty chunk via CAS so we never overwrite a page concurrently scraped by traced.
+                let div1_writing =
+                    (PAGE_LAYOUT_DIV1 << PAGE_LAYOUT_SHIFT) | CHUNK_STATE_BEING_WRITTEN;
+                let div1_free = (PAGE_LAYOUT_DIV1 << PAGE_LAYOUT_SHIFT) | CHUNK_STATE_FREE;
                 let bm = smb.page_bitmap(c.page_idx);
-                bm.store(0, Ordering::Release);
+                let _ = bm.compare_exchange(
+                    div1_writing,
+                    div1_free,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
             }
         }
     }
@@ -1110,13 +1134,15 @@ impl TracedClient {
                 iov_base: tmp.as_mut_ptr() as *mut libc::c_void,
                 iov_len: tmp.len(),
             };
-            // Control buffer for up to 4 SCM_RIGHTS FDs.
-            let mut cmsg_buf = [0u8; 128];
+            // Control buffer for up to 4 SCM_RIGHTS FDs, properly aligned for `libc::cmsghdr`.
+            #[repr(C, align(16))]
+            struct AlignedCmsgBuf([u8; 128]);
+            let mut cmsg_buf = AlignedCmsgBuf([0u8; 128]);
             let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
-            msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = cmsg_buf.len() as _;
+            msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
+            msg.msg_controllen = cmsg_buf.0.len() as _;
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let recv_flags = libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT;
@@ -1125,6 +1151,9 @@ impl TracedClient {
 
             let n = unsafe { libc::recvmsg(self.fd, &mut msg, recv_flags) };
             if n > 0 {
+                const MAX_RX_FDS: usize = 8;
+                const MAX_RX_BUF: usize = MAX_IPC_FRAME_SIZE * 2;
+                let ctrunc = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
                 // Extract any SCM_RIGHTS FDs attached to this message.
                 unsafe {
                     let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -1145,13 +1174,25 @@ impl TracedClient {
                                         core::mem::size_of::<RawFd>(),
                                     );
                                     if rfd >= 0 {
-                                        self.rx_fds.push_back(rfd);
+                                        if ctrunc || self.rx_fds.len() >= MAX_RX_FDS {
+                                            libc::close(rfd);
+                                        } else {
+                                            self.rx_fds.push_back(rfd);
+                                        }
                                     }
                                 }
                             }
                         }
                         cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
                     }
+                }
+                if ctrunc || self.rx_buf.len().saturating_add(n as usize) > MAX_RX_BUF {
+                    let had_active = !self.instances.is_empty();
+                    self.disconnect();
+                    if had_active {
+                        events.push(IpcEvent::StateChanged);
+                    }
+                    return;
                 }
                 self.rx_buf.extend_from_slice(&tmp[..n as usize]);
             } else if n == 0 {
@@ -1307,7 +1348,8 @@ impl TracedClient {
                                 }
                             }
                         }
-                        if !mname.is_empty() {
+                        const MAX_IPC_METHODS: usize = 128;
+                        if !mname.is_empty() && self.methods.len() < MAX_IPC_METHODS {
                             self.methods.insert(mname, mid);
                         }
                     }
@@ -1409,6 +1451,20 @@ impl TracedClient {
                 }
             }
         }
+        // Flush/drop any active chunks pointing into the old SMB BEFORE replacing `self.smb`,
+        // otherwise a smaller replacement memfd would cause OOB writes on stale `page_idx`s.
+        if let Some(ref old_smb) = self.smb {
+            for inst in &mut self.instances {
+                inst.flush_chunk(old_smb, &mut self.pending_moves);
+                inst.needs_preamble = true;
+            }
+        } else {
+            for inst in &mut self.instances {
+                inst.chunk = None;
+                inst.needs_preamble = true;
+            }
+        }
+        self.pending_moves.clear();
         if self.use_shmem_emulation {
             self.smb = Some(SmbPool::emulated(page_size_kb));
         } else if let Some(fd) = self.rx_fds.pop_front() {
@@ -1450,10 +1506,18 @@ impl TracedClient {
             }
         };
 
-        // Remove any stale entry with same instance_id.
+        // Release any active SMB chunk on a stale duplicate instance before removing it.
+        if let Some(ref smb) = self.smb {
+            for inst in &mut self.instances {
+                if inst.instance_id == instance_id {
+                    inst.flush_chunk(smb, &mut self.pending_moves);
+                }
+            }
+        }
         self.instances.retain(|i| i.instance_id != instance_id);
 
-        if level != TraceLevel::Off {
+        const MAX_ACTIVE_INSTANCES: usize = 64;
+        if level != TraceLevel::Off && self.instances.len() < MAX_ACTIVE_INSTANCES {
             let writer_id = self.alloc_writer_id();
             let mut reg = PbBuf::with_capacity(16);
             reg.write_uint32(1, writer_id as u32);
@@ -1801,5 +1865,64 @@ mod tests {
         pb3.write_str(2, "vrooom.verbose");
         let f_all = TrackEventFilter::parse(pb3.as_slice());
         assert_eq!(f_all.effective_level(None), TraceLevel::All);
+    }
+
+    #[test]
+    fn duplicate_setup_tracing_clears_active_chunks_and_emulated_smb_is_safe() {
+        // P1 & P2 regression: replacing SMB while an instance has an open chunk must flush/clear
+        // `inst.chunk` so subsequent writes acquire from the new SMB cleanly.
+        let mut client = TracedClient::new("/nonexistent".into(), None);
+        client.use_shmem_emulation = true;
+        let mut cfg = PbBuf::with_capacity(16);
+        cfg.write_uint32(1, 4); // 4 KiB pages
+        client.handle_setup_tracing(cfg.as_slice());
+        client.instances.push(ActiveInstance::new(
+            1,
+            DataSourceKind::TrackEvent,
+            0,
+            1,
+            TraceLevel::Tile,
+        ));
+        let mut pkt = PbBuf::with_capacity(32);
+        pkt.write_uint64(8, 12345);
+        client.write_packet_to_kind(DataSourceKind::TrackEvent, TraceLevel::Tile, &pkt);
+        assert!(client.instances[0].chunk.is_some());
+
+        // Second SetupTracing with a new page size must clear active chunk & pending_moves.
+        let mut cfg2 = PbBuf::with_capacity(16);
+        cfg2.write_uint32(1, 8);
+        client.handle_setup_tracing(cfg2.as_slice());
+        assert!(client.instances[0].chunk.is_none());
+        assert!(client.instances[0].needs_preamble);
+        assert!(client.pending_moves.is_empty());
+
+        client.write_packet_to_kind(DataSourceKind::TrackEvent, TraceLevel::Tile, &pkt);
+        assert!(client.instances[0].chunk.is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn smb_from_fd_rejects_unsealed_memfd_and_accepts_shrink_sealed() {
+        // P4 regression: unsealed memfd could be shrunk by peer causing SIGBUS.
+        let cname = CString::new("vrooom_test_smb").unwrap();
+        let fd_unsealed =
+            unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(fd_unsealed >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd_unsealed, 16384) }, 0);
+        assert!(
+            SmbPool::from_fd(fd_unsealed, 4).is_none(),
+            "unsealed memfd without F_SEAL_SHRINK must be rejected"
+        );
+
+        let fd_sealed =
+            unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(fd_sealed >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd_sealed, 16384) }, 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd_sealed, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) },
+            0
+        );
+        let pool = SmbPool::from_fd(fd_sealed, 4);
+        assert!(pool.is_some(), "F_SEAL_SHRINK memfd must be accepted");
     }
 }

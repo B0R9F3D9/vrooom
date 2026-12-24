@@ -953,9 +953,9 @@ impl JitArenaPool {
     /// Advance the double-buffered retirement epoch (call at quiescent `wait_all_idle` points),
     /// freeing leases retired in the previous epoch and reclaiming any emptied slabs.
     pub fn advance_epoch(&self) {
-        let next = self.retire_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let drain_idx = (next & 1) as usize;
         let to_drop = if let Ok(mut bins) = self.retire_bins.lock() {
+            let next = self.retire_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let drain_idx = (next & 1) as usize;
             core::mem::take(&mut bins[drain_idx])
         } else {
             Vec::new()

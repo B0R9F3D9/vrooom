@@ -1191,7 +1191,10 @@ unsafe fn sample_single_mip_wave_impl<
         return;
     }
     let samp = &*r.samp;
-    let (base_ptr, mw, mh, stride) = wave_level_info(img, 0, 0);
+    let Some((base_ptr, mw, mh, stride)) = wave_level_info(img, 0, 0) else {
+        fill_wave_default(req);
+        return;
+    };
     let au = samp.address_u;
     let av = samp.address_v;
     let border_u32 = if ADDR == ADDR_CLAMP_BORDER {
@@ -1251,7 +1254,9 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
     };
 
     if plan.uniform && (!MIP_LINEAR || !plan.any_blend) {
-        let (bp, mw, mh, st) = wave_level_info(img, plan.u_m0, layer);
+        let Some((bp, mw, mh, st)) = wave_level_info(img, plan.u_m0, layer) else {
+            return;
+        };
         let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
         match (plan.u_lin, pow2) {
             (true, true) => run_single_level_wave::<S, F, true, ADDR_REPEAT, true>(
@@ -1279,8 +1284,12 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
     let full = ((1u32 << qpv) - 1) as u16;
 
     if plan.uniform {
-        let (bp0, mw0, mh0, st0) = wave_level_info(img, plan.u_m0, layer);
-        let (bp1, mw1, mh1, st1) = wave_level_info(img, plan.u_m1, layer);
+        let (Some((bp0, mw0, mh0, st0)), Some((bp1, mw1, mh1, st1))) = (
+            wave_level_info(img, plan.u_m0, layer),
+            wave_level_info(img, plan.u_m1, layer),
+        ) else {
+            return;
+        };
         let pow2 = ADDR == ADDR_REPEAT
             && (mw0 & (mw0 - 1)) == 0
             && (mh0 & (mh0 - 1)) == 0
@@ -1353,7 +1362,9 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
         }
         let uv = S::f32s::from_slice(simd, &u_rep[..w]);
         let vv = S::f32s::from_slice(simd, &v_rep[..w]);
-        let (bp0, mw0, mh0, st0) = wave_level_info(img, plan.m0[q], layer);
+        let Some((bp0, mw0, mh0, st0)) = wave_level_info(img, plan.m0[q], layer) else {
+            continue;
+        };
         let c0 = if plan.lin[q] {
             sample_level_vec::<S, F, true, ADDR, false>(
                 simd, bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
@@ -1364,7 +1375,9 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
             )
         };
         let res = if MIP_LINEAR && plan.m0[q] != plan.m1[q] {
-            let (bp1, mw1, mh1, st1) = wave_level_info(img, plan.m1[q], layer);
+            let Some((bp1, mw1, mh1, st1)) = wave_level_info(img, plan.m1[q], layer) else {
+                continue;
+            };
             let c1 = if plan.lin[q] {
                 sample_level_vec::<S, F, true, ADDR, false>(
                     simd, bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
@@ -1697,7 +1710,10 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
         } else {
             plan.u_m0
         };
-        let (_, mw, mh, _) = wave_level_info(img, max_mip_used, common_face);
+        let Some((_, mw, mh, _)) = wave_level_info(img, max_mip_used, common_face) else {
+            sample_wave_fallback_nonuniform(req);
+            return;
+        };
         if !cube_wave_all_interior(cu.as_ptr(), cv.as_ptr(), n_lanes, qmask, mw.min(mh)) {
             sample_wave_fallback_nonuniform(req);
             return;

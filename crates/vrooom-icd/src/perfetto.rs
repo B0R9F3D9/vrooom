@@ -566,22 +566,35 @@ mod imp {
 
     #[cfg(unix)]
     static MSG_QUEUE: OnceLock<MsgQueue> = OnceLock::new();
+    static WRITER_ALIVE: AtomicBool = AtomicBool::new(false);
+    static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+    const MAX_MSG_QUEUE: usize = 4096;
 
     #[cfg(unix)]
     fn create_wake_pipe() -> Option<(RawFd, RawFd)> {
+        // Use a non-blocking CLOEXEC AF_UNIX datagram socketpair so wake writes can pass
+        // `MSG_NOSIGNAL` and never trigger fatal `SIGPIPE` if the reader side has closed.
         let mut fds = [-1 as RawFd; 2];
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let rc = unsafe {
-            let r = libc::pipe(fds.as_mut_ptr());
+            let r = libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr());
             if r == 0 {
                 for fd in fds {
                     let fl = libc::fcntl(fd, libc::F_GETFL);
                     if fl >= 0 {
                         libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
                     }
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    libc::fcntl(fd, libc::FD_CLOEXEC, 1);
                 }
             }
             r
@@ -596,18 +609,31 @@ mod imp {
     #[cfg(unix)]
     #[inline]
     fn send_msg(msg: WriterMsg) {
+        if !WRITER_ALIVE.load(Ordering::Acquire) {
+            return;
+        }
         let Some(q) = MSG_QUEUE.get() else {
             return;
         };
         if let Ok(mut g) = q.queue.lock() {
+            if !WRITER_ALIVE.load(Ordering::Acquire) {
+                return;
+            }
+            if matches!(msg, WriterMsg::Chunk(_)) && g.len() >= MAX_MSG_QUEUE {
+                return;
+            }
             g.push_back(msg);
         } else {
             return;
         }
         if !q.wake_pending.swap(true, Ordering::AcqRel) {
             let b = 1u8;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = libc::MSG_DONTWAIT;
             unsafe {
-                let _ = libc::write(q.wake_w, &b as *const u8 as *const libc::c_void, 1);
+                let _ = libc::send(q.wake_w, &b as *const u8 as *const libc::c_void, 1, flags);
             }
         }
     }
@@ -619,7 +645,14 @@ mod imp {
         }
         let mut buf = [0u8; 64];
         loop {
-            let n = unsafe { libc::read(wake_r, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            let n = unsafe {
+                libc::recv(
+                    wake_r,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
             if n <= 0 {
                 break;
             }
@@ -661,8 +694,9 @@ mod imp {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        unsafe {
-            libc::clock_gettime(clock_id, &mut ts);
+        let rc = unsafe { libc::clock_gettime(clock_id, &mut ts) };
+        if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+            return 0;
         }
         (ts.tv_sec as u64)
             .saturating_mul(1_000_000_000)
@@ -732,9 +766,16 @@ mod imp {
                         libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC)
                     };
                     if fd >= 0 {
-                        let _ =
-                            MARKER_FD.compare_exchange(-2, fd, Ordering::AcqRel, Ordering::Relaxed);
-                        return MARKER_FD.load(Ordering::Acquire);
+                        match MARKER_FD.compare_exchange(-2, fd, Ordering::AcqRel, Ordering::Acquire)
+                        {
+                            Ok(_) => return fd,
+                            Err(existing) => {
+                                unsafe {
+                                    libc::close(fd);
+                                }
+                                return existing;
+                            }
+                        }
                     }
                 }
             }
@@ -1476,12 +1517,35 @@ mod imp {
     }
 
     #[cfg(unix)]
+    struct WriterAliveGuard {
+        wake_r: RawFd,
+    }
+
+    #[cfg(unix)]
+    impl Drop for WriterAliveGuard {
+        fn drop(&mut self) {
+            WRITER_ALIVE.store(false, Ordering::Release);
+            update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
+            // Drain any pending Sync waiters so callers never deadlock if the trace thread exits.
+            if let Some(q) = MSG_QUEUE.get() {
+                if let Ok(mut g) = q.queue.lock() {
+                    g.clear();
+                }
+            }
+            unsafe {
+                libc::close(self.wake_r);
+            }
+        }
+    }
+
+    #[cfg(unix)]
     fn coordinator_loop_unix(
         wake_r: RawFd,
         file_cfg: Option<(String, TraceLevel, u64)>,
         enable_system_traced: bool,
         env_level_cap: Option<TraceLevel>,
     ) {
+        let _alive_guard = WriterAliveGuard { wake_r };
         let pid = current_pid();
         let proc_name = process_name();
         let mut file_sink = file_cfg
@@ -1717,9 +1781,6 @@ mod imp {
                                     &mut pkt,
                                 )
                             {
-                                unsafe {
-                                    libc::close(wake_r);
-                                }
                                 return;
                             }
                             if let Some(ref mut tc) = traced {
@@ -1739,10 +1800,6 @@ mod imp {
                     }
                 }
             }
-        }
-
-        unsafe {
-            libc::close(wake_r);
         }
     }
 
@@ -1786,6 +1843,9 @@ mod imp {
     }
 
     extern "C" fn atexit_shutdown() {
+        if SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
+            return;
+        }
         flush_current_thread();
         send_msg(WriterMsg::Shutdown);
         if let Some(jm) = WRITER_JOIN.get() {
@@ -1796,6 +1856,14 @@ mod imp {
             }
         }
     }
+
+    // Use ELF `.fini_array` on Linux/Android so shutdown runs cleanly on BOTH `dlclose`
+    // (when the Vulkan loader unloads `libvulkan_vrooom.so`) and normal process exit,
+    // avoiding dangling `libc::atexit` callbacks after `dlclose`.
+    #[used]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[link_section = ".fini_array"]
+    static VROOOM_PERFETTO_FINI: extern "C" fn() = atexit_shutdown;
 
     fn parse_env_trace_level() -> Option<TraceLevel> {
         let raw = std::env::var("VROOOM_TRACE_LEVEL").ok()?;
@@ -1866,11 +1934,20 @@ mod imp {
                 if let Some((_, lvl, _)) = file_cfg {
                     update_global_enable_flags(lvl, TraceLevel::Off, false);
                 }
+                WRITER_ALIVE.store(true, Ordering::Release);
                 let handle = thread::Builder::new()
                     .name("VROOOM-Trace".into())
                     .spawn(move || coordinator_loop_unix(wake_r, file_cfg, enable_sys, env_lvl))
                     .ok();
+                if handle.is_none() {
+                    WRITER_ALIVE.store(false, Ordering::Release);
+                    update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
+                    unsafe {
+                        libc::close(wake_r);
+                    }
+                }
                 let _ = WRITER_JOIN.set(Mutex::new(handle));
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 unsafe {
                     libc::atexit(atexit_shutdown);
                 }
@@ -1948,7 +2025,7 @@ mod imp {
 
     pub fn sync_writer() {
         flush_current_thread();
-        if !enabled() {
+        if !enabled() || !WRITER_ALIVE.load(Ordering::Acquire) {
             return;
         }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
@@ -2288,9 +2365,14 @@ mod imp {
         let smb_len = page_size * num_pages;
         let memfd = unsafe {
             let name = b"vrooom_test_smb\0";
-            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), 0u32) as RawFd;
+            let fd = libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            ) as RawFd;
             assert!(fd >= 0, "memfd_create failed");
             assert_eq!(libc::ftruncate(fd, smb_len as libc::off_t), 0);
+            assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK), 0);
             fd
         };
         let server_smb_ptr = unsafe {
@@ -2346,13 +2428,15 @@ mod imp {
                 iov_base: wire.as_mut_ptr() as *mut libc::c_void,
                 iov_len: wire.len(),
             };
-            let mut cmsg_buf = [0u8; 64];
+            #[repr(C, align(16))]
+            struct AlignedCmsg([u8; 64]);
+            let mut cmsg_buf = AlignedCmsg([0u8; 64]);
             let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             if let Some(sfd) = attach_fd {
                 unsafe {
-                    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+                    msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
                     msg.msg_controllen = libc::CMSG_SPACE(core::mem::size_of::<RawFd>() as u32) as _;
                     let cmsg = libc::CMSG_FIRSTHDR(&msg);
                     (*cmsg).cmsg_level = libc::SOL_SOCKET;

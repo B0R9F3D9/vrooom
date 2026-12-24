@@ -187,6 +187,8 @@ pub const SAMPLE_FLAG_HAS_SAMPLE: u32 = 1 << 12;
 pub const SAMPLE_FLAG_DYN_COMP: u32 = 1 << 11;
 pub const SAMPLE_FLAG_DYN_OFFSET: u32 = 1 << 14;
 pub const SAMPLE_FLAG_CONST_OFFSETS: u32 = 1 << 15;
+/// For `OpImageTexelPointer`: request a 64-bit (8-byte) texel pointer instead of 32-bit (4-byte).
+pub const SAMPLE_FLAG_TEXEL_64BIT: u32 = 1 << 16;
 
 // ============================================================================
 // IEEE-754 Half-Float (f16) & Packed Format Conversions

@@ -75,7 +75,8 @@ use crate::texture::{
     SAMPLE_FLAG_BIAS, SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_CONST_OFFSETS, SAMPLE_FLAG_DIM_1D,
     SAMPLE_FLAG_DIM_3D, SAMPLE_FLAG_DIM_BUFFER, SAMPLE_FLAG_DIM_CUBE, SAMPLE_FLAG_DREF,
     SAMPLE_FLAG_DYN_COMP, SAMPLE_FLAG_DYN_OFFSET, SAMPLE_FLAG_EXPLICIT_LOD, SAMPLE_FLAG_HAS_GRAD,
-    SAMPLE_FLAG_HAS_MIN_LOD, SAMPLE_FLAG_HAS_SAMPLE, SAMPLE_FLAG_UNIFORM_LOD_OFFSET,
+    SAMPLE_FLAG_HAS_MIN_LOD, SAMPLE_FLAG_HAS_SAMPLE, SAMPLE_FLAG_TEXEL_64BIT,
+    SAMPLE_FLAG_UNIFORM_LOD_OFFSET,
 };
 
 #[derive(Debug)]
@@ -1444,19 +1445,23 @@ fn coalesce_straight_line_blocks(func: &mut SpirvFunction) {
 }
 
 fn compute_next_spirv_id(spv: &SpirvModule) -> u32 {
-    let mut next_id = spv.header.bound.max(1);
+    let mut next_id = if spv.header.bound == u32::MAX {
+        1
+    } else {
+        spv.header.bound.max(1)
+    };
     for &id in spv
         .types
         .keys()
         .chain(spv.consts.keys())
         .chain(spv.global_vars.keys())
     {
-        next_id = next_id.max(id + 1);
+        next_id = next_id.max(id.saturating_add(1));
     }
     for f in spv.functions.values() {
-        next_id = next_id.max(f.id + 1);
+        next_id = next_id.max(f.id.saturating_add(1));
         for &(_, pid) in &f.params {
-            next_id = next_id.max(pid + 1);
+            next_id = next_id.max(pid.saturating_add(1));
         }
         for v in &f.local_vars {
             next_id = next_id.max(v.id.saturating_add(1));
@@ -6275,6 +6280,8 @@ enum PtrVal {
         pointee_ty: u32,
         matrix_stride: u32,
         row_major: bool,
+        /// True when derived from `OpImageTexelPointer` (forbids `OpPtrAccessChain` even after `OpCopyObject`).
+        is_image: bool,
     },
     /// Pointer to a `Function`/`Private` `OpTypeRayQueryKHR` scalar or array.
     RayQuery {
@@ -6583,6 +6590,8 @@ struct WaveLowerer<'a> {
     #[cfg(feature = "hardened")]
     loop_fuel_var: Variable,
     cf_depth: u32,
+    region_depth: u32,
+    region_active: HashSet<u32>,
     any_lane_killed_or_returned: bool,
     callee_early_returned: bool,
     early_exit_events: u32,
@@ -6704,6 +6713,8 @@ impl<'a> WaveLowerer<'a> {
         if has_barrier_coroutine {
             spill_candidates.push((exec_mask_var, types::I32X4, SpillPolicy::Always));
             spill_candidates.push((alive_mask_var, types::I32X4, SpillPolicy::Always));
+            #[cfg(feature = "hardened")]
+            spill_candidates.push((loop_fuel_var, types::I32, SpillPolicy::Always));
         }
 
         // Lay out all StorageClass::Workgroup (shared / LDS) variables deterministically.
@@ -6854,6 +6865,8 @@ impl<'a> WaveLowerer<'a> {
             #[cfg(feature = "hardened")]
             loop_fuel_var,
             cf_depth: 0,
+            region_depth: 0,
+            region_active: HashSet::new(),
             any_lane_killed_or_returned: false,
             callee_early_returned: false,
             early_exit_events: 0,
@@ -9472,7 +9485,19 @@ impl<'a> WaveLowerer<'a> {
             let mut union_spills: Vec<(Variable, types::Type, u32)> = Vec::new();
             let mut per_barrier_spills: Vec<Vec<(Variable, types::Type, u32)>> =
                 vec![Vec::new(); n_bar];
-            self.spill_next_off = (self.ray_query_spill_bytes + 15) & !15;
+            const MAX_SPILL_FRAME_BYTES: u32 = 16 * 1024 * 1024;
+            self.spill_next_off = self
+                .ray_query_spill_bytes
+                .checked_add(15)
+                .map(|v| v & !15)
+                .ok_or_else(|| {
+                    CompileError::Unsupported("barrier coroutine spill frame size overflow".into())
+                })?;
+            if self.spill_next_off > MAX_SPILL_FRAME_BYTES {
+                return Err(CompileError::Unsupported(
+                    "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                ));
+            }
 
             if n_bar > 0 {
                 let mut seen_vars: std::collections::HashSet<u32> =
@@ -9529,9 +9554,27 @@ impl<'a> WaveLowerer<'a> {
                     } else {
                         (4u32, 4u32)
                     };
-                    self.spill_next_off = (self.spill_next_off + align - 1) & !(align - 1);
-                    let off = self.spill_next_off;
-                    self.spill_next_off += sz;
+                    let aligned = self
+                        .spill_next_off
+                        .checked_add(align - 1)
+                        .map(|v| v & !(align - 1))
+                        .ok_or_else(|| {
+                            CompileError::Unsupported(
+                                "barrier coroutine spill frame size overflow".into(),
+                            )
+                        })?;
+                    let next_off = aligned.checked_add(sz).ok_or_else(|| {
+                        CompileError::Unsupported(
+                            "barrier coroutine spill frame size overflow".into(),
+                        )
+                    })?;
+                    if next_off > MAX_SPILL_FRAME_BYTES {
+                        return Err(CompileError::Unsupported(
+                            "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                        ));
+                    }
+                    self.spill_next_off = next_off;
+                    let off = aligned;
                     union_spills.push((var, vty, off));
                     for bi in live_bars {
                         per_barrier_spills[bi].push((var, vty, off));
@@ -9540,9 +9583,13 @@ impl<'a> WaveLowerer<'a> {
             }
 
             // 1. strip_init_blk: zero-initialize ONLY variables actually spilled across >= 1 barrier
-            //    (excluding exec/alive masks) so every spilled var is initialized along every path.
+            //    (excluding exec/alive masks & hardened loop_fuel_var) so every spilled var is initialized along every path.
             self.fb.switch_to_block(strip_init_blk);
             for &(var, vty, _) in &union_spills {
+                #[cfg(feature = "hardened")]
+                if var == self.loop_fuel_var {
+                    continue;
+                }
                 if var != self.exec_mask_var && var != self.alive_mask_var {
                     let z = self.zero_vec(vty);
                     self.fb.def_var(var, z);
@@ -10091,9 +10138,10 @@ impl<'a> WaveLowerer<'a> {
                             {
                                 (bb, ee)
                             } else {
+                                // Never synthesize unbounded `[0, u64::MAX]` bounds for a
+                                // bounded-pointer OpPhi; reject out-of-bounds cleanly.
                                 let z = self.fb.ins().iconst(types::I64, 0);
-                                let m = self.fb.ins().iconst(types::I64, -1i64);
-                                ([z; 4], [m; 4])
+                                ([z; 4], [z; 4])
                             }
                         } else {
                             let z = self.fb.ins().iconst(types::I64, 0);
@@ -10311,17 +10359,41 @@ impl<'a> WaveLowerer<'a> {
         loop_ctx: Option<LoopCtx>,
         switch_ctx: Option<&SwitchCtx>,
     ) -> Result<(), CompileError> {
+        const MAX_REGION_DEPTH: u32 = 64;
+        if self.region_depth >= MAX_REGION_DEPTH {
+            return Err(CompileError::Unsupported(
+                "control-flow region nesting exceeds maximum depth (64)".into(),
+            ));
+        }
+        self.region_depth += 1;
+        let mut entered: Vec<u32> = Vec::new();
+        let res = self.emit_region_inner(start_label, stop_label, loop_ctx, switch_ctx, &mut entered);
+        for lbl in entered {
+            self.region_active.remove(&lbl);
+        }
+        self.region_depth -= 1;
+        res
+    }
+
+    fn emit_region_inner(
+        &mut self,
+        start_label: u32,
+        stop_label: Option<u32>,
+        loop_ctx: Option<LoopCtx>,
+        switch_ctx: Option<&SwitchCtx>,
+        entered: &mut Vec<u32>,
+    ) -> Result<(), CompileError> {
         let mut cur_label = start_label;
-        let mut visited: HashSet<u32> = HashSet::new();
         loop {
             if Some(cur_label) == stop_label {
                 return Ok(());
             }
-            if !visited.insert(cur_label) {
+            if !self.region_active.insert(cur_label) {
                 return Err(CompileError::Unsupported(format!(
                     "unstructured CFG cycle at block %{cur_label}"
                 )));
             }
+            entered.push(cur_label);
             let &blk = self
                 .blocks_by_label
                 .get(&cur_label)
@@ -11772,6 +11844,7 @@ impl<'a> WaveLowerer<'a> {
                             pointee_ty,
                             matrix_stride: 0,
                             row_major: false,
+                            is_image: false,
                         });
                     }
                 }
@@ -11800,6 +11873,7 @@ impl<'a> WaveLowerer<'a> {
                                 pointee_ty,
                                 matrix_stride: 0,
                                 row_major: false,
+                                is_image: false,
                             });
                         }
                     }
@@ -11954,6 +12028,7 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 matrix_stride,
                 row_major,
+                is_image,
             } => {
                 let mut new_addrs = addrs;
                 for lane in 0..4 {
@@ -11977,6 +12052,7 @@ impl<'a> WaveLowerer<'a> {
                     pointee_ty,
                     matrix_stride,
                     row_major,
+                    is_image,
                 }
             }
             PtrVal::Builtin {
@@ -12208,17 +12284,21 @@ impl<'a> WaveLowerer<'a> {
                 addrs,
                 bounds,
                 pointee_ty,
+                is_image,
                 ..
             } => {
                 // Vulkan §16.1 forbids OpPtrAccessChain on Image texel pointers (which carry
-                // single-texel bounds). Rejecting here closes arbitrary host R/W without BDA.
-                if matches!(
-                    self.spv.types.get(&base_ptr_ty),
-                    Some(SpirvType::Pointer {
-                        storage_class: StorageClass::Image,
-                        ..
-                    })
-                ) {
+                // single-texel bounds). Check both the provenance flag and SPIR-V type so
+                // OpCopyObject / OpSelect cannot launder an image texel pointer.
+                if *is_image
+                    || matches!(
+                        self.spv.types.get(&base_ptr_ty),
+                        Some(SpirvType::Pointer {
+                            storage_class: StorageClass::Image,
+                            ..
+                        })
+                    )
+                {
                     return Err(CompileError::Unsupported(
                         "OpPtrAccessChain is not allowed on StorageClass::Image pointers".into(),
                     ));
@@ -17105,6 +17185,7 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 matrix_stride,
                 row_major,
+                is_image: _,
             } => {
                 let raw_vals = [
                     self.fb.use_var(addrs[0]),
@@ -19383,6 +19464,7 @@ impl<'a> WaveLowerer<'a> {
                         pointee_ty,
                         matrix_stride: 0,
                         row_major: false,
+                        is_image: false,
                     },
                 );
                 self.define_ssa(rid, rt, SimdVal::Vector(addrs.to_vec()));
@@ -20096,11 +20178,10 @@ impl<'a> WaveLowerer<'a> {
                                     self.new_opt_tracked_var(types::I64, blended_addrs[2]),
                                     self.new_opt_tracked_var(types::I64, blended_addrs[3]),
                                 ];
-                                let bounds_vars = if bt.is_some() || bf.is_some() {
-                                    let z = self.fb.ins().iconst(types::I64, 0);
-                                    let m = self.fb.ins().iconst(types::I64, -1i64);
-                                    let (bt_lo, bt_hi) = bt.unwrap_or(([z; 4], [m; 4]));
-                                    let (bf_lo, bf_hi) = bf.unwrap_or(([z; 4], [m; 4]));
+                                // Only keep static bounds when BOTH arms are bounded; never
+                                // synthesize `[0, u64::MAX]` for an unbounded BDA arm (which
+                                // would bypass `hardened_check_bda`).
+                                let bounds_vars = if let (Some((bt_lo, bt_hi)), Some((bf_lo, bf_hi))) = (bt, bf) {
                                     let blo = self.masked_select_slice(c, &bt_lo, &bf_lo);
                                     let bhi = self.masked_select_slice(c, &bt_hi, &bf_hi);
                                     Some((
@@ -20120,6 +20201,8 @@ impl<'a> WaveLowerer<'a> {
                                 } else {
                                     None
                                 };
+                                let either_image = matches!(pt, PtrVal::RawAddr { is_image: true, .. })
+                                    || matches!(pf, PtrVal::RawAddr { is_image: true, .. });
                                 self.ptrs.insert(
                                     rid,
                                     PtrVal::RawAddr {
@@ -20128,6 +20211,7 @@ impl<'a> WaveLowerer<'a> {
                                         pointee_ty,
                                         matrix_stride: 0,
                                         row_major: false,
+                                        is_image: either_image,
                                     },
                                 );
                                 self.define_ssa(rid, rt, SimdVal::Vector(blended_addrs));
@@ -20371,9 +20455,37 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::Bitcast => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+                let src_ty_id = self.value_type_id(ops[2]).unwrap_or(0);
+                #[cfg(feature = "hardened")]
+                {
+                    // Prevent leaking raw host virtual addresses from non-BDA pointers
+                    // (`StorageBuffer`, `Workgroup`, `Image`, etc.) via OpBitcast.
+                    let src_is_non_bda_ptr = matches!(
+                        self.spv.types.get(&src_ty_id),
+                        Some(SpirvType::Pointer { storage_class, .. })
+                            if *storage_class != StorageClass::PhysicalStorageBuffer
+                    ) || (self.ptrs.contains_key(&ops[2])
+                        && !matches!(
+                            self.spv.types.get(&src_ty_id),
+                            Some(SpirvType::Pointer {
+                                storage_class: StorageClass::PhysicalStorageBuffer,
+                                ..
+                            })
+                        ));
+                    if src_is_non_bda_ptr
+                        && !matches!(
+                            self.spv.types.get(&rt),
+                            Some(SpirvType::Pointer { storage_class, .. })
+                                if *storage_class != StorageClass::PhysicalStorageBuffer
+                        )
+                    {
+                        return Err(CompileError::Unsupported(
+                            "hardened: OpBitcast cannot expose non-BDA pointer addresses".into(),
+                        ));
+                    }
+                }
                 let src = self.eval_val(ops[2])?.as_components();
                 let dst_tys = self.type_component_types(rt);
-                let src_ty_id = self.value_type_id(ops[2]).unwrap_or(0);
                 let (src_elem_ty, src_cnt) = match self.spv.types.get(&src_ty_id) {
                     Some(SpirvType::Vector { elem_ty, count }) => (*elem_ty, *count as usize),
                     _ => (src_ty_id, 1usize),
@@ -20437,6 +20549,13 @@ impl<'a> WaveLowerer<'a> {
                     };
                     SimdVal::Vector(vec![lo_out, hi_out])
                 } else if needs_repack {
+                    if src_cnt.saturating_mul(src_ebytes as usize) > 64
+                        || dst_cnt.saturating_mul(dst_ebytes as usize) > 64
+                    {
+                        return Err(CompileError::Unsupported(
+                            "OpBitcast repack operand exceeds 64-byte scratch limit".into(),
+                        ));
+                    }
                     // General packed/narrow/f16 bitcast via per-lane scratch memory roundtrip!
                     let base_ptr = self
                         .fb
@@ -20507,8 +20626,25 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::CopyObject | Op::CopyLogical => {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
-                if matches!(self.spv.types.get(&rt), Some(SpirvType::Pointer { .. })) {
+                if let Some(SpirvType::Pointer {
+                    storage_class: dst_sc,
+                    ..
+                }) = self.spv.types.get(&rt)
+                {
+                    let dst_sc = *dst_sc;
                     if let Ok(p) = self.resolve_ptr(ops[2]) {
+                        let src_ty = self.value_type_id(ops[2]).unwrap_or(0);
+                        if let Some(SpirvType::Pointer {
+                            storage_class: src_sc,
+                            ..
+                        }) = self.spv.types.get(&src_ty)
+                        {
+                            if *src_sc != dst_sc {
+                                return Err(CompileError::Unsupported(
+                                    "OpCopyObject cannot change pointer StorageClass".into(),
+                                ));
+                            }
+                        }
                         let cloned = self.clone_ptr_fresh(p);
                         if let PtrVal::RawAddr { addrs, .. } = &cloned {
                             let vals: Vec<Value> =
@@ -20563,6 +20699,39 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
                 let pa = self.resolve_ptr(ops[2])?;
                 let pb = self.resolve_ptr(ops[3])?;
+                #[cfg(feature = "hardened")]
+                {
+                    // Prevent cross-allocation host ASLR pointer leaks via OpPtrDiff.
+                    let same_alloc = match (&pa, &pb) {
+                        (
+                            PtrVal::RawAddr { bounds: None, is_image: false, .. },
+                            PtrVal::RawAddr { bounds: None, is_image: false, .. },
+                        ) => true,
+                        (PtrVal::Workgroup { .. }, PtrVal::Workgroup { .. })
+                        | (PtrVal::PushConstant { .. }, PtrVal::PushConstant { .. }) => true,
+                        (
+                            PtrVal::Buffer {
+                                set: s1,
+                                binding: b1,
+                                dyn_binding: None,
+                                ..
+                            },
+                            PtrVal::Buffer {
+                                set: s2,
+                                binding: b2,
+                                dyn_binding: None,
+                                ..
+                            },
+                        ) => s1 == s2 && b1 == b2,
+                        _ => false,
+                    };
+                    if !same_alloc {
+                        return Err(CompileError::Unsupported(
+                            "hardened: OpPtrDiff requires pointers within the same allocation or PhysicalStorageBuffer"
+                                .into(),
+                        ));
+                    }
+                }
                 let a = self.emit_ptr_to_raw_addrs(&pa)?;
                 let b = self.emit_ptr_to_raw_addrs(&pb)?;
                 let ptr_ty = self.value_type_id(ops[2]).unwrap_or(0);
@@ -20695,6 +20864,11 @@ impl<'a> WaveLowerer<'a> {
                             cur_ty = elem_ty;
                         }
                         Some(SpirvType::Struct { member_tys, .. }) => {
+                            if idx >= member_tys.len() {
+                                return Err(CompileError::Unsupported(
+                                    "OpCompositeExtract struct member index out of bounds".into(),
+                                ));
+                            }
                             for &m in &member_tys[..idx] {
                                 offset += self.type_component_types(m).len();
                             }
@@ -20711,6 +20885,11 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
                 let out_len = self.type_component_types(rt).len().max(1);
+                if offset.saturating_add(out_len) > base.len() {
+                    return Err(CompileError::Unsupported(
+                        "OpCompositeExtract index out of bounds".into(),
+                    ));
+                }
                 let val = if out_len == 1 {
                     SimdVal::Scalar(base[offset])
                 } else {
@@ -21172,6 +21351,11 @@ impl<'a> WaveLowerer<'a> {
         is_proj: bool,
     ) -> Result<(), CompileError> {
         let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        if !is_dref && self.type_component_types(rt).len() > 4 {
+            return Err(CompileError::Unsupported(
+                "OpImageSample result type exceeds 4 components".into(),
+            ));
+        }
         if self.call_depth == 0 {
             if let Some(&ready) = self.wave_tex_ready.get(&rid) {
                 let mf = MemFlagsData::trusted();
@@ -21591,6 +21775,11 @@ impl<'a> WaveLowerer<'a> {
             self.define_ssa(rid, rt, SimdVal::Scalar(r));
         } else {
             let comp_tys = self.type_component_types(rt);
+            if comp_tys.len() > 4 {
+                return Err(CompileError::Unsupported(
+                    "OpImageSample result type exceeds 4 components".into(),
+                ));
+            }
             if comp_tys.len() <= 1 {
                 let vty = comp_tys.first().copied().unwrap_or(types::F32X4);
                 let r = self.fb.ins().load(vty, MemFlagsData::new(), out_ptr, 0);
@@ -21616,6 +21805,11 @@ impl<'a> WaveLowerer<'a> {
         is_dref: bool,
     ) -> Result<(), CompileError> {
         let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        if self.type_component_types(rt).len() > 4 {
+            return Err(CompileError::Unsupported(
+                "OpImageGather result type exceeds 4 components".into(),
+            ));
+        }
         let ops = &inst.operands;
         let res = self.resolve_resource(ops[2])?;
         let (
@@ -21840,6 +22034,11 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let comp_tys = self.type_component_types(rt);
+        if comp_tys.len() > 4 {
+            return Err(CompileError::Unsupported(
+                "OpImageGather result type exceeds 4 components".into(),
+            ));
+        }
         let mut comps = Vec::with_capacity(comp_tys.len());
         for (c, vty) in comp_tys.into_iter().enumerate() {
             let v = self
@@ -21940,6 +22139,11 @@ impl<'a> WaveLowerer<'a> {
 
     fn emit_image_fetch_or_read(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (rt, rid) = (inst.result_type.unwrap(), inst.result_id.unwrap());
+        if self.type_component_types(rt).len() > 4 {
+            return Err(CompileError::Unsupported(
+                "OpImageFetch/OpImageRead result type exceeds 4 components".into(),
+            ));
+        }
         let ops = &inst.operands;
         let (set, binding, dyn_binding, image_ty) = match self.resolve_resource(ops[2])? {
             ResourceVal::Image {
@@ -22196,6 +22400,11 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let comp_tys = self.type_component_types(rt);
+        if comp_tys.len() > 4 {
+            return Err(CompileError::Unsupported(
+                "OpImageFetch/OpImageRead result type exceeds 4 components".into(),
+            ));
+        }
         if comp_tys.len() <= 1 {
             let vty = comp_tys.first().copied().unwrap_or(types::F32X4);
             let r = self.fb.ins().load(vty, MemFlagsData::new(), out_ptr, 0);
@@ -24628,6 +24837,25 @@ impl<'a> WaveLowerer<'a> {
             self.splat_i32(0)
         };
 
+        let elem_ty = match self.spv.types.get(&rt) {
+            Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
+            _ => 0,
+        };
+        // Per Vulkan SPIR-V §16.1, OpImageTexelPointer pointee MUST be a 32-bit or 64-bit
+        // scalar integer/float. Rejecting oversized aggregate pointee types prevents forged
+        // `bound_hi` values past the image allocation.
+        let elem_bytes: i64 = match self.spv.types.get(&elem_ty) {
+            Some(SpirvType::Int { width: 32, .. }) | Some(SpirvType::Float { width: 32 }) => 4,
+            Some(SpirvType::Int { width: 64, .. }) => 8,
+            _ => {
+                return Err(CompileError::Unsupported(
+                    "OpImageTexelPointer requires a 32-bit or 64-bit scalar pointee type".into(),
+                ));
+            }
+        };
+        if elem_bytes == 8 {
+            flags_u32 |= SAMPLE_FLAG_TEXEL_64BIT;
+        }
         let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
         let flags_v = self.fb.ins().iconst(types::I32, flags_u32 as i64);
         let addrs: [Variable; 4] = std::array::from_fn(|lane| {
@@ -24643,18 +24871,16 @@ impl<'a> WaveLowerer<'a> {
             let ptr_val = self.fb.inst_results(call)[0];
             self.new_opt_tracked_var(types::I64, ptr_val)
         });
-        let elem_ty = match self.spv.types.get(&rt) {
-            Some(SpirvType::Pointer { pointee_ty, .. }) => *pointee_ty,
-            _ => 0,
-        };
-        let elem_bytes = self.spv.type_byte_size(elem_ty).max(1) as i64;
+        let zero_i64 = self.fb.ins().iconst(types::I64, 0);
         let bound_lo: [Variable; 4] = std::array::from_fn(|lane| {
             let v = self.fb.use_var(addrs[lane]);
             self.new_opt_tracked_var(types::I64, v)
         });
         let bound_hi: [Variable; 4] = std::array::from_fn(|lane| {
             let v = self.fb.use_var(addrs[lane]);
-            let hi = self.fb.ins().iadd_imm_u(v, elem_bytes);
+            let is_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, v, 0);
+            let hi_nz = self.fb.ins().iadd_imm_u(v, elem_bytes);
+            let hi = self.fb.ins().select(is_nz, hi_nz, zero_i64);
             self.new_opt_tracked_var(types::I64, hi)
         });
         self.ssa_types.insert(rid, rt);
@@ -24666,6 +24892,7 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty: elem_ty,
                 matrix_stride: 0,
                 row_major: false,
+                is_image: true,
             },
         );
         Ok(())
@@ -24693,6 +24920,8 @@ impl<'a> WaveLowerer<'a> {
                 size_u64: Value,
                 byte_offset: Value,
             },
+            /// Already bounds-checked per-lane addresses from `resolve_dyn_buffer_lane_addrs`.
+            DynChecked([Value; 4]),
             Raw([Value; 4], Option<([Value; 4], [Value; 4])>),
         }
         let ptr_val = self.resolve_ptr(ptr_id)?;
@@ -24702,19 +24931,26 @@ impl<'a> WaveLowerer<'a> {
             | PtrVal::RawAddr { pointee_ty, .. } => pointee_ty,
             _ => 0,
         };
+        let elem_ty = inst
+            .result_type
+            .or_else(|| val_id.and_then(|vid| self.value_type_id(vid)))
+            .unwrap_or(ptr_pointee_ty);
+        let is_u64 = matches!(
+            self.spv.types.get(&elem_ty),
+            Some(SpirvType::Int { width: 64, .. })
+        );
+        let atomic_bytes: u64 = if is_u64 { 8 } else { 4 };
         let target = match ptr_val {
             PtrVal::Buffer {
                 set,
                 binding,
                 dyn_binding,
                 byte_offset,
-                pointee_ty,
                 ..
             } => {
                 if let Some(dv) = dyn_binding {
-                    let elem_bytes = self.spv.type_byte_size(pointee_ty).clamp(4, 8) as u64;
-                    let raw = self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, elem_bytes);
-                    AtomicTarget::Raw(raw, None)
+                    let raw = self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, atomic_bytes);
+                    AtomicTarget::DynChecked(raw)
                 } else {
                     let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
                     let bo = self.fb.use_var(byte_offset);
@@ -24764,12 +25000,6 @@ impl<'a> WaveLowerer<'a> {
                 ))
             }
         };
-
-        let elem_ty = inst.result_type.unwrap_or(ptr_pointee_ty);
-        let is_u64 = matches!(
-            self.spv.types.get(&elem_ty),
-            Some(SpirvType::Int { width: 64, .. })
-        );
 
         let exec = self.fb.use_var(self.exec_mask_var);
         let eff_mask = if self.stage == CompileStage::Fragment {
@@ -24850,6 +25080,7 @@ impl<'a> WaveLowerer<'a> {
                         };
                         (safe_a, eight_u64, zero_i32)
                     }
+                    AtomicTarget::DynChecked(addrs) => (addrs[lane as usize], eight_u64, zero_i32),
                 };
                 let call = self.fb.ins().call(
                     self.math.atomic_u64,
@@ -24924,6 +25155,7 @@ impl<'a> WaveLowerer<'a> {
                     size_u64,
                     byte_offset,
                 } => (base_ptr, size_u64, self.fb.ins().extractlane(byte_offset, lane)),
+                AtomicTarget::DynChecked(addrs) => (addrs[lane as usize], four_u64, zero_i32),
                 AtomicTarget::Raw(addrs, bounds) => {
                     let a = addrs[lane as usize];
                     let safe_a = if let Some((b_lo, b_hi)) = bounds {
@@ -24941,7 +25173,18 @@ impl<'a> WaveLowerer<'a> {
                         let zero_i64 = self.fb.ins().iconst(types::I64, 0);
                         self.fb.ins().select(ok, a, zero_i64)
                     } else {
-                        a
+                        #[cfg(feature = "hardened")]
+                        {
+                            let call = self
+                                .fb
+                                .ins()
+                                .call(self.math.hardened_check_bda, &[a, four_u64]);
+                            self.fb.inst_results(call)[0]
+                        }
+                        #[cfg(not(feature = "hardened"))]
+                        {
+                            a
+                        }
                     };
                     (safe_a, four_u64, zero_i32)
                 }
@@ -25174,6 +25417,11 @@ impl<'a> WaveLowerer<'a> {
         let a_elems = self.extract_dot_elements_i64(&a_comps, elem_w, is_packed, a_signed);
         let b_elems = self.extract_dot_elements_i64(&b_comps, elem_w, is_packed, b_signed);
         let count = a_elems.len().min(b_elems.len());
+        if is_accsat && count > 16 {
+            return Err(CompileError::Unsupported(
+                "Op*DotAccSat operand element count exceeds 16".into(),
+            ));
+        }
 
         let mut lane_res = [Value::from_u32(0); 4];
         if !is_accsat {
@@ -27833,5 +28081,146 @@ void main() {
         assert_eq!(ssbo.out_col_loads, [7.0, 70.0, 8.0, 2.0]);
         assert_eq!(ssbo.out_elem_loads, [0.0, 8.0, 2.0, 3.0]);
         assert_eq!(ssbo.s_mat_rows, [[-2.0, 42.0], [-9.0, 8.0]]);
+    }
+
+    fn spv_inst(op: Op, ops: &[u32]) -> Vec<u32> {
+        let wc = (ops.len() + 1) as u32;
+        let mut v = vec![(wc << 16) | (op as u16 as u32)];
+        v.extend_from_slice(ops);
+        v
+    }
+
+    #[test]
+    fn rejects_oversized_image_texel_ptr_and_image_read_result() {
+        // S2 regression: OpImageTexelPointer with OpTypePointer Image (OpTypeArray u32 1024)
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 50, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69616D, 0])); // GLCompute %10 "main"
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1])); // LocalSize 1,1,1
+        w.extend(spv_inst(Op::Decorate, &[20, 34, 0])); // DescriptorSet 0
+        w.extend(spv_inst(Op::Decorate, &[20, 33, 0])); // Binding 0
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        w.extend(spv_inst(Op::TypeVector, &[4, 3, 2]));
+        w.extend(spv_inst(Op::Constant, &[3, 5, 1024]));
+        w.extend(spv_inst(Op::TypeArray, &[6, 3, 5])); // u32[1024]
+        w.extend(spv_inst(Op::TypePointer, &[7, StorageClass::Image as u32, 6]));
+        // OpTypeImage %15 %3 Dim=1(2D) Depth=0 Arrayed=0 MS=0 Sampled=2 Format=R32ui(33)
+        w.extend(spv_inst(Op::TypeImage, &[15, 3, 1, 0, 0, 0, 2, 33]));
+        w.extend(spv_inst(
+            Op::TypePointer,
+            &[16, StorageClass::UniformConstant as u32, 15],
+        ));
+        w.extend(spv_inst(
+            Op::Variable,
+            &[16, 20, StorageClass::UniformConstant as u32],
+        ));
+        w.extend(spv_inst(Op::ConstantNull, &[4, 21]));
+        w.extend(spv_inst(Op::Constant, &[3, 22, 0]));
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[11]));
+        w.extend(spv_inst(Op::ImageTexelPointer, &[7, 23, 20, 21, 22]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_compute_shader(&w, "main").is_err(),
+            "OpImageTexelPointer with array pointee must be rejected"
+        );
+
+        // S3 regression: OpImageRead into OpTypeArray<f32, 64> would read past 320B tex_scratch_slot
+        let mut w2 = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 50, 0];
+        w2.extend(spv_inst(Op::Capability, &[1]));
+        w2.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w2.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69616D, 0]));
+        w2.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1]));
+        w2.extend(spv_inst(Op::Decorate, &[20, 34, 0]));
+        w2.extend(spv_inst(Op::Decorate, &[20, 33, 0]));
+        w2.extend(spv_inst(Op::TypeVoid, &[1]));
+        w2.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w2.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        w2.extend(spv_inst(Op::TypeInt, &[4, 32, 0]));
+        w2.extend(spv_inst(Op::TypeVector, &[5, 4, 2]));
+        w2.extend(spv_inst(Op::Constant, &[4, 6, 64]));
+        w2.extend(spv_inst(Op::TypeArray, &[7, 3, 6])); // f32[64] -> 64 components!
+        w2.extend(spv_inst(Op::TypeImage, &[15, 3, 1, 0, 0, 0, 2, 1]));
+        w2.extend(spv_inst(
+            Op::TypePointer,
+            &[16, StorageClass::UniformConstant as u32, 15],
+        ));
+        w2.extend(spv_inst(
+            Op::Variable,
+            &[16, 20, StorageClass::UniformConstant as u32],
+        ));
+        w2.extend(spv_inst(Op::ConstantNull, &[5, 21]));
+        w2.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w2.extend(spv_inst(Op::Label, &[11]));
+        w2.extend(spv_inst(Op::Load, &[15, 22, 20]));
+        w2.extend(spv_inst(Op::ImageRead, &[7, 23, 22, 21]));
+        w2.extend(spv_inst(Op::CompositeExtract, &[3, 24, 23, 63]));
+        w2.extend(spv_inst(Op::ImageWrite, &[22, 21, 24]));
+        w2.extend(spv_inst(Op::Return, &[]));
+        w2.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_compute_shader(&w2, "main").is_err(),
+            "OpImageRead with >4 component result type must be rejected"
+        );
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn hardened_32bit_bda_atomic_guards_unregistered_address() {
+        // S1 regression: 32-bit OpAtomicIAdd on an unregistered PhysicalStorageBuffer address
+        // must safely no-op via `hardened_check_bda` instead of dereferencing arbitrary memory.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 50, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[5348])); // PhysicalStorageBufferAddresses
+        w.extend(spv_inst(Op::MemoryModel, &[5348, 1])); // PhysicalStorageBuffer64 GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69616D, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 1, 1, 1]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        w.extend(spv_inst(Op::TypeInt, &[4, 64, 0]));
+        w.extend(spv_inst(
+            Op::TypePointer,
+            &[5, StorageClass::PhysicalStorageBuffer as u32, 3],
+        ));
+        // Unmapped non-null address 0x0000_0000_0000_1000 (would SIGSEGV if not guarded!)
+        w.extend(spv_inst(Op::Constant, &[4, 6, 0x1000, 0]));
+        w.extend(spv_inst(Op::Constant, &[3, 7, 1])); // scope = Device (1)
+        w.extend(spv_inst(Op::Constant, &[3, 8, 0])); // semantics = None (0)
+        w.extend(spv_inst(Op::Constant, &[3, 9, 42])); // value = 42
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[11]));
+        w.extend(spv_inst(Op::ConvertUToPtr, &[5, 12, 6]));
+        w.extend(spv_inst(Op::AtomicIAdd, &[3, 13, 12, 7, 8, 9]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main").expect("compile hardened BDA 32-bit atomic");
+        let desc = DescriptorTable::default();
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0x1,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [1, 1, 1],
+            _pad2: 0,
+            descriptors: &desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+        };
+        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(yielded, 0);
     }
 }

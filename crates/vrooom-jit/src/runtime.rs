@@ -804,6 +804,10 @@ mod hardened_reg {
                 g.remove(pos);
             }
         }
+        // Also prune any AS entries whose backing buffer resided in this freed memory range.
+        if let Ok(mut g) = as_ranges().write() {
+            g.retain(|&ptr, _| ptr < base || ptr >= end);
+        }
     }
 
     #[inline]

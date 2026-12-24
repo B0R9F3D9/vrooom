@@ -113,6 +113,33 @@ impl TokenChunk {
         }
     }
 
+    /// Deep-copy all active recorded slabs (including trailing end sentinels) into an independent
+    /// immutable snapshot so secondary command buffers cannot UAF if reset/freed before submission.
+    pub fn try_clone_active(&self) -> Option<Self> {
+        let count = (self.active_slab + 1).min(self.slabs.len());
+        let mut slabs = Vec::with_capacity(count);
+        let mut slab_used = Vec::with_capacity(count);
+        let mut slab_tokens = Vec::with_capacity(count);
+        for s in 0..count {
+            let mut dst = Self::try_alloc_slab()?;
+            let used = self.slab_used[s].min(Self::USABLE_SLAB_BYTES);
+            let copy_len = used + size_of::<TokenHeader>();
+            dst.0[..copy_len].copy_from_slice(&self.slabs[s].0[..copy_len]);
+            slabs.push(dst);
+            slab_used.push(used);
+            slab_tokens.push(self.slab_tokens[s]);
+        }
+        Some(Self {
+            slabs,
+            slab_used,
+            slab_tokens,
+            active_slab: count.saturating_sub(1),
+            dispatch_table: self.dispatch_table,
+            end_sentinel: self.end_sentinel,
+            oom_or_overflow: self.oom_or_overflow,
+        })
+    }
+
     pub fn new_boxed() -> Self {
         let mut s = Self {
             slabs: vec![Self::alloc_slab()],

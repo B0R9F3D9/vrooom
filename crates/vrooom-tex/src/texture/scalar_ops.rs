@@ -2953,7 +2953,13 @@ pub extern "C" fn vrooom_image_texel_ptr(
     let Some(off) = base_off.checked_add(sample_off) else {
         return core::ptr::null_mut();
     };
-    if off.saturating_add(img.bpp.max(1) as usize) > img.size as usize {
+    let req_bytes: usize = if (flags & SAMPLE_FLAG_TEXEL_64BIT) != 0 {
+        8
+    } else {
+        4
+    };
+    let bpp = img.bpp as usize;
+    if bpp < req_bytes || off.saturating_add(bpp.max(req_bytes)) > img.size as usize {
         return core::ptr::null_mut();
     }
     unsafe { img.ptr.add(off) }

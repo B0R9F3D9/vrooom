@@ -577,7 +577,13 @@ unsafe fn extract_spec_overrides(
         return map;
     }
     let si = &*p_spec_info;
-    if si.pMapEntries.is_null() || si.pData.is_null() || si.mapEntryCount == 0 {
+    if si.pMapEntries.is_null()
+        || si.pData.is_null()
+        || si.mapEntryCount == 0
+        || si.dataSize == 0
+        || si.dataSize > 64 * 1024 * 1024
+        || si.mapEntryCount > 65536
+    {
         return map;
     }
     let data = core::slice::from_raw_parts(si.pData as *const u8, si.dataSize);
@@ -2127,6 +2133,9 @@ unsafe fn extract_stage_spirv_words(
 ) -> Option<(Option<GenHandle>, Vec<u32>)> {
     if !st.module.is_null() {
         let sm_h = GenHandle::from_raw_handle(st.module);
+        if !sm_h.matches_kind(HandleKind::ShaderModule) {
+            return None;
+        }
         let sms = dev.pools.shader_modules.lock().unwrap();
         let sm = sms.get(sm_h.slot(), sm_h.generation())?;
         return Some((Some(sm_h), sm.words.clone()));
@@ -2135,9 +2144,22 @@ unsafe fn extract_stage_spirv_words(
     walk_pnext(st.pNext, |node| {
         if (*node).sType == sys::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO {
             let ci = &*(node as *const sys::VkShaderModuleCreateInfo);
-            if !ci.pCode.is_null() && ci.codeSize >= 4 && (ci.codeSize % 4) == 0 {
+            if !ci.pCode.is_null()
+                && ci.codeSize >= 4
+                && ci.codeSize <= 64 * 1024 * 1024
+                && (ci.codeSize % 4) == 0
+            {
                 let n = ci.codeSize / 4;
-                inline_words = Some(core::slice::from_raw_parts(ci.pCode, n).to_vec());
+                if (ci.pCode as usize) % core::mem::align_of::<u32>() == 0 {
+                    inline_words = Some(core::slice::from_raw_parts(ci.pCode, n).to_vec());
+                } else {
+                    let mut words = Vec::with_capacity(n);
+                    let bytes = ci.pCode as *const u8;
+                    for i in 0..n {
+                        words.push(core::ptr::read_unaligned(bytes.add(i * 4) as *const u32));
+                    }
+                    inline_words = Some(words);
+                }
             }
         }
     });
@@ -4836,6 +4858,59 @@ impl VulkanDriver for VrooomDriver {
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
                 dev.cp_shared.wait_cp_idle();
+                #[cfg(feature = "hardened")]
+                if mem_ptr != 0 && mem_size > 0 {
+                    let mem_end = mem_ptr.saturating_add(mem_size);
+                    let in_mem = |p: *const u8| -> bool {
+                        let a = p as u64;
+                        a >= mem_ptr && a < mem_end
+                    };
+                    dev.pools.buffers.lock().unwrap().for_each_live_mut(|b| {
+                        if in_mem(b.bound_ptr) {
+                            b.bound_ptr = core::ptr::null_mut();
+                            b.bound_size = 0;
+                        }
+                    });
+                    dev.pools.images.lock().unwrap().for_each_live_mut(|img| {
+                        if in_mem(img.bound_ptr) {
+                            img.bound_ptr = core::ptr::null_mut();
+                            img.bound_size = 0;
+                        }
+                        for p in 0..3 {
+                            if in_mem(img.plane_ptrs[p]) {
+                                img.plane_ptrs[p] = core::ptr::null_mut();
+                                img.plane_sizes[p] = 0;
+                            }
+                        }
+                        if img.bound_mem == Some(h) {
+                            img.bound_mem = None;
+                        }
+                    });
+                    dev.pools.image_views.lock().unwrap().for_each_live_mut(|iv| {
+                        if let Some(ref mut c) = iv.cached_desc_binding {
+                            if in_mem(c.ptr) {
+                                c.ptr = core::ptr::null_mut();
+                                c.size = 0;
+                            }
+                            for p in 0..2 {
+                                if in_mem(c.plane_ptrs[p]) {
+                                    c.plane_ptrs[p] = core::ptr::null_mut();
+                                    c.plane_sizes[p] = 0;
+                                }
+                            }
+                        }
+                    });
+                    dev.pools.buffer_views.lock().unwrap().for_each_live_mut(|bv| {
+                        if let Some(ref mut c) = bv.cached_desc_binding {
+                            if in_mem(c.ptr) {
+                                c.ptr = core::ptr::null_mut();
+                                c.size = 0;
+                            }
+                        }
+                    });
+                    dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
+                    dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                }
                 dev.cp_shared.graphics_arena.bump_track_epoch();
                 drop(mem);
                 emit_address_binding_report(
@@ -5115,6 +5190,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(buffer);
         if h.matches_kind(HandleKind::Buffer) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .buffers
@@ -5412,6 +5489,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(image);
         if h.matches_kind(HandleKind::Image) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .images
@@ -5608,7 +5687,7 @@ impl VulkanDriver for VrooomDriver {
         } else {
             img.alloc_size
         };
-        let aligned = (raw_size.max(64) + 63) & !63;
+        let aligned = raw_size.max(64).saturating_add(63) & !63;
         (*p_memory_requirements).memoryRequirements = sys::VkMemoryRequirements {
             size: aligned,
             alignment: 64,
@@ -6405,6 +6484,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(image_view);
         if h.matches_kind(HandleKind::ImageView) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             dev.pools
                 .image_views
                 .lock()
@@ -6464,6 +6545,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(buffer_view);
         if h.matches_kind(HandleKind::BufferView) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             dev.pools
                 .buffer_views
                 .lock()
@@ -6989,6 +7072,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(sampler);
         if h.matches_kind(HandleKind::Sampler) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             dev.pools
                 .samplers
                 .lock()
@@ -7524,6 +7609,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(descriptor_pool);
         if h.matches_kind(HandleKind::DescriptorPool) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .desc_pools
@@ -7557,6 +7644,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(descriptor_pool);
         if h.matches_kind(HandleKind::DescriptorPool) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             let mut pools = dev.pools.desc_pools.lock().unwrap();
             if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
                 if !pool.allocated_sets.is_empty() {
@@ -7765,6 +7854,8 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        dev.cp_shared.wait_cp_idle();
         let pool_h = GenHandle::from_raw_handle(descriptor_pool);
         let mut pools = dev.pools.desc_pools.lock().unwrap();
         let mut sets = dev.pools.desc_sets.lock().unwrap();
@@ -8335,6 +8426,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(descriptor_update_template);
         if h.matches_kind(HandleKind::DescriptorUpdateTemplate) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             dev.pools
                 .desc_update_templates
                 .lock()
@@ -9961,6 +10054,8 @@ impl VulkanDriver for VrooomDriver {
                     }
                     cb.tokens.reset();
                     cb.as_jobs.clear();
+                    cb.secondary_snapshot = None;
+                    cb.kept_secondaries.clear();
                     cb.recording = false;
                 }
             }
@@ -10003,6 +10098,8 @@ impl VulkanDriver for VrooomDriver {
                 last_submit_seq: core::sync::atomic::AtomicU64::new(0),
                 tokens,
                 as_jobs: Vec::new(),
+                secondary_snapshot: None,
+                kept_secondaries: Vec::new(),
             });
             newly_alloc.push(Box::into_raw(cb));
         }
@@ -10091,6 +10188,8 @@ impl VulkanDriver for VrooomDriver {
         }
         cb.tokens.reset();
         cb.as_jobs.clear();
+        cb.secondary_snapshot = None;
+        cb.kept_secondaries.clear();
         cb.recording = false;
         sys::VK_SUCCESS
     }
@@ -10114,6 +10213,8 @@ impl VulkanDriver for VrooomDriver {
         }
         cb.tokens.reset();
         cb.as_jobs.clear();
+        cb.secondary_snapshot = None;
+        cb.kept_secondaries.clear();
         cb.recording = true;
         sys::VK_SUCCESS
     }
@@ -10126,6 +10227,12 @@ impl VulkanDriver for VrooomDriver {
         cb.recording = false;
         if cb.tokens.oom_or_overflow {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+            let Some(snap) = cb.tokens.try_clone_active() else {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            cb.secondary_snapshot = Some(Arc::new(snap));
         }
         sys::VK_SUCCESS
     }
@@ -12652,14 +12759,37 @@ impl VulkanDriver for VrooomDriver {
         while idx < total {
             let chunk = (total - idx).min(32);
             let mut payload = CmdExecuteCommandsPayload {
-                count: chunk as u32,
+                count: 0,
                 _pad: 0,
                 cbs: [0u64; 32],
             };
+            let mut out_n = 0usize;
             for i in 0..chunk {
-                payload.cbs[i] = *p_command_buffers.add(idx + i) as u64;
+                let sec_raw = *p_command_buffers.add(idx + i) as *const VrooomCommandBuffer;
+                if sec_raw.is_null() || sec_raw == (cb as *const VrooomCommandBuffer) {
+                    continue;
+                }
+                let sec = &*sec_raw;
+                if sec.level != sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY || sec.device != cb.device {
+                    continue;
+                }
+                let snap = if let Some(ref existing) = sec.secondary_snapshot {
+                    Arc::clone(existing)
+                } else if let Some(cloned) = sec.tokens.try_clone_active() {
+                    Arc::new(cloned)
+                } else {
+                    cb.tokens.oom_or_overflow = true;
+                    break;
+                };
+                let ptr_u64 = Arc::as_ptr(&snap) as u64;
+                cb.kept_secondaries.push((snap, sec.as_jobs.clone()));
+                payload.cbs[out_n] = ptr_u64;
+                out_n += 1;
             }
-            let _ = cb.tokens.push_pod(CmdOpcode::ExecuteCommands, 0, &payload);
+            if out_n > 0 {
+                payload.count = out_n as u32;
+                let _ = cb.tokens.push_pod(CmdOpcode::ExecuteCommands, 0, &payload);
+            }
             idx += chunk;
         }
     }
@@ -14586,14 +14716,18 @@ impl VulkanDriver for VrooomDriver {
                 for i in 0..inline_cmds {
                     let cb_ptr = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
                     if !cb_ptr.is_null() {
-                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                        (*cb_ptr)
+                            .last_submit_seq
+                            .fetch_max(submit_seq, Ordering::AcqRel);
                     }
                     pkt.cmd_buffers[i] = cb_ptr;
                 }
                 for i in inline_cmds..total_cmds {
                     let cb_ptr = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
                     if !cb_ptr.is_null() {
-                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                        (*cb_ptr)
+                            .last_submit_seq
+                            .fetch_max(submit_seq, Ordering::AcqRel);
                     }
                     extra_cmds.push(cb_ptr);
                 }
@@ -14797,7 +14931,9 @@ impl VulkanDriver for VrooomDriver {
                     let cb_info = &*sub.pCommandBufferInfos.add(i);
                     let cb_ptr = cb_info.commandBuffer as *const VrooomCommandBuffer;
                     if !cb_ptr.is_null() {
-                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                        (*cb_ptr)
+                            .last_submit_seq
+                            .fetch_max(submit_seq, Ordering::AcqRel);
                     }
                     pkt.cmd_buffers[i] = cb_ptr;
                 }
@@ -14805,7 +14941,9 @@ impl VulkanDriver for VrooomDriver {
                     let cb_info = &*sub.pCommandBufferInfos.add(i);
                     let cb_ptr = cb_info.commandBuffer as *const VrooomCommandBuffer;
                     if !cb_ptr.is_null() {
-                        (*cb_ptr).last_submit_seq.store(submit_seq, Ordering::Release);
+                        (*cb_ptr)
+                            .last_submit_seq
+                            .fetch_max(submit_seq, Ordering::AcqRel);
                     }
                     extra_cmds.push(cb_ptr);
                 }
@@ -16639,6 +16777,8 @@ impl VulkanDriver for VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(acceleration_structure);
         if h.matches_kind(HandleKind::AccelerationStructureKHR) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .accel_structs
@@ -16745,8 +16885,8 @@ impl VulkanDriver for VrooomDriver {
         let entries =
             collect_as_build_entries(info_count, p_infos, Some(pp_build_range_infos), None, false);
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        cb.as_jobs.push(Box::new(AsCmdJob::Build { entries }));
-        let job_ptr = (&**cb.as_jobs.last().unwrap() as *const AsCmdJob) as u64;
+        cb.as_jobs.push(Arc::new(AsCmdJob::Build { entries }));
+        let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
             CmdOpcode::BuildAccelerationStructuresKHR,
             0,
@@ -16778,8 +16918,8 @@ impl VulkanDriver for VrooomDriver {
             false,
         );
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        cb.as_jobs.push(Box::new(AsCmdJob::Build { entries }));
-        let job_ptr = (&**cb.as_jobs.last().unwrap() as *const AsCmdJob) as u64;
+        cb.as_jobs.push(Arc::new(AsCmdJob::Build { entries }));
+        let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
             CmdOpcode::BuildAccelerationStructuresIndirectKHR,
             0,
@@ -16796,12 +16936,12 @@ impl VulkanDriver for VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        cb.as_jobs.push(Box::new(AsCmdJob::Copy {
+        cb.as_jobs.push(Arc::new(AsCmdJob::Copy {
             src: GenHandle::from_raw_handle(info.src),
             dst: GenHandle::from_raw_handle(info.dst),
             mode: info.mode as u32,
         }));
-        let job_ptr = (&**cb.as_jobs.last().unwrap() as *const AsCmdJob) as u64;
+        let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
             CmdOpcode::CopyAccelerationStructureKHR,
             0,
@@ -16818,11 +16958,12 @@ impl VulkanDriver for VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        cb.as_jobs.push(Box::new(AsCmdJob::CopyToMemory {
+        cb.as_jobs.push(Arc::new(AsCmdJob::CopyToMemory {
             src: GenHandle::from_raw_handle(info.src),
             dst_addr: info.dst.deviceAddress,
+            is_host: false,
         }));
-        let job_ptr = (&**cb.as_jobs.last().unwrap() as *const AsCmdJob) as u64;
+        let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
             CmdOpcode::CopyAccelerationStructureToMemoryKHR,
             0,
@@ -16839,11 +16980,12 @@ impl VulkanDriver for VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        cb.as_jobs.push(Box::new(AsCmdJob::CopyFromMemory {
+        cb.as_jobs.push(Arc::new(AsCmdJob::CopyFromMemory {
             src_addr: info.src.deviceAddress,
             dst: GenHandle::from_raw_handle(info.dst),
+            is_host: false,
         }));
-        let job_ptr = (&**cb.as_jobs.last().unwrap() as *const AsCmdJob) as u64;
+        let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
             CmdOpcode::CopyMemoryToAccelerationStructureKHR,
             0,
@@ -16871,13 +17013,13 @@ impl VulkanDriver for VrooomDriver {
             accel_structs.push(GenHandle::from_raw_handle(*p_acceleration_structures.add(i)));
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        cb.as_jobs.push(Box::new(AsCmdJob::WriteProperties {
+        cb.as_jobs.push(Arc::new(AsCmdJob::WriteProperties {
             accel_structs,
             query_type,
             query_pool: GenHandle::from_raw_handle(query_pool),
             first_query,
         }));
-        let job_ptr = (&**cb.as_jobs.last().unwrap() as *const AsCmdJob) as u64;
+        let job_ptr = Arc::as_ptr(cb.as_jobs.last().unwrap()) as u64;
         let _ = cb.tokens.push_pod(
             CmdOpcode::WriteAccelerationStructuresPropertiesKHR,
             0,
@@ -16938,6 +17080,7 @@ impl VulkanDriver for VrooomDriver {
             &AsCmdJob::CopyToMemory {
                 src: GenHandle::from_raw_handle(info.src),
                 dst_addr: info.dst.hostAddress as u64,
+                is_host: true,
             },
         );
         finish_host_as_op(dev, deferred_operation)
@@ -16958,6 +17101,7 @@ impl VulkanDriver for VrooomDriver {
             &AsCmdJob::CopyFromMemory {
                 src_addr: info.src.hostAddress as u64,
                 dst: GenHandle::from_raw_handle(info.dst),
+                is_host: true,
             },
         );
         finish_host_as_op(dev, deferred_operation)
@@ -16987,19 +17131,19 @@ impl VulkanDriver for VrooomDriver {
             }
             let h = GenHandle::from_raw_handle(*p_acceleration_structures.add(i));
             let val = if let Some(a) = as_guard.get(h.slot(), h.generation()) {
-                let (a_ptr, _) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
                 match query_type {
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
                     | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => {
-                        vrooom_jit::rt::query_compacted_size(a_ptr)
+                        vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size)
                     }
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
-                        vrooom_jit::rt::query_serialization_size(a_ptr)
+                        vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
                     }
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
-                        vrooom_jit::rt::query_serialization_blas_pointers(a_ptr)
+                        vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
                     }
-                    _ => vrooom_jit::rt::query_compacted_size(a_ptr),
+                    _ => vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size),
                 }
             } else {
                 0

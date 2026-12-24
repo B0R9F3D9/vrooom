@@ -620,9 +620,8 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_cached<
 ///
 /// Fast path: when all active lanes in the 8×8 wave (and their bilinear neighbors) fall inside
 /// a single 128×128 tile (98%+ of UI / blur waves), acquires ONE `TexTilePin` for the entire
-
-#[cfg(test)]
 /// 64-lane wave and runs straight out of L1/L2 WB RAM.
+#[cfg(test)]
 pub(super) unsafe extern "C" fn vrooom_sample_wave_cached_rgba8<
     const BGRA: bool,
     const SRGB: bool,
@@ -1017,15 +1016,25 @@ pub(super) unsafe fn wave_level_info(
     img: &DescriptorImageBinding,
     mip: u32,
     layer: u32,
-) -> (*const u8, i32, i32, usize) {
+) -> Option<(*const u8, i32, i32, usize)> {
     let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
     let mw = mip_dim(img.width, abs_mip) as i32;
     let mh = mip_dim(img.height, abs_mip) as i32;
+    if mw <= 0 || mh <= 0 || img.ptr.is_null() {
+        return None;
+    }
     let stride = img.mip_strides[abs_mip as usize] as usize;
     let base_off = ((img.base_layer + layer) as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
-    (img.ptr.add(base_off), mw, mh, stride)
+        .saturating_add(img.mip_offsets[abs_mip as usize]);
+    let bpp = img.bpp.max(1) as u64;
+    let plane_end = base_off
+        .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
+        .saturating_add((mw as u64).saturating_mul(bpp));
+    if plane_end > img.size {
+        return None;
+    }
+    Some((img.ptr.add(base_off as usize), mw, mh, stride))
 }
 
 pub(super) struct WaveLodPlan {
@@ -1261,12 +1270,21 @@ pub(super) unsafe fn sample_level_rgba8_fast<const BGRA: bool, const SRGB: bool>
     let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
     let mw = mip_dim(img.width, abs_mip) as i32;
     let mh = mip_dim(img.height, abs_mip) as i32;
+    if mw <= 0 || mh <= 0 || img.ptr.is_null() {
+        return [0.0; 4];
+    }
     let stride = img.mip_strides[abs_mip as usize] as usize;
     let abs_layer = (img.base_layer + layer) as u64;
     let base_off = abs_layer
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
-    let base_ptr = img.ptr.add(base_off);
+        .saturating_add(img.mip_offsets[abs_mip as usize]);
+    let plane_end = base_off
+        .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
+        .saturating_add((mw as u64).saturating_mul(4));
+    if plane_end > img.size {
+        return [0.0; 4];
+    }
+    let base_ptr = img.ptr.add(base_off as usize);
     let pow2_w = (mw & (mw - 1)) == 0;
     let pow2_h = (mh & (mh - 1)) == 0;
     if SRGB {
@@ -1299,12 +1317,21 @@ pub(super) unsafe fn sample_mip_rgba8_aniso_loop<const BGRA: bool, const SRGB: b
     let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
     let mw = mip_dim(img.width, abs_mip) as i32;
     let mh = mip_dim(img.height, abs_mip) as i32;
+    if mw <= 0 || mh <= 0 || img.ptr.is_null() {
+        return [0.0; 4];
+    }
     let stride = img.mip_strides[abs_mip as usize] as usize;
     let abs_layer = (img.base_layer + layer) as u64;
     let base_off = abs_layer
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
-    let base_ptr = img.ptr.add(base_off);
+        .saturating_add(img.mip_offsets[abs_mip as usize]);
+    let plane_end = base_off
+        .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
+        .saturating_add((mw as u64).saturating_mul(4));
+    if plane_end > img.size {
+        return [0.0; 4];
+    }
+    let base_ptr = img.ptr.add(base_off as usize);
     let pow2_w = (mw & (mw - 1)) == 0;
     let pow2_h = (mh & (mh - 1)) == 0;
     let addr_u = samp.address_u;
