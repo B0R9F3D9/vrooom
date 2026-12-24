@@ -369,16 +369,16 @@ pub unsafe fn write_depth_stencil(
 /// across all `att.samples.max(1)` sample planes.
 #[inline(always)]
 unsafe fn clear_d32s8_both_simd<S: Simd>(simd: S, row: *mut u8, count: usize, word64: u64) {
-    let v = S::u64s::splat(simd, word64);
+    let v = S::u64s::splat(simd, word64).bitcast::<S::u8s>();
     let w = S::u64s::LEN;
-    let row64 = row as *mut u64;
+    let wb = w * 8;
     let mut i = 0usize;
     while i + w <= count {
-        v.store_slice(core::slice::from_raw_parts_mut(row64.add(i), w));
+        v.store_slice(core::slice::from_raw_parts_mut(row.add(i * 8), wb));
         i += w;
     }
     while i < count {
-        row64.add(i).write_unaligned(word64);
+        (row.add(i * 8) as *mut u64).write_unaligned(word64);
         i += 1;
     }
 }
@@ -388,12 +388,12 @@ unsafe fn clear_d32s8_depth_simd<S: Simd>(simd: S, row: *mut u8, count: usize, d
     let mask = S::u64s::splat(simd, 0xFFFF_FFFF_0000_0000u64);
     let dval = S::u64s::splat(simd, d_bits as u64);
     let w = S::u64s::LEN;
-    let row64 = row as *mut u64;
+    let wb = w * 8;
     let mut i = 0usize;
     while i + w <= count {
-        let sl = core::slice::from_raw_parts_mut(row64.add(i), w);
-        let cur = S::u64s::from_slice(simd, sl);
-        ((cur & mask) | dval).store_slice(sl);
+        let sl = core::slice::from_raw_parts_mut(row.add(i * 8), wb);
+        let cur = S::u8s::from_slice(simd, sl).bitcast::<S::u64s>();
+        ((cur & mask) | dval).bitcast::<S::u8s>().store_slice(sl);
         i += w;
     }
     while i < count {
@@ -407,12 +407,12 @@ unsafe fn clear_d32s8_stencil_simd<S: Simd>(simd: S, row: *mut u8, count: usize,
     let mask = S::u64s::splat(simd, 0xFFFF_FF00_FFFF_FFFFu64);
     let sval = S::u64s::splat(simd, (s8 as u64) << 32);
     let w = S::u64s::LEN;
-    let row64 = row as *mut u64;
+    let wb = w * 8;
     let mut i = 0usize;
     while i + w <= count {
-        let sl = core::slice::from_raw_parts_mut(row64.add(i), w);
-        let cur = S::u64s::from_slice(simd, sl);
-        ((cur & mask) | sval).store_slice(sl);
+        let sl = core::slice::from_raw_parts_mut(row.add(i * 8), wb);
+        let cur = S::u8s::from_slice(simd, sl).bitcast::<S::u64s>();
+        ((cur & mask) | sval).bitcast::<S::u8s>().store_slice(sl);
         i += w;
     }
     while i < count {

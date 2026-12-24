@@ -372,7 +372,7 @@ macro_rules! dispatch_rt_mode {
 /// Classify a per-attachment blend/logic-op state into one of the monomorphized ROP modes.
 /// Vulkan spec §27.13: blending is NOT performed on integer color formats even if `blend.enable`.
 #[inline]
-pub(crate) fn classify_rop_mode(
+pub fn classify_rop_mode(
     format: sys::VkFormat,
     blend: &ColorBlendState,
     logic_op_enable: bool,

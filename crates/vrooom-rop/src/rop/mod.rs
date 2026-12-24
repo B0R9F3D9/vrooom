@@ -50,7 +50,8 @@ pub use tile::{
     is_cached_color_32_format, is_opaque_full_blend, TileMsaa4, TileMsaa4S8, TileU32,
 };
 pub use wave::{
-    is_noop_alpha_over_wave, resolve_rt_tile_fn, resolve_rt_wave_fn, RtTileFn, RtWaveFn,
+    classify_rop_mode, is_noop_alpha_over_wave, resolve_rt_tile_fn, resolve_rt_wave_fn, RtTileFn,
+    RtWaveFn,
 };
 #[cfg(test)]
 pub use wave::write_rt_tile_u32;

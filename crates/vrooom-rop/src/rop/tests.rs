@@ -814,3 +814,89 @@ fn simd_rop_blend_and_resolve_match_scalar() {
         assert_eq!(out_10[i], exp_10, "resolve_row8_a2b10 mismatch i={i}");
     }
 }
+
+#[test]
+fn simd_clear_d32s8_and_msaa_resolve_handle_unaligned_pointers() {
+    // Regression for NEW-1: debug-mode Rust >= 1.78 panics on unaligned `from_raw_parts(_mut)`.
+    // Offset every buffer by 1 byte so pointers are deliberately unaligned for u32/u64.
+    let mut raw_d32s8 = vec![0xAAu8; 1 + 19 * 8];
+    let unaligned_ds = unsafe { raw_d32s8.as_mut_ptr().add(1) };
+    let mut att = crate::types::ActiveAttachment::default();
+    att.ptr = unaligned_ds;
+    att.width = 19;
+    att.height = 1;
+    att.row_stride = 19 * 8;
+    att.bpp = 8;
+    att.format = sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
+    att.samples = 1;
+    let area = vrooom_rast::PixelRect {
+        min_x: 0,
+        min_y: 0,
+        max_x: 19,
+        max_y: 1,
+    };
+    crate::depth_stencil::clear_depth_stencil_attachment(&att, area, true, 0.5f32, true, 0x7A);
+    crate::depth_stencil::clear_depth_stencil_attachment(&att, area, true, 0.25f32, false, 0);
+    crate::depth_stencil::clear_depth_stencil_attachment(&att, area, false, 0.0, true, 0x3C);
+    for i in 0..19 {
+        let off = 1 + i * 8;
+        let d = u32::from_le_bytes(raw_d32s8[off..off + 4].try_into().unwrap());
+        assert_eq!(d, 0.25f32.to_bits());
+        assert_eq!(raw_d32s8[off + 4], 0x3C);
+    }
+
+    // Unaligned MSAA4 resolve for A2B10G10R10 and masked row8 UNORM8/A2B10.
+    let n = 13usize;
+    let mut b0 = vec![0u8; 1 + n * 4];
+    let mut b1 = vec![0u8; 1 + n * 4];
+    let mut b2 = vec![0u8; 1 + n * 4];
+    let mut b3 = vec![0u8; 1 + n * 4];
+    let mut bd = vec![0u8; 1 + n * 4];
+    let mut bd_m8 = vec![0u8; 1 + 8 * 4];
+    let mut bd_m10 = vec![0u8; 1 + 8 * 4];
+    for i in 0..n {
+        let w0 = (i as u32).wrapping_mul(0x1357_9BDF) ^ 0xA5A5_5A5A;
+        let w1 = (i as u32).wrapping_mul(0x2468_ACE1) ^ 0x3C3C_C3C3;
+        let w2 = (i as u32).wrapping_mul(0xFEDC_BA98) ^ 0x1122_3344;
+        let w3 = (i as u32).wrapping_mul(0x0102_0304) ^ 0xFFFF_0000;
+        b0[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&w0.to_le_bytes());
+        b1[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&w1.to_le_bytes());
+        b2[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&w2.to_le_bytes());
+        b3[1 + i * 4..1 + (i + 1) * 4].copy_from_slice(&w3.to_le_bytes());
+    }
+    unsafe {
+        resolve_row_a2b10_dispatch(
+            b0.as_ptr().add(1) as *const u32,
+            b1.as_ptr().add(1) as *const u32,
+            b2.as_ptr().add(1) as *const u32,
+            b3.as_ptr().add(1) as *const u32,
+            bd.as_mut_ptr().add(1) as *mut u32,
+            n,
+        );
+        resolve_row8_unorm8_masked_dispatch(
+            b0.as_ptr().add(1) as *const u32,
+            b1.as_ptr().add(1) as *const u32,
+            b2.as_ptr().add(1) as *const u32,
+            b3.as_ptr().add(1) as *const u32,
+            bd_m8.as_mut_ptr().add(1) as *mut u32,
+            0b0101_1010,
+        );
+        resolve_row8_a2b10_masked_dispatch(
+            b0.as_ptr().add(1) as *const u32,
+            b1.as_ptr().add(1) as *const u32,
+            b2.as_ptr().add(1) as *const u32,
+            b3.as_ptr().add(1) as *const u32,
+            bd_m10.as_mut_ptr().add(1) as *mut u32,
+            0b0101_1010,
+        );
+    }
+    for i in 0..n {
+        let w0 = u32::from_le_bytes(b0[1 + i * 4..1 + (i + 1) * 4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(b1[1 + i * 4..1 + (i + 1) * 4].try_into().unwrap());
+        let w2 = u32::from_le_bytes(b2[1 + i * 4..1 + (i + 1) * 4].try_into().unwrap());
+        let w3 = u32::from_le_bytes(b3[1 + i * 4..1 + (i + 1) * 4].try_into().unwrap());
+        let got = u32::from_le_bytes(bd[1 + i * 4..1 + (i + 1) * 4].try_into().unwrap());
+        let exp = resolve_word_32(sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32, w0, w1, w2, w3);
+        assert_eq!(got, exp, "unaligned a2b10 resolve mismatch at i={i}");
+    }
+}

@@ -1286,12 +1286,23 @@ unsafe fn resolve_row_a2b10_simd<S: Simd>(
     let m10 = S::u32s::splat(simd, 0x3FF);
     let two = S::u32s::splat(simd, 2);
     let w = S::u32s::LEN;
+    let wb = w * 4;
+    let b0 = s0 as *const u8;
+    let b1 = s1 as *const u8;
+    let b2 = s2 as *const u8;
+    let b3 = s3 as *const u8;
+    let bd = d as *mut u8;
     let mut i = 0usize;
     while i + w <= count {
-        let v0 = S::u32s::from_slice(simd, core::slice::from_raw_parts(s0.add(i), w));
-        let v1 = S::u32s::from_slice(simd, core::slice::from_raw_parts(s1.add(i), w));
-        let v2 = S::u32s::from_slice(simd, core::slice::from_raw_parts(s2.add(i), w));
-        let v3 = S::u32s::from_slice(simd, core::slice::from_raw_parts(s3.add(i), w));
+        let off = i * 4;
+        let v0 = S::u8s::from_slice(simd, core::slice::from_raw_parts(b0.add(off), wb))
+            .bitcast::<S::u32s>();
+        let v1 = S::u8s::from_slice(simd, core::slice::from_raw_parts(b1.add(off), wb))
+            .bitcast::<S::u32s>();
+        let v2 = S::u8s::from_slice(simd, core::slice::from_raw_parts(b2.add(off), wb))
+            .bitcast::<S::u32s>();
+        let v3 = S::u8s::from_slice(simd, core::slice::from_raw_parts(b3.add(off), wb))
+            .bitcast::<S::u32s>();
         let r = ((((v0 & m10) + (v1 & m10)) + ((v2 & m10) + (v3 & m10))) + two) >> 2;
         let g = (((((v0 >> 10) & m10) + ((v1 >> 10) & m10))
             + (((v2 >> 10) & m10) + ((v3 >> 10) & m10)))
@@ -1303,7 +1314,8 @@ unsafe fn resolve_row_a2b10_simd<S: Simd>(
             >> 2;
         let a = ((((v0 >> 30) + (v1 >> 30)) + ((v2 >> 30) + (v3 >> 30))) + two) >> 2;
         let out = (r | (g << 10)) | ((b << 20) | (a << 30));
-        out.store_slice(core::slice::from_raw_parts_mut(d.add(i), w));
+        out.bitcast::<S::u8s>()
+            .store_slice(core::slice::from_raw_parts_mut(bd.add(off), wb));
         i += w;
     }
     while i < count {
@@ -1335,11 +1347,11 @@ unsafe fn resolve_row8_unorm8_masked_simd<S: Simd>(
     row_packed: u8,
 ) {
     let two = fearless_simd::u16x16::splat(simd, 2);
-    let v0_u32 = u32x8::from_slice(simd, core::slice::from_raw_parts(s0, 8));
-    let v0 = v0_u32.bitcast::<u8x32<S>>();
-    let v1 = u32x8::from_slice(simd, core::slice::from_raw_parts(s1, 8)).bitcast::<u8x32<S>>();
-    let v2 = u32x8::from_slice(simd, core::slice::from_raw_parts(s2, 8)).bitcast::<u8x32<S>>();
-    let v3 = u32x8::from_slice(simd, core::slice::from_raw_parts(s3, 8)).bitcast::<u8x32<S>>();
+    let v0 = u8x32::from_slice(simd, core::slice::from_raw_parts(s0 as *const u8, 32));
+    let v0_u32 = v0.bitcast::<u32x8<S>>();
+    let v1 = u8x32::from_slice(simd, core::slice::from_raw_parts(s1 as *const u8, 32));
+    let v2 = u8x32::from_slice(simd, core::slice::from_raw_parts(s2 as *const u8, 32));
+    let v3 = u8x32::from_slice(simd, core::slice::from_raw_parts(s3 as *const u8, 32));
     let (l0, h0) = v0.widen();
     let (l1, h1) = v1.widen();
     let (l2, h2) = v2.widen();
@@ -1349,7 +1361,8 @@ unsafe fn resolve_row8_unorm8_masked_simd<S: Simd>(
     let resolved = lo.relaxed_narrow(hi).bitcast::<u32x8<S>>();
     let mask = fearless_simd::mask32x8::from_bitmask(simd, row_packed as u64);
     mask.select(v0_u32, resolved)
-        .store_slice(core::slice::from_raw_parts_mut(d, 8));
+        .bitcast::<u8x32<S>>()
+        .store_slice(core::slice::from_raw_parts_mut(d as *mut u8, 32));
 }
 
 #[inline(always)]
@@ -1364,10 +1377,14 @@ unsafe fn resolve_row8_a2b10_masked_simd<S: Simd>(
 ) {
     let m10 = u32x8::splat(simd, 0x3FF);
     let two = u32x8::splat(simd, 2);
-    let v0 = u32x8::from_slice(simd, core::slice::from_raw_parts(s0, 8));
-    let v1 = u32x8::from_slice(simd, core::slice::from_raw_parts(s1, 8));
-    let v2 = u32x8::from_slice(simd, core::slice::from_raw_parts(s2, 8));
-    let v3 = u32x8::from_slice(simd, core::slice::from_raw_parts(s3, 8));
+    let v0 = u8x32::from_slice(simd, core::slice::from_raw_parts(s0 as *const u8, 32))
+        .bitcast::<u32x8<S>>();
+    let v1 = u8x32::from_slice(simd, core::slice::from_raw_parts(s1 as *const u8, 32))
+        .bitcast::<u32x8<S>>();
+    let v2 = u8x32::from_slice(simd, core::slice::from_raw_parts(s2 as *const u8, 32))
+        .bitcast::<u32x8<S>>();
+    let v3 = u8x32::from_slice(simd, core::slice::from_raw_parts(s3 as *const u8, 32))
+        .bitcast::<u32x8<S>>();
     let r = ((((v0 & m10) + (v1 & m10)) + ((v2 & m10) + (v3 & m10))) + two) >> 2;
     let g = (((((v0 >> 10) & m10) + ((v1 >> 10) & m10))
         + (((v2 >> 10) & m10) + ((v3 >> 10) & m10)))
@@ -1381,11 +1398,12 @@ unsafe fn resolve_row8_a2b10_masked_simd<S: Simd>(
     let resolved = (r | (g << 10)) | ((b << 20) | (a << 30));
     let mask = fearless_simd::mask32x8::from_bitmask(simd, row_packed as u64);
     mask.select(v0, resolved)
-        .store_slice(core::slice::from_raw_parts_mut(d, 8));
+        .bitcast::<u8x32<S>>()
+        .store_slice(core::slice::from_raw_parts_mut(d as *mut u8, 32));
 }
 
 crate::define_simd_dispatch! {
-    unsafe fn resolve_row_a2b10_dispatch(
+    pub(super) unsafe fn resolve_row_a2b10_dispatch(
         s0: *const u32,
         s1: *const u32,
         s2: *const u32,
