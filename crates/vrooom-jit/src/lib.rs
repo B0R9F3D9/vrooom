@@ -15,17 +15,13 @@
 //! Configurable wide-wave SIMD shader JIT compiler (Cranelift) for VROOOM
 //! supporting Compute, Vertex, and Pull-Model Fragment shaders.
 
-pub mod astc;
 pub mod compiler;
-pub mod etc2;
-pub mod hist;
 pub mod jit_arena;
 pub mod rt;
 pub mod runtime;
 pub mod sampler_jit;
-pub mod shared_cache;
-pub mod texture;
-pub mod ycbcr;
+
+pub use vrooom_tex::{astc, etc2, hist, shared_cache, texture, ycbcr};
 
 pub use compiler::{
     compile_compute_shader, compile_compute_shader_in_arena, compile_compute_shader_with_spec,

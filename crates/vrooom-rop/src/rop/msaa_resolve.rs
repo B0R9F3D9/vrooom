@@ -589,16 +589,16 @@ fn rt_tile_msaa4_opaque_unorm8_simd<S: Simd, const IS_BGRA: bool>(
     let mut lane = 0usize;
     let mut q = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
+        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
             S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>()
         };
         let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
@@ -629,16 +629,16 @@ fn rt_tile_msaa4_opaque_a2b10_simd<S: Simd>(
     let mut lane = 0usize;
     let mut q = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
+        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
         let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
             S::i32s::truncate_from(a.mul_add(c3, half)).bitcast::<S::u32s>()
         };
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));

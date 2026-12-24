@@ -95,7 +95,9 @@ pub(super) fn simd_cmp_i32<S: Simd>(
 
 #[inline(always)]
 pub(super) fn simd_quantize_d24<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
-    let zc = z.max(S::f32s::splat(simd, 0.0)).min(S::f32s::splat(simd, 1.0));
+    let zc = z
+        .max_precise(S::f32s::splat(simd, 0.0))
+        .min_precise(S::f32s::splat(simd, 1.0));
     let scale = S::f64s::splat(simd, D24_MAX_F64);
     let (lo, hi) = zc.widen();
     let lo_i = S::i64s::truncate_from((lo * scale).round_ties_even());
@@ -107,7 +109,9 @@ pub(super) fn simd_quantize_d24<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
 
 #[inline(always)]
 pub(super) fn simd_quantize_d16<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
-    let zc = z.max(S::f32s::splat(simd, 0.0)).min(S::f32s::splat(simd, 1.0));
+    let zc = z
+        .max_precise(S::f32s::splat(simd, 0.0))
+        .min_precise(S::f32s::splat(simd, 1.0));
     let d16_max = S::f32s::splat(simd, D16_MAX);
     let half = S::f32s::splat(simd, 0.5);
     S::i32s::truncate_from(zc.mul_add(d16_max, half))
@@ -185,7 +189,7 @@ fn early_z_tile_d32f_simd<S: Simd>(
             let b1 = dy.mul_add(db1_dy, dx * db1_dx);
             let b2 = dy.mul_add(db2_dy, dx * db2_dx);
             let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-            let src_z = z_raw.max(zmin).min(zmax);
+            let src_z = z_raw.max_precise(zmin).min_precise(zmax);
             let dst_z = S::f32s::from_slice(simd, &z_tile[lane..lane + w]);
             let bits = simd_cmp_f32(simd, src_z, dst_z, cmp).to_bitmask() & chunk_mask_bits;
             pass_mask |= bits << lane;
@@ -229,7 +233,7 @@ fn early_z_tile_d24_simd<S: Simd>(
             let b1 = dy.mul_add(db1_dy, dx * db1_dx);
             let b2 = dy.mul_add(db2_dy, dx * db2_dx);
             let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-            let src_z = z_raw.max(zmin).min(zmax);
+            let src_z = z_raw.max_precise(zmin).min_precise(zmax);
             let src_q = simd_quantize_d24(simd, src_z);
             let dst_q =
                 S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>() & d24_mask;
@@ -282,7 +286,7 @@ unsafe fn early_z_tile_d16_simd<S: Simd>(
                     let b1 = dy.mul_add(db1_dy, dx * db1_dx);
                     let b2 = dy.mul_add(db2_dy, dx * db2_dx);
                     let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-                    let src_z = z_raw.max(zmin).min(zmax);
+                    let src_z = z_raw.max_precise(zmin).min_precise(zmax);
                     let src_q = simd_quantize_d16(simd, src_z);
                     let dst_q = dst_u32.bitcast::<S::i32s>();
                     let bits = simd_cmp_i32(simd, src_q, dst_q, cmp).to_bitmask() & chunk_mask_w;

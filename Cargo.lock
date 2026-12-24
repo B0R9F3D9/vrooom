@@ -456,6 +456,7 @@ dependencies = [
  "vrooom-rast",
  "vrooom-sched",
  "vrooom-spirv",
+ "vrooom-tex",
 ]
 
 [[package]]
@@ -482,6 +483,15 @@ version = "0.1.0"
 [[package]]
 name = "vrooom-spirv"
 version = "0.1.0"
+
+[[package]]
+name = "vrooom-tex"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "libc",
+ "vrooom-vk",
+]
 
 [[package]]
 name = "vrooom-vk"

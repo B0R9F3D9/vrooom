@@ -19,6 +19,7 @@ members = [
     "crates/vrooom-spirv",
     "crates/vrooom-sched",
     "crates/vrooom-cmd",
+    "crates/vrooom-tex",
     "crates/vrooom-jit",
     "crates/vrooom-rast",
     "crates/vrooom-rop",

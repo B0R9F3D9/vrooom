@@ -84,6 +84,18 @@ rust_library_rlib {
 }
 
 rust_library_rlib {
+    name: "libvrooom_tex",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_tex",
+    srcs: ["crates/vrooom-tex/src/lib.rs"],
+    rustlibs: [
+        "libfearless_simd_vrooom",
+        "liblibc",
+        "libvrooom_vk",
+    ],
+}
+
+rust_library_rlib {
     name: "libvrooom_jit",
     defaults: ["vrooom_rust_defaults"],
     crate_name: "vrooom_jit",
@@ -98,6 +110,7 @@ rust_library_rlib {
         "libvrooom_rast",
         "libvrooom_sched",
         "libvrooom_spirv",
+        "libvrooom_tex",
     ],
 }
 
@@ -107,7 +120,7 @@ rust_library_rlib {
     crate_name: "vrooom_rop",
     srcs: ["crates/vrooom-rop/src/lib.rs"],
     rustlibs: [
-        "libfearless_simd",
+        "libfearless_simd_vrooom",
         "libvrooom_rast",
         "libvrooom_sched",
         "libvrooom_vk",
@@ -181,6 +194,18 @@ rust_test {
 }
 
 rust_test {
+    name: "vrooom_tex_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_tex",
+    srcs: ["crates/vrooom-tex/src/lib.rs"],
+    rustlibs: [
+        "libfearless_simd_vrooom",
+        "liblibc",
+        "libvrooom_vk",
+    ],
+}
+
+rust_test {
     name: "vrooom_jit_test",
     defaults: ["vrooom_rust_defaults"],
     crate_name: "vrooom_jit",
@@ -195,6 +220,7 @@ rust_test {
         "libvrooom_rast",
         "libvrooom_sched",
         "libvrooom_spirv",
+        "libvrooom_tex",
     ],
 }
 
@@ -204,7 +230,7 @@ rust_test {
     crate_name: "vrooom_rop",
     srcs: ["crates/vrooom-rop/src/lib.rs"],
     rustlibs: [
-        "libfearless_simd",
+        "libfearless_simd_vrooom",
         "libvrooom_rast",
         "libvrooom_sched",
         "libvrooom_vk",

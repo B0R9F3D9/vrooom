@@ -21,7 +21,7 @@
 //! When the `workload-hist` Cargo feature is disabled (the default), every recording helper
 //! compiles to an empty `#[inline(always)]` no-op with zero runtime or code-size overhead.
 
-use crate::runtime::{DescriptorImageBinding, DescriptorSamplerBinding, TexWaveRequest};
+use crate::abi::{DescriptorImageBinding, DescriptorSamplerBinding, TexWaveRequest};
 
 pub const CAT_TEX_SAMPLE: u8 = 1;
 pub const CAT_IMG_OP: u8 = 2;
@@ -278,7 +278,7 @@ pub fn pack_tex_sample_key(
     samp: &DescriptorSamplerBinding,
     flags: u32,
 ) -> (u64, u64) {
-    use crate::runtime::IMG_CHROMA_UNCACHED_RO;
+    use crate::abi::IMG_CHROMA_UNCACHED_RO;
     use crate::texture::{
         SAMPLE_FLAG_ARRAYED, SAMPLE_FLAG_BIAS, SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_DIM_1D,
         SAMPLE_FLAG_DIM_3D, SAMPLE_FLAG_DIM_CUBE, SAMPLE_FLAG_DREF, SAMPLE_FLAG_EXPLICIT_LOD,
@@ -678,7 +678,7 @@ mod enabled {
             && (img.swizzle[2] == 0 || img.swizzle[2] == 5)
             && (img.swizzle[3] == 0 || img.swizzle[3] == 6));
         let dim_code = (img.view_type as u8).min(15);
-        let uncached = (img.chroma_flags & crate::runtime::IMG_CHROMA_UNCACHED_RO) != 0;
+        let uncached = (img.chroma_flags & crate::abi::IMG_CHROMA_UNCACHED_RO) != 0;
         let (k0, k1) = pack_img_op_key(
             op,
             path,

@@ -25,7 +25,7 @@
 //! - `VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM` (1000156006)
 //! - Plus arbitrary single-plane formats sampled with an attached `VkSamplerYcbcrConversion`.
 
-use crate::runtime::{
+use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, IMG_LAYOUT_YCBCR_MULTIPLANE,
     IMG_LAYOUT_YCBCR_PACKED422,
 };

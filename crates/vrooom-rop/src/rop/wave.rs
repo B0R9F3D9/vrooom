@@ -713,10 +713,10 @@ fn rt_tile_opaque_full_simd<S: Simd, const IS_BGRA: bool>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
-        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
@@ -742,10 +742,10 @@ fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool>
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
         let inv_a = one - sa;
         let sa255 = sa * c255;
 
@@ -756,13 +756,13 @@ fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool>
         let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
         let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
 
-        let or = sr.mul_add(sa255, dr.mul_add(inv_a, half)).min(c255_5);
-        let og = sg.mul_add(sa255, dg.mul_add(inv_a, half)).min(c255_5);
-        let ob = sb.mul_add(sa255, db.mul_add(inv_a, half)).min(c255_5);
+        let or = sr.mul_add(sa255, dr.mul_add(inv_a, half)).min_precise(c255_5);
+        let og = sg.mul_add(sa255, dg.mul_add(inv_a, half)).min_precise(c255_5);
+        let ob = sb.mul_add(sa255, db.mul_add(inv_a, half)).min_precise(c255_5);
         let oa = if SAME_ALPHA {
-            sa.mul_add(sa255, da.mul_add(inv_a, half)).min(c255_5)
+            sa.mul_add(sa255, da.mul_add(inv_a, half)).min_precise(c255_5)
         } else {
-            (sa255 + da.mul_add(inv_a, half)).min(c255_5)
+            (sa255 + da.mul_add(inv_a, half)).min_precise(c255_5)
         };
 
         let ri = S::i32s::truncate_from(or).bitcast::<S::u32s>();
@@ -789,10 +789,10 @@ fn rt_tile_premul_over_simd<S: Simd, const IS_BGRA: bool>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
         let inv_a = one - sa;
 
         let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
@@ -802,10 +802,10 @@ fn rt_tile_premul_over_simd<S: Simd, const IS_BGRA: bool>(
         let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
         let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
 
-        let or = sr.mul_add(c255, dr.mul_add(inv_a, half)).min(c255_5);
-        let og = sg.mul_add(c255, dg.mul_add(inv_a, half)).min(c255_5);
-        let ob = sb.mul_add(c255, db.mul_add(inv_a, half)).min(c255_5);
-        let oa = sa.mul_add(c255, da.mul_add(inv_a, half)).min(c255_5);
+        let or = sr.mul_add(c255, dr.mul_add(inv_a, half)).min_precise(c255_5);
+        let og = sg.mul_add(c255, dg.mul_add(inv_a, half)).min_precise(c255_5);
+        let ob = sb.mul_add(c255, db.mul_add(inv_a, half)).min_precise(c255_5);
+        let oa = sa.mul_add(c255, da.mul_add(inv_a, half)).min_precise(c255_5);
 
         let ri = S::i32s::truncate_from(or).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(og).bitcast::<S::u32s>();
@@ -829,10 +829,10 @@ fn rt_tile_additive_simd<S: Simd, const IS_BGRA: bool>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
-        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
@@ -862,10 +862,10 @@ fn rt_tile_modulate_simd<S: Simd, const IS_BGRA: bool, const DOUBLE: bool>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one) * scale;
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one) * scale;
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one) * scale;
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one) * scale;
+        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one) * scale;
+        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one) * scale;
+        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one) * scale;
+        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one) * scale;
 
         let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
         let dc0 = S::f32s::float_from((d & ff).bitcast::<S::i32s>());
@@ -874,10 +874,10 @@ fn rt_tile_modulate_simd<S: Simd, const IS_BGRA: bool, const DOUBLE: bool>(
         let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
         let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
 
-        let ri = S::i32s::truncate_from(sr.mul_add(dr, half).min(c255_5)).bitcast::<S::u32s>();
-        let gi = S::i32s::truncate_from(sg.mul_add(dg, half).min(c255_5)).bitcast::<S::u32s>();
-        let bi = S::i32s::truncate_from(sb.mul_add(db, half).min(c255_5)).bitcast::<S::u32s>();
-        let ai = S::i32s::truncate_from(sa.mul_add(da, half).min(c255_5)).bitcast::<S::u32s>();
+        let ri = S::i32s::truncate_from(sr.mul_add(dr, half).min_precise(c255_5)).bitcast::<S::u32s>();
+        let gi = S::i32s::truncate_from(sg.mul_add(dg, half).min_precise(c255_5)).bitcast::<S::u32s>();
+        let bi = S::i32s::truncate_from(sb.mul_add(db, half).min_precise(c255_5)).bitcast::<S::u32s>();
+        let ai = S::i32s::truncate_from(sa.mul_add(da, half).min_precise(c255_5)).bitcast::<S::u32s>();
         pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai).store_slice(&mut tile.0[lane..lane + w]);
         lane += w;
     }
@@ -1161,10 +1161,10 @@ fn rt_tile_a2b10g10r10_opaque_simd<S: Simd>(simd: S, tile: &mut TileU32, soa: &[
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
-        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
         let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
@@ -1192,10 +1192,10 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max(zero).min(one);
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max(zero).min(one);
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max(zero).min(one);
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max(zero).min(one);
+        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
+        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
+        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
         let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
         let dr = S::f32s::float_from((d & m3ff).bitcast::<S::i32s>()) * inv1023;
         let dg = S::f32s::float_from(((d >> 10) & m3ff).bitcast::<S::i32s>()) * inv1023;
@@ -1241,10 +1241,10 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
             }
             _ => (sr + dr, sg + dg, sb + db, sa + da),
         };
-        let ri = S::i32s::truncate_from(or_.max(zero).min(one).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let gi = S::i32s::truncate_from(og.max(zero).min(one).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let bi = S::i32s::truncate_from(ob.max(zero).min(one).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let ai = S::i32s::truncate_from(oa.max(zero).min(one).mul_add(c3, half)).bitcast::<S::u32s>();
+        let ri = S::i32s::truncate_from(or_.max_precise(zero).min_precise(one).mul_add(c1023, half)).bitcast::<S::u32s>();
+        let gi = S::i32s::truncate_from(og.max_precise(zero).min_precise(one).mul_add(c1023, half)).bitcast::<S::u32s>();
+        let bi = S::i32s::truncate_from(ob.max_precise(zero).min_precise(one).mul_add(c1023, half)).bitcast::<S::u32s>();
+        let ai = S::i32s::truncate_from(oa.max_precise(zero).min_precise(one).mul_add(c3, half)).bitcast::<S::u32s>();
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
         packed.store_slice(&mut tile.0[lane..lane + w]);
         lane += w;
