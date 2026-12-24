@@ -130,11 +130,16 @@ fn bilerp_rgba<S: Simd>(
 
 #[cold]
 #[inline(never)]
-fn wrap_vec_slow_slice(raw: &[i32], out: &mut [i32], size: i32, mode: u32) {
+fn wrap_vec_slow<S: Simd>(simd: S, c: S::i32s, size: i32, mode: u32) -> S::i32s {
     let pow2 = (size & (size - 1)) == 0;
-    for l in 0..raw.len() {
+    let w = S::i32s::LEN;
+    let mut raw = [0i32; 16];
+    let mut out = [0i32; 16];
+    c.store_slice(&mut raw[..w]);
+    for l in 0..w {
         out[l] = wrap_fast_2d(raw[l], size, pow2, mode);
     }
+    S::i32s::from_slice(simd, &out[..w])
 }
 
 #[inline(always)]
@@ -162,12 +167,7 @@ fn wrap_vec<S: Simd, const ADDR: u8, const POW2: bool>(
     if in_range.all_true() {
         return c;
     }
-    let w = S::i32s::LEN;
-    let mut raw = [0i32; 16];
-    let mut out = [0i32; 16];
-    c.store_slice(&mut raw[..w]);
-    wrap_vec_slow_slice(&raw[..w], &mut out[..w], size, mode);
-    S::i32s::from_slice(simd, &out[..w])
+    wrap_vec_slow::<S>(simd, c, size, mode)
 }
 
 #[inline(always)]
@@ -285,11 +285,9 @@ unsafe fn gather_bilinear_u32<S: Simd>(
         .saturating_add((mw as u64).saturating_mul(4))
         <= i32::MAX as u64;
     let adj = (x0_v + S::i32s::splat(simd, 1)).simd_eq(x1_v).all_true();
-    let mut p00 = [0u32; 16];
-    let mut p10 = [0u32; 16];
-    let mut p01 = [0u32; 16];
-    let mut p11 = [0u32; 16];
     if adj {
+        let mut q0 = [0u64; 16];
+        let mut q1 = [0u64; 16];
         if fits_i32 {
             let stride_v = S::i32s::splat(simd, stride as i32);
             let xo_v = x0_v << 2;
@@ -300,12 +298,8 @@ unsafe fn gather_bilinear_u32<S: Simd>(
             off0_v.store_slice(&mut off0[..w]);
             off1_v.store_slice(&mut off1[..w]);
             for l in 0..w {
-                let q0 = core::ptr::read_unaligned(base_ptr.add(off0[l] as usize) as *const u64);
-                let q1 = core::ptr::read_unaligned(base_ptr.add(off1[l] as usize) as *const u64);
-                p00[l] = q0 as u32;
-                p10[l] = (q0 >> 32) as u32;
-                p01[l] = q1 as u32;
-                p11[l] = (q1 >> 32) as u32;
+                q0[l] = core::ptr::read_unaligned(base_ptr.add(off0[l] as usize) as *const u64);
+                q1[l] = core::ptr::read_unaligned(base_ptr.add(off1[l] as usize) as *const u64);
             }
         } else {
             let mut x0 = [0i32; 16];
@@ -316,19 +310,28 @@ unsafe fn gather_bilinear_u32<S: Simd>(
             y1_v.store_slice(&mut y1[..w]);
             for l in 0..w {
                 let xo = (x0[l] as usize) * 4;
-                let q0 = core::ptr::read_unaligned(
+                q0[l] = core::ptr::read_unaligned(
                     base_ptr.add((y0[l] as usize) * stride + xo) as *const u64,
                 );
-                let q1 = core::ptr::read_unaligned(
+                q1[l] = core::ptr::read_unaligned(
                     base_ptr.add((y1[l] as usize) * stride + xo) as *const u64,
                 );
-                p00[l] = q0 as u32;
-                p10[l] = (q0 >> 32) as u32;
-                p01[l] = q1 as u32;
-                p11[l] = (q1 >> 32) as u32;
             }
         }
-    } else {
+        let half = w >> 1;
+        let q0_lo = S::u64s::from_slice(simd, &q0[..half]).bitcast::<S::u32s>();
+        let q0_hi = S::u64s::from_slice(simd, &q0[half..w]).bitcast::<S::u32s>();
+        let q1_lo = S::u64s::from_slice(simd, &q1[..half]).bitcast::<S::u32s>();
+        let q1_hi = S::u64s::from_slice(simd, &q1[half..w]).bitcast::<S::u32s>();
+        let (p00, p10) = q0_lo.deinterleave(q0_hi);
+        let (p01, p11) = q1_lo.deinterleave(q1_hi);
+        return (p00, p10, p01, p11);
+    }
+    let mut p00 = [0u32; 16];
+    let mut p10 = [0u32; 16];
+    let mut p01 = [0u32; 16];
+    let mut p11 = [0u32; 16];
+    {
         let mut x0 = [0i32; 16];
         let mut x1 = [0i32; 16];
         x0_v.store_slice(&mut x0[..w]);
