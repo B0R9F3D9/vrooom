@@ -17,6 +17,14 @@
 //! Implements the Khronos Vulkan Loader <-> ICD v7 interface (`vk_icd.h`) backed
 //! by VROOOM's zero-dynamic-allocation pools, bounded rings, per-device Command
 //! Processor thread, Cranelift wide-wave SIMD JIT, and adaptive multicore pool.
+//!
+//! ## File Map
+//! - **Loader Interface & Dispatch Table (`vk_icdGetInstanceProcAddr`)**: lines ~100–605
+//! - **Physical Device Properties, Features, Formats & Extensions**: lines ~607–3015
+//! - **Instance, Device, Memory, Buffer, Image & View Entrypoints**: lines ~3020–7000
+//! - **Samplers, Descriptor Pools/Sets/Templates & Pipelines**: lines ~7000–9800
+//! - **Command Pools, Command Buffers & `vkCmd*` Recorders**: lines ~9800–14500
+//! - **Queue Submit/Wait, WSI Swapchain, Ray-Tracing & Extension Entrypoints**: lines ~14500–end
 
 pub mod android;
 pub use vrooom_rop::depth_stencil;

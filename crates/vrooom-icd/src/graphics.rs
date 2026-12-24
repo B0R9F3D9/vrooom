@@ -20,6 +20,14 @@
 //! - Single-threaded & super-tile-sharded parallel rasterizer (`VROOOM_RAST_THREADS`)
 //! - Pull-model Cranelift Fragment Shader execution + ROP (depth test, alpha blend, format pack)
 //! - Vertex input SOA gatherer + `vkCmdCopyImageToBuffer` + attachment clears.
+//!
+//! ## File Map
+//! - **Screen Tile Cache (`ScreenTileCache`, Quarter Pools, Fast-Clear Tracking)**: lines ~80–2500
+//! - **Graphics Object States (`ImageState`, `ImageViewState`, `RenderPass`, `GraphicsPipeline`)**: lines ~2503–3585
+//! - **Fixed-Size `GraphicsArena` & Vertex SOA Gather**: lines ~3589–4105
+//! - **Tile-Based & Super-Tile-Sharded Rasterization / FS Execution**: lines ~4108–10350
+//! - **Image/Buffer Copies, Blits (`fearless_simd` row helpers) & Clears**: lines ~10354–11895
+//! - **Unit Tests**: lines ~11897–end
 
 use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};

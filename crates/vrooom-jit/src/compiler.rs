@@ -25,6 +25,16 @@
 //!   computes linear `(\beta_1, \beta_2)` and perspective `(I, J)` once per 2×2 quad,
 //!   and every varying `OpLoad` pulls `(P0, P10, P20)` from `TriangleSetup` in 2 FMAs
 //!   and zero divisions.
+//!
+//! ## File Map
+//! - **Shader types & compile entrypoints** (`compile_compute_shader`, `compile_vertex_shader`,
+//!   `compile_geometry_shader`, `compile_fragment_shader`): lines ~115–5505
+//! - **SPIR-V pre-passes** (inlining, DCE, loop unrolling, scalarization, wave-tex analysis):
+//!   lines ~600–4300
+//! - **Runtime math/texture helper imports** (`MathHelperIds`/`MathHelperRefs`): lines ~5507–6112
+//! - **`FunctionLowerer` IR lowering** (SSA/pointers, structured CF & barrier coroutines,
+//!   memory/descriptors/BDA, ALU/subgroups, image/texture ops, atomics, ray-query): lines ~6115–25800
+//! - **Unit & end-to-end JIT tests**: lines ~25800–end
 
 use std::collections::{HashMap, HashSet};
 use std::mem::offset_of;

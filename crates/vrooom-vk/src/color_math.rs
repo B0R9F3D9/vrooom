@@ -168,3 +168,66 @@ pub fn linear_to_srgb_u8(v: f32) -> u8 {
     let idx = (c * 16383.0 + 0.5) as usize;
     LINEAR_TO_SRGB_LUT.get_or_init(init_linear_to_srgb)[idx.min(16383)]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_roundtrip_specials_subnormals_and_rounding() {
+        // Signed zeros
+        assert_eq!(f16_to_f32_bits(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f16_to_f32_bits(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_rtz_bits(-0.0), 0x8000);
+
+        // Infinities and NaNs
+        assert_eq!(f16_to_f32_bits(0x7C00), f32::INFINITY);
+        assert_eq!(f16_to_f32_bits(0xFC00), f32::NEG_INFINITY);
+        assert!(f16_to_f32_bits(0x7E00).is_nan());
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xFC00);
+        assert_ne!(f32_to_f16_bits(f32::NAN) & 0x03FF, 0);
+        assert_eq!(f32_to_f16_bits(f32::NAN) & 0x7C00, 0x7C00);
+
+        // Overflow: RNE -> Inf, RTZ -> max finite (65504.0 = 0x7BFF)
+        assert_eq!(f32_to_f16_bits(100_000.0), 0x7C00);
+        assert_eq!(f32_to_f16_bits(-100_000.0), 0xFC00);
+        assert_eq!(f32_to_f16_rtz_bits(100_000.0), 0x7BFF);
+        assert_eq!(f32_to_f16_rtz_bits(-100_000.0), 0xFBFF);
+
+        // Exhaustive finite f16 -> f32 -> f16 exact round-trip (all 65536 patterns minus NaNs)
+        for h in 0..=u16::MAX {
+            if (h & 0x7C00) == 0x7C00 && (h & 0x03FF) != 0 {
+                continue; // NaN payload may canonicalize quiet bit
+            }
+            let f = f16_to_f32_bits(h);
+            assert_eq!(f32_to_f16_bits(f), h, "RNE roundtrip failed for {h:#06x}");
+            assert_eq!(f32_to_f16_rtz_bits(f), h, "RTZ roundtrip failed for {h:#06x}");
+        }
+
+        // Ties-to-even check between 1.0 (0x3C00) and 1.0 + 2^-10 (0x3C01)
+        let half_ulp = 2.0f32.powi(-11);
+        assert_eq!(f32_to_f16_bits(1.0 + half_ulp), 0x3C00); // ties to even (0)
+        assert_eq!(
+            f32_to_f16_bits(1.0 + 2.0f32.powi(-10) + half_ulp),
+            0x3C02
+        ); // ties to even (2)
+        assert_eq!(
+            f32_to_f16_rtz_bits(1.0 + 2.0f32.powi(-10) + half_ulp),
+            0x3C01
+        ); // RTZ truncates
+    }
+
+    #[test]
+    fn srgb_u8_linear_roundtrip_and_clamping() {
+        for v in 0..=255u8 {
+            let lin = srgb_u8_to_linear(v);
+            assert!(lin >= 0.0 && lin <= 1.0);
+            assert_eq!(linear_to_srgb_u8(lin), v, "sRGB roundtrip mismatch at {v}");
+        }
+        assert_eq!(linear_to_srgb_u8(-1.0), 0);
+        assert_eq!(linear_to_srgb_u8(2.0), 255);
+    }
+}

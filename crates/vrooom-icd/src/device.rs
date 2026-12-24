@@ -14,6 +14,14 @@
 
 //! Per-device fixed-size pools, zero-alloc compute & graphics wave arenas,
 //! Command Processor token interpreter, and worker-pool executor for VROOOM.
+//!
+//! ## File Map
+//! - **Sync, Memory, Buffers, Descriptors, Pipelines & Query Pools**: lines ~140–2520
+//! - **Compute Wave Arena & Ray-Tracing `AsCmdJob` Execution**: lines ~2525–3380
+//! - **Dispatchable Device / Queue / CommandBuffer & `CpShared`**: lines ~3380–3800
+//! - **CP Token Interpreter & Direct-Threaded Handlers**: lines ~3800–6750
+//! - **Compute & Graphics Draw / Raster / Descriptor Resolution**: lines ~6750–16380
+//! - **`VrooomDevice` Lifecycle (`new` / `Drop`) & Unit Tests**: lines ~16385–end
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
