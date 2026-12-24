@@ -37,7 +37,7 @@ rust_defaults {
             // ARMv8.0-A NEON 128-bit baseline per docs/DESIGN.md.
         },
         x86_64: {
-            // Baseline SSE2 with runtime AVX2+FMA dispatch (no AVX-512) per docs/DESIGN.md.
+            // Baseline SSE2 with runtime SSE4.2/AVX2/AVX-512 dispatch via fearless_simd.
         },
     },
 }
@@ -79,6 +79,7 @@ rust_library_rlib {
     crate_name: "vrooom_rast",
     srcs: ["crates/vrooom-rast/src/lib.rs"],
     rustlibs: [
+        "libfearless_simd_vrooom",
         "libvrooom_sched",
     ],
 }
@@ -189,6 +190,7 @@ rust_test {
     crate_name: "vrooom_rast",
     srcs: ["crates/vrooom-rast/src/lib.rs"],
     rustlibs: [
+        "libfearless_simd_vrooom",
         "libvrooom_sched",
     ],
 }
