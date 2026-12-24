@@ -19,12 +19,12 @@
 //! Processor thread, Cranelift wide-wave SIMD JIT, and adaptive multicore pool.
 
 pub mod android;
-mod depth_stencil;
+pub use vrooom_rop::depth_stencil;
 mod device;
 mod graphics;
 mod perfetto;
 mod pipeline_bin;
-mod rop;
+pub use vrooom_rop::rop;
 mod stats;
 pub mod sync_file;
 mod wsi;
