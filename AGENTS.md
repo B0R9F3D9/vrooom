@@ -10,11 +10,11 @@ VROOOM (**Vulkan Rust Out-of-Order Machine**) is a pure-Rust software Vulkan 1.4
 | `vrooom-spirv` | `crates/vrooom-spirv` | Zero-dep SPIR-V decoder, specialization constant evaluator, memoized type layout/size/alignment, and pre-JIT structural validator (`validate_for_jit`). |
 | `vrooom-sched` | `crates/vrooom-sched` | Lock-free `BoundedRing`, `SlotPool`, `ConcurrentSlab`, magazine index pools, Morton tile/super-tile math, and adaptive `WorkerPool` / `SuperTileScheduler`. |
 | `vrooom-cmd` | `crates/vrooom-cmd` | 64B-aligned 128 KiB `TokenChunk` command streams, POD command payloads, and direct-threaded limited-tail-call command buffer execution. |
-| `vrooom-rast` | `crates/vrooom-rast` | Guard-band / plane clipping, triangle setup (`TriangleSetup`), half-space edge evaluation (1×, 4× MSAA, subpixel, conservative super-tile), line/point expansion. |
-| `vrooom-rop` | `crates/vrooom-rop` | Zero-WSI, zero-Cranelift color ROP, quad-linear tile caches (`TileU32`/`TileMsaa4`), 16 logic ops, Vulkan blending, depth/stencil (`D16`/`D24S8`/`D32F`/`D32S8`/`S8`), Hi-Z, fast clears, and MSAA4 resolves (`fearless_simd`). |
+| `vrooom-rast` | `crates/vrooom-rast` | Guard-band / plane clipping (`clip.rs`), triangle setup & SOA vertex pretransform (`setup.rs`), portable `fearless_simd` half-space edge evaluation (`edges.rs`: 1×, spill-free 4× MSAA, subpixel, conservative super-tile). |
+| `vrooom-rop` | `crates/vrooom-rop` | Zero-WSI, zero-Cranelift color ROP, quad-linear tile caches (`TileU32`/`TileMsaa4`), 16 logic ops, Vulkan blending, depth/stencil (`D16`/`D24S8`/`D32F`/`D32S8`/`S8`), Hi-Z, fast clears, MSAA4 resolves, and image blit row helpers (`blit.rs`, `fearless_simd`). |
 | `vrooom-tex` | `crates/vrooom-tex` | Zero-Cranelift texture/image sampling ABI (`DescriptorTable`), portable `fearless_simd` wave & quad samplers, shared 64 KiB 2D RO texture tile cache, ETC2/ASTC/YCbCr decoders, and workload histograms. |
-| `vrooom-jit` | `crates/vrooom-jit` | Cranelift SIMD4-strip shader compiler (CS/VS/GS/FS), barrier coroutines, double-buffered `JitArenaPool`, `SamplerHelperCache`, BVH2 BLAS/TLAS & RayQuery (`rt.rs`), and hardened BDA/AS registries (`runtime.rs`). |
-| `vrooom-icd` | `crates/vrooom-icd` | Vulkan ICD v7 entrypoints (`libvulkan_vrooom.so`), per-device CP thread, descriptor/memory/sync/pipeline pools, graphics execution, WSI (Wayland/X11/Headless/Android HAL+AHB), optional Perfetto tracing & `traced` IPC. |
+| `vrooom-jit` | `crates/vrooom-jit` | Cranelift SIMD4-strip shader compiler (`compiler/{mod,prepass,helpers,lower_core,wave_cf,ptr,mem_ops,alu,image,atomic_subgroup,tests}.rs`), barrier coroutines, double-buffered `JitArenaPool`, `SamplerHelperCache`, BVH2 BLAS/TLAS & RayQuery (`rt.rs`), and hardened BDA/AS registries (`runtime.rs`). |
+| `vrooom-icd` | `crates/vrooom-icd` | Vulkan ICD v7 entrypoints (`lib.rs` + `entry/{phys_dev,resources,descriptors,pipelines,cmd_record,cmd_misc,sync_debug,wsi_rt}.rs`), per-device CP & pools (`device/`), tile-based graphics engine (`graphics/`), WSI (Wayland/X11/Headless/Android HAL+AHB), optional Perfetto tracing & `traced` IPC. |
 
 ## Build & Test Commands
 
