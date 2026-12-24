@@ -725,23 +725,42 @@ pub(super) fn pack_unorm8_vec<S: Simd, const IS_BGRA: bool>(
     }
 }
 
+/// Clamp a float SIMD vector to `[0, 1]` with Vulkan NaN -> 0 semantics on all backends.
+#[inline(always)]
+fn clamp_unit_f32<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
+    let zero = S::f32s::splat(simd, 0.0);
+    let one = S::f32s::splat(simd, 1.0);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // All x86_64 SIMD backends implement max/min with `MAXPS`/`MINPS`, which return
+        // the second operand when a lane is NaN, so with non-NaN bounds `x.max(0).min(1)`
+        // maps NaN and -Inf to 0.0 and +Inf to 1.0. The scalar `Fallback` backend uses
+        // `f32::max`/`f32::min` (returning the non-NaN operand), which gives the same
+        // result. This avoids the compare+blend sequence emitted by `max_precise` on AVX2.
+        x.max(zero).min(one)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // NEON's non-precise vmax/vmin propagate NaN, so use vmaxnm/vminnm there.
+        x.max_precise(zero).min_precise(one)
+    }
+}
+
 #[inline(always)]
 fn rt_tile_opaque_full_simd<S: Simd, const IS_BGRA: bool>(
     simd: S,
     tile: &mut TileU32,
     soa: &[f32; 256],
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let c255 = S::f32s::splat(simd, 255.0);
     let half = S::f32s::splat(simd, 0.5);
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
-        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+        let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let g = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let b = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let a = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
@@ -758,7 +777,6 @@ fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool>
     tile: &mut TileU32,
     soa: &[f32; 256],
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
     let one = S::f32s::splat(simd, 1.0);
     let c255 = S::f32s::splat(simd, 255.0);
     let c255_5 = S::f32s::splat(simd, 255.5);
@@ -767,10 +785,10 @@ fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool>
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+        let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
         let inv_a = one - sa;
         let sa255 = sa * c255;
 
@@ -781,13 +799,13 @@ fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool>
         let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
         let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
 
-        let or = sr.mul_add(sa255, dr.mul_add(inv_a, half)).min_precise(c255_5);
-        let og = sg.mul_add(sa255, dg.mul_add(inv_a, half)).min_precise(c255_5);
-        let ob = sb.mul_add(sa255, db.mul_add(inv_a, half)).min_precise(c255_5);
+        let or = sr.mul_add(sa255, dr.mul_add(inv_a, half)).min(c255_5);
+        let og = sg.mul_add(sa255, dg.mul_add(inv_a, half)).min(c255_5);
+        let ob = sb.mul_add(sa255, db.mul_add(inv_a, half)).min(c255_5);
         let oa = if SAME_ALPHA {
-            sa.mul_add(sa255, da.mul_add(inv_a, half)).min_precise(c255_5)
+            sa.mul_add(sa255, da.mul_add(inv_a, half)).min(c255_5)
         } else {
-            (sa255 + da.mul_add(inv_a, half)).min_precise(c255_5)
+            (sa255 + da.mul_add(inv_a, half)).min(c255_5)
         };
 
         let ri = S::i32s::truncate_from(or).bitcast::<S::u32s>();
@@ -805,7 +823,6 @@ fn rt_tile_premul_over_simd<S: Simd, const IS_BGRA: bool>(
     tile: &mut TileU32,
     soa: &[f32; 256],
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
     let one = S::f32s::splat(simd, 1.0);
     let c255 = S::f32s::splat(simd, 255.0);
     let c255_5 = S::f32s::splat(simd, 255.5);
@@ -814,10 +831,10 @@ fn rt_tile_premul_over_simd<S: Simd, const IS_BGRA: bool>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+        let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
         let inv_a = one - sa;
 
         let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
@@ -827,10 +844,10 @@ fn rt_tile_premul_over_simd<S: Simd, const IS_BGRA: bool>(
         let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
         let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
 
-        let or = sr.mul_add(c255, dr.mul_add(inv_a, half)).min_precise(c255_5);
-        let og = sg.mul_add(c255, dg.mul_add(inv_a, half)).min_precise(c255_5);
-        let ob = sb.mul_add(c255, db.mul_add(inv_a, half)).min_precise(c255_5);
-        let oa = sa.mul_add(c255, da.mul_add(inv_a, half)).min_precise(c255_5);
+        let or = sr.mul_add(c255, dr.mul_add(inv_a, half)).min(c255_5);
+        let og = sg.mul_add(c255, dg.mul_add(inv_a, half)).min(c255_5);
+        let ob = sb.mul_add(c255, db.mul_add(inv_a, half)).min(c255_5);
+        let oa = sa.mul_add(c255, da.mul_add(inv_a, half)).min(c255_5);
 
         let ri = S::i32s::truncate_from(or).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(og).bitcast::<S::u32s>();
@@ -847,17 +864,15 @@ fn rt_tile_additive_simd<S: Simd, const IS_BGRA: bool>(
     tile: &mut TileU32,
     soa: &[f32; 256],
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let c255 = S::f32s::splat(simd, 255.0);
     let half = S::f32s::splat(simd, 0.5);
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
-        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+        let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let g = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let b = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let a = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
@@ -878,8 +893,6 @@ fn rt_tile_modulate_simd<S: Simd, const IS_BGRA: bool, const DOUBLE: bool>(
     tile: &mut TileU32,
     soa: &[f32; 256],
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let scale = S::f32s::splat(simd, if DOUBLE { 2.0 } else { 1.0 });
     let c255_5 = S::f32s::splat(simd, 255.5);
     let half = S::f32s::splat(simd, 0.5);
@@ -887,10 +900,10 @@ fn rt_tile_modulate_simd<S: Simd, const IS_BGRA: bool, const DOUBLE: bool>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one) * scale;
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one) * scale;
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one) * scale;
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one) * scale;
+        let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w])) * scale;
+        let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w])) * scale;
+        let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w])) * scale;
+        let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w])) * scale;
 
         let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
         let dc0 = S::f32s::float_from((d & ff).bitcast::<S::i32s>());
@@ -899,10 +912,10 @@ fn rt_tile_modulate_simd<S: Simd, const IS_BGRA: bool, const DOUBLE: bool>(
         let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
         let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
 
-        let ri = S::i32s::truncate_from(sr.mul_add(dr, half).min_precise(c255_5)).bitcast::<S::u32s>();
-        let gi = S::i32s::truncate_from(sg.mul_add(dg, half).min_precise(c255_5)).bitcast::<S::u32s>();
-        let bi = S::i32s::truncate_from(sb.mul_add(db, half).min_precise(c255_5)).bitcast::<S::u32s>();
-        let ai = S::i32s::truncate_from(sa.mul_add(da, half).min_precise(c255_5)).bitcast::<S::u32s>();
+        let ri = S::i32s::truncate_from(sr.mul_add(dr, half).min(c255_5)).bitcast::<S::u32s>();
+        let gi = S::i32s::truncate_from(sg.mul_add(dg, half).min(c255_5)).bitcast::<S::u32s>();
+        let bi = S::i32s::truncate_from(sb.mul_add(db, half).min(c255_5)).bitcast::<S::u32s>();
+        let ai = S::i32s::truncate_from(sa.mul_add(da, half).min(c255_5)).bitcast::<S::u32s>();
         pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai).store_slice(&mut tile.0[lane..lane + w]);
         lane += w;
     }
@@ -924,9 +937,9 @@ crate::define_simd_dispatch! {
     pub(super) unsafe fn rt_tile_modulate_fast<const IS_BGRA: bool, const DOUBLE: bool>(tile: &mut TileU32, soa: &[f32; 256]) => rt_tile_modulate_simd
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-#[inline]
-unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
+unsafe fn write_rt_tile_unorm8_scalar<const IS_BGRA: bool>(
     tile: &mut TileU32,
     tile_px_x: i32,
     tile_px_y: i32,
@@ -942,40 +955,6 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
     mode: u8,
     logic_op: sys::VkLogicOp,
 ) {
-    if surviving_mask == u64::MAX && quad_base == 0 && interior {
-        match mode {
-            MODE_OPAQUE_FULL => {
-                rt_tile_opaque_full_fast::<IS_BGRA>(tile, soa);
-                return;
-            }
-            MODE_ALPHA_OVER => {
-                rt_tile_alpha_over_fast::<IS_BGRA, false>(tile, soa);
-                return;
-            }
-            MODE_ALPHA_OVER_SAME => {
-                rt_tile_alpha_over_fast::<IS_BGRA, true>(tile, soa);
-                return;
-            }
-            MODE_PREMUL_OVER => {
-                rt_tile_premul_over_fast::<IS_BGRA>(tile, soa);
-                return;
-            }
-            MODE_ADDITIVE => {
-                rt_tile_additive_fast::<IS_BGRA>(tile, soa);
-                return;
-            }
-            MODE_MODULATE => {
-                rt_tile_modulate_fast::<IS_BGRA, false>(tile, soa);
-                return;
-            }
-            MODE_MODULATE_2X => {
-                rt_tile_modulate_fast::<IS_BGRA, true>(tile, soa);
-                return;
-            }
-            _ => {}
-        }
-    }
-
     let base_lane = (quad_base as usize) * 4;
     let write_mask = blend.write_mask;
     let mut mask = surviving_mask;
@@ -1097,6 +1076,76 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
+    tile: &mut TileU32,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    width: u32,
+    height: u32,
+    interior: bool,
+    quad_base: u32,
+    surviving_mask: u64,
+    soa: &[f32; 256],
+    src1_soa: *const f32,
+    blend: &ColorBlendState,
+    blend_constants: [f32; 4],
+    mode: u8,
+    logic_op: sys::VkLogicOp,
+) {
+    if surviving_mask == u64::MAX && quad_base == 0 && interior {
+        match mode {
+            MODE_OPAQUE_FULL => {
+                rt_tile_opaque_full_fast::<IS_BGRA>(tile, soa);
+                return;
+            }
+            MODE_ALPHA_OVER => {
+                rt_tile_alpha_over_fast::<IS_BGRA, false>(tile, soa);
+                return;
+            }
+            MODE_ALPHA_OVER_SAME => {
+                rt_tile_alpha_over_fast::<IS_BGRA, true>(tile, soa);
+                return;
+            }
+            MODE_PREMUL_OVER => {
+                rt_tile_premul_over_fast::<IS_BGRA>(tile, soa);
+                return;
+            }
+            MODE_ADDITIVE => {
+                rt_tile_additive_fast::<IS_BGRA>(tile, soa);
+                return;
+            }
+            MODE_MODULATE => {
+                rt_tile_modulate_fast::<IS_BGRA, false>(tile, soa);
+                return;
+            }
+            MODE_MODULATE_2X => {
+                rt_tile_modulate_fast::<IS_BGRA, true>(tile, soa);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    write_rt_tile_unorm8_scalar::<IS_BGRA>(
+        tile,
+        tile_px_x,
+        tile_px_y,
+        width,
+        height,
+        interior,
+        quad_base,
+        surviving_mask,
+        soa,
+        src1_soa,
+        blend,
+        blend_constants,
+        mode,
+        logic_op,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 unsafe fn write_rt_tile_srgb<const FMT: u32>(
     tile: &mut TileU32,
     tile_px_x: i32,
@@ -1178,18 +1227,16 @@ unsafe fn write_rt_tile_srgb<const FMT: u32>(
 
 #[inline(always)]
 fn rt_tile_a2b10g10r10_opaque_simd<S: Simd>(simd: S, tile: &mut TileU32, soa: &[f32; 256]) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let c1023 = S::f32s::splat(simd, 1023.0);
     let c3 = S::f32s::splat(simd, 3.0);
     let half = S::f32s::splat(simd, 0.5);
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
-        let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+        let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let g = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let b = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let a = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
         let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
@@ -1206,7 +1253,6 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
     tile: &mut TileU32,
     soa: &[f32; 256],
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
     let one = S::f32s::splat(simd, 1.0);
     let c1023 = S::f32s::splat(simd, 1023.0);
     let c3 = S::f32s::splat(simd, 3.0);
@@ -1217,10 +1263,10 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
     let w = S::f32s::LEN;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
-        let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+        let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
         let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
         let dr = S::f32s::float_from((d & m3ff).bitcast::<S::i32s>()) * inv1023;
         let dg = S::f32s::float_from(((d >> 10) & m3ff).bitcast::<S::i32s>()) * inv1023;
@@ -1266,10 +1312,10 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
             }
             _ => (sr + dr, sg + dg, sb + db, sa + da),
         };
-        let ri = S::i32s::truncate_from(or_.max_precise(zero).min_precise(one).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let gi = S::i32s::truncate_from(og.max_precise(zero).min_precise(one).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let bi = S::i32s::truncate_from(ob.max_precise(zero).min_precise(one).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let ai = S::i32s::truncate_from(oa.max_precise(zero).min_precise(one).mul_add(c3, half)).bitcast::<S::u32s>();
+        let ri = S::i32s::truncate_from(clamp_unit_f32(simd, or_).mul_add(c1023, half)).bitcast::<S::u32s>();
+        let gi = S::i32s::truncate_from(clamp_unit_f32(simd, og).mul_add(c1023, half)).bitcast::<S::u32s>();
+        let bi = S::i32s::truncate_from(clamp_unit_f32(simd, ob).mul_add(c1023, half)).bitcast::<S::u32s>();
+        let ai = S::i32s::truncate_from(clamp_unit_f32(simd, oa).mul_add(c3, half)).bitcast::<S::u32s>();
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
         packed.store_slice(&mut tile.0[lane..lane + w]);
         lane += w;
@@ -1977,3 +2023,54 @@ pub fn resolve_rt_tile_fn(
     Some(f)
 }
 
+#[cfg(test)]
+mod tests {
+    use fearless_simd::{prelude::*, Level};
+
+    const CLAMP_INPUTS: [f32; 9] = [
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -0.5,
+        0.5,
+        1.5,
+    ];
+    const CLAMP_EXPECTED: [f32; 9] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
+
+    fn check_clamp_unit_simd<S: Simd>(simd: S) {
+        let w = S::f32s::LEN;
+        let mut padded = [0.0f32; 64];
+        padded[..CLAMP_INPUTS.len()].copy_from_slice(&CLAMP_INPUTS);
+        let mut out = [0.0f32; 64];
+        let mut lane = 0usize;
+        while lane < CLAMP_INPUTS.len() {
+            let clamped =
+                super::clamp_unit_f32(simd, S::f32s::from_slice(simd, &padded[lane..lane + w]));
+            clamped.store_slice(&mut out[lane..lane + w]);
+            lane += w;
+        }
+        for (i, &expected) in CLAMP_EXPECTED.iter().enumerate() {
+            let got = out[i];
+            assert!(!got.is_nan(), "clamp_unit_f32 produced NaN for input {i}");
+            assert_eq!(got, expected, "clamp_unit_f32 mismatch for input {i}");
+        }
+    }
+
+    #[test]
+    fn clamp_unit_f32_matches_vulkan_nan_and_range_semantics() {
+        // `Fallback` is not compiled on x86_64 baseline targets unless
+        // `fearless_simd/force_support_fallback` is enabled. Its max/min implementation is
+        // `f32::max`/`f32::min`, so verify that exact scalar formula as well.
+        for (&x, &expected) in CLAMP_INPUTS.iter().zip(CLAMP_EXPECTED.iter()) {
+            let scalar = f32::max(x, 0.0).min(1.0);
+            assert!(!scalar.is_nan(), "fallback formula produced NaN for {x}");
+            assert_eq!(scalar, expected, "fallback formula mismatch for {x}");
+        }
+
+        let level = Level::new();
+        fearless_simd::dispatch!(level, simd => check_clamp_unit_simd(simd));
+    }
+}
