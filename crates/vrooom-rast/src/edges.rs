@@ -273,6 +273,38 @@ const ROW_BITS_TO_QUAD_EVEN: [u64; 256] = {
     tbl
 };
 
+/// Expands the low 4 bits of `n` into bit 0 of four consecutive bytes (`bit i` -> byte `i`).
+const NIBBLE_TO_BYTE_BITS: [u32; 16] = {
+    let mut tbl = [0u32; 16];
+    let mut n = 0usize;
+    while n < 16 {
+        let mut v = 0u32;
+        let mut x = 0usize;
+        while x < 4 {
+            if (n >> x) & 1 != 0 {
+                v |= 1u32 << (8 * x);
+            }
+            x += 1;
+        }
+        tbl[n] = v;
+        n += 1;
+    }
+    tbl
+};
+
+/// Interleaves the 3-bit `(x, y)` coordinates of an 8×8 row-major bitboard into Morton
+/// (Z-order) lane order (`x0, y0, x1, y1, x2, y2`) using three delta-swap bit permutations.
+#[inline(always)]
+fn morton_bits(mut x: u64) -> u64 {
+    let t = ((x >> 12) ^ x) & 0x0000_F0F0_0000_F0F0;
+    x ^= t ^ (t << 12);
+    let t = ((x >> 6) ^ x) & 0x00CC_00CC_00CC_00CC;
+    x ^= t ^ (t << 6);
+    let t = ((x >> 4) ^ x) & 0x00F0_00F0_00F0_00F0;
+    x ^= t ^ (t << 4);
+    x
+}
+
 #[inline(always)]
 fn rows_to_zorder_live(rows: [u8; 8]) -> u64 {
     ROW_BITS_TO_QUAD_EVEN[rows[0] as usize]
@@ -293,19 +325,30 @@ pub(crate) fn rows_to_zorder_masks(rows: [u8; 8]) -> (u64, u64) {
     (any * 0xF, live_mask)
 }
 
+/// Packs 16 bits sitting at positions `4*q` (`q = 0..16`) of `x` into a contiguous `u16`.
+#[inline(always)]
+fn compress_nibble_bits(mut x: u64) -> u16 {
+    x = (x | (x >> 3)) & 0x0303_0303_0303_0303;
+    x = (x | (x >> 6)) & 0x000F_000F_000F_000F;
+    x = (x | (x >> 12)) & 0x0000_00FF_0000_00FF;
+    (x | (x >> 24)) as u16
+}
+
 /// Collapse a 64-bit Z-order pixel mask (4 bits per quad) into a 16-bit quad mask where
 /// bit `q` is `1` iff all 4 pixels in quad `q` are set (`nibble == 0xF`).
 #[inline(always)]
 fn zorder_full_quad_mask(all_live: u64) -> u16 {
     let p2 = all_live & (all_live >> 1) & 0x5555_5555_5555_5555;
-    let mut p4 = p2 & (p2 >> 2) & 0x1111_1111_1111_1111;
-    let mut out = 0u16;
-    while p4 != 0 {
-        let bit = p4.trailing_zeros();
-        p4 &= p4 - 1;
-        out |= 1u16 << (bit >> 2);
+    let p4 = p2 & (p2 >> 2) & 0x1111_1111_1111_1111;
+    // Sparse edge tiles usually have 0 or 1 full quad; dense tiles use the SWAR pack.
+    if p4 & p4.wrapping_sub(1) == 0 {
+        return if p4 == 0 {
+            0
+        } else {
+            1u16 << (p4.trailing_zeros() >> 2)
+        };
     }
-    out
+    compress_nibble_bits(p4)
 }
 
 #[inline(always)]
@@ -600,60 +643,65 @@ impl TileEvalMsaa4 {
     };
 }
 
+/// Bit position of quad `q`'s top-left pixel in an 8×8 row-major bitboard (`8*y + x`).
+const QUAD_POS: [u8; 16] = {
+    let mut tbl = [0u8; 16];
+    let mut q = 0usize;
+    while q < 16 {
+        tbl[q] = (((q & 1) << 1)
+            | (((q >> 1) & 1) << 4)
+            | (((q >> 2) & 1) << 2)
+            | (((q >> 3) & 1) << 5)) as u8;
+        q += 1;
+    }
+    tbl
+};
+
+/// Pack four row-major 8×8 sample coverage bitboards (`rows_s[s][y]` bit `x` = sample `s`
+/// covers pixel `(x, y)`) into Z-order quad-linear `TileEvalMsaa4`, touching only active quads.
 #[inline]
 fn pack_msaa4_rows_to_eval(rows_s: [[u8; 8]; 4]) -> TileEvalMsaa4 {
-    let mut any_rows = [0u8; 8];
-    let mut all_rows = [0u8; 8];
-    for y in 0..8usize {
-        let a = rows_s[0][y];
-        let b = rows_s[1][y];
-        let c = rows_s[2][y];
-        let d = rows_s[3][y];
-        any_rows[y] = a | b | c | d;
-        all_rows[y] = a & b & c & d;
-    }
-    let (exec_mask, live_mask) = rows_to_zorder_masks(any_rows);
-    if live_mask == 0 {
+    let p0 = u64::from_le_bytes(rows_s[0]);
+    let p1 = u64::from_le_bytes(rows_s[1]);
+    let p2 = u64::from_le_bytes(rows_s[2]);
+    let p3 = u64::from_le_bytes(rows_s[3]);
+    let any = p0 | p1 | p2 | p3;
+    if any == 0 {
         return TileEvalMsaa4::EMPTY;
     }
-    let all_live = rows_to_zorder_live(all_rows);
-    let interior_quad_mask = zorder_full_quad_mask(all_live);
-    if interior_quad_mask == 0xFFFF {
+    let all = p0 & p1 & p2 & p3;
+    if all == u64::MAX {
         return TileEvalMsaa4::FULL;
     }
+    let live_mask = morton_bits(any);
+    let all_live = morton_bits(all);
+    let t = (live_mask | (live_mask >> 1)) & 0x5555_5555_5555_5555;
+    let anyq = (t | (t >> 2)) & 0x1111_1111_1111_1111;
+    let exec_mask = anyq.wrapping_mul(0xF);
+    let interior_quad_mask = zorder_full_quad_mask(all_live);
     let mut sample_cov = [0u8; 64];
-    for (q, &(qx, qy)) in Z_ORDER_QUAD_OFFSETS.iter().enumerate() {
+    // `anyq` has a bit at position `4*q` for each active quad; visit only those quads.
+    let mut active = anyq;
+    while active != 0 {
+        let q = ((active.trailing_zeros() >> 2) & 15) as usize;
+        active &= active - 1;
         let base = q * 4;
-        if ((exec_mask >> base) & 0xF) == 0 {
-            continue;
-        }
-        if (interior_quad_mask & (1u16 << q)) != 0 {
-            sample_cov[base] = 0xF;
-            sample_cov[base + 1] = 0xF;
-            sample_cov[base + 2] = 0xF;
-            sample_cov[base + 3] = 0xF;
-            continue;
-        }
-        let x0 = qx as usize;
-        let x1 = x0 + 1;
-        let y0 = qy as usize;
-        let y1 = y0 + 1;
-        sample_cov[base] = ((rows_s[0][y0] >> x0) & 1)
-            | (((rows_s[1][y0] >> x0) & 1) << 1)
-            | (((rows_s[2][y0] >> x0) & 1) << 2)
-            | (((rows_s[3][y0] >> x0) & 1) << 3);
-        sample_cov[base + 1] = ((rows_s[0][y0] >> x1) & 1)
-            | (((rows_s[1][y0] >> x1) & 1) << 1)
-            | (((rows_s[2][y0] >> x1) & 1) << 2)
-            | (((rows_s[3][y0] >> x1) & 1) << 3);
-        sample_cov[base + 2] = ((rows_s[0][y1] >> x0) & 1)
-            | (((rows_s[1][y1] >> x0) & 1) << 1)
-            | (((rows_s[2][y1] >> x0) & 1) << 2)
-            | (((rows_s[3][y1] >> x0) & 1) << 3);
-        sample_cov[base + 3] = ((rows_s[0][y1] >> x1) & 1)
-            | (((rows_s[1][y1] >> x1) & 1) << 1)
-            | (((rows_s[2][y1] >> x1) & 1) << 2)
-            | (((rows_s[3][y1] >> x1) & 1) << 3);
+        let quad = if (interior_quad_mask & (1u16 << q)) != 0 {
+            0x0F0F_0F0Fu32
+        } else {
+            let pos = QUAD_POS[q] as u32;
+            let mut quad = 0u32;
+            // Each plane contributes a 2-bit top row and a 2-bit bottom row for this quad.
+            let mut s = 0usize;
+            while s < 4 {
+                let p = [p0, p1, p2, p3][s];
+                let bits = (((p >> pos) & 3) | (((p >> (pos + 8)) & 3) << 2)) as usize;
+                quad |= NIBBLE_TO_BYTE_BITS[bits] << s;
+                s += 1;
+            }
+            quad
+        };
+        sample_cov[base..base + 4].copy_from_slice(&quad.to_le_bytes());
     }
     TileEvalMsaa4 {
         exec_mask,
