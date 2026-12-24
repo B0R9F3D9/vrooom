@@ -680,39 +680,24 @@ unsafe fn eval_rows_8x8_msaa4_avx2(
     let dy0_v = _mm256_set1_epi32(dy0);
     let dy1_v = _mm256_set1_epi32(dy1);
     let dy2_v = _mm256_set1_epi32(dy2);
-    let mut r0 = _mm256_add_epi32(_mm256_set1_epi32(e0), _mm256_mullo_epi32(ramp, _mm256_set1_epi32(dx0)));
-    let mut r1 = _mm256_add_epi32(_mm256_set1_epi32(e1), _mm256_mullo_epi32(ramp, _mm256_set1_epi32(dx1)));
-    let mut r2 = _mm256_add_epi32(_mm256_set1_epi32(e2), _mm256_mullo_epi32(ramp, _mm256_set1_epi32(dx2)));
-    let o0 = [
-        _mm256_set1_epi32(s0_off[0]),
-        _mm256_set1_epi32(s0_off[1]),
-        _mm256_set1_epi32(s0_off[2]),
-        _mm256_set1_epi32(s0_off[3]),
-    ];
-    let o1 = [
-        _mm256_set1_epi32(s1_off[0]),
-        _mm256_set1_epi32(s1_off[1]),
-        _mm256_set1_epi32(s1_off[2]),
-        _mm256_set1_epi32(s1_off[3]),
-    ];
-    let o2 = [
-        _mm256_set1_epi32(s2_off[0]),
-        _mm256_set1_epi32(s2_off[1]),
-        _mm256_set1_epi32(s2_off[2]),
-        _mm256_set1_epi32(s2_off[3]),
-    ];
+    let base0 = _mm256_mullo_epi32(ramp, _mm256_set1_epi32(dx0));
+    let base1 = _mm256_mullo_epi32(ramp, _mm256_set1_epi32(dx1));
+    let base2 = _mm256_mullo_epi32(ramp, _mm256_set1_epi32(dx2));
+
+    // Step one sample at a time to avoid keeping twelve broadcast offsets live.
+    // Fold the offset into the origin with the same wrapping arithmetic as vpaddd.
     let mut rows = [[0u8; 8]; 4];
-    for y in 0..8usize {
-        for s in 0..4usize {
-            let a0 = _mm256_add_epi32(r0, o0[s]);
-            let a1 = _mm256_add_epi32(r1, o1[s]);
-            let a2 = _mm256_add_epi32(r2, o2[s]);
-            let inside = _mm256_or_si256(_mm256_or_si256(a0, a1), a2);
-            rows[s][y] = (!_mm256_movemask_ps(_mm256_castsi256_ps(inside))) as u8;
+    for s in 0..4 {
+        let mut r0 = _mm256_add_epi32(base0, _mm256_set1_epi32(e0.wrapping_add(s0_off[s])));
+        let mut r1 = _mm256_add_epi32(base1, _mm256_set1_epi32(e1.wrapping_add(s1_off[s])));
+        let mut r2 = _mm256_add_epi32(base2, _mm256_set1_epi32(e2.wrapping_add(s2_off[s])));
+        for row in &mut rows[s] {
+            let inside = _mm256_or_si256(_mm256_or_si256(r0, r1), r2);
+            *row = (!_mm256_movemask_ps(_mm256_castsi256_ps(inside))) as u8;
+            r0 = _mm256_add_epi32(r0, dy0_v);
+            r1 = _mm256_add_epi32(r1, dy1_v);
+            r2 = _mm256_add_epi32(r2, dy2_v);
         }
-        r0 = _mm256_add_epi32(r0, dy0_v);
-        r1 = _mm256_add_epi32(r1, dy1_v);
-        r2 = _mm256_add_epi32(r2, dy2_v);
     }
     rows
 }
